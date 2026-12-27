@@ -35,14 +35,19 @@ export async function saveLibrary(lib: Library) {
   // Never persist on-device data URLs to the cloud row.
   const norm = normalizeLibrary(lib);
   const clean: Library = {
+    version: norm.version, catalogName: norm.catalogName,
     collections: norm.collections.slice(0, 500),
     photos: norm.photos.slice(0, 5000).map((p) => ({
-      ...p, src: p.pathname ? `/api/photo?path=${encodeURIComponent(p.pathname)}` : (p.src?.startsWith("data:") ? "" : p.src || ""),
+      ...p, smartPreview: undefined,
+      src: p.pathname ? `/api/photo?path=${encodeURIComponent(p.pathname)}` : (p.src?.startsWith("data:") ? "" : p.src || ""),
     })),
-    // Presets, the publish queue, and cover crops sync with the library.
+    // Presets, publish queue, cover crops, shared albums and backup
+    // metadata sync with the library. Smart previews stay on-device.
     presets: norm.presets.slice(0, 200),
     publishQueue: norm.publishQueue.slice(-500),
     coverCrops: norm.coverCrops.slice(0, 500),
+    sharedAlbums: (norm.sharedAlbums || []).slice(0, 200),
+    backups: (norm.backups || []).slice(-100),
   };
   await s`INSERT INTO sabrina_lightroom_state(id,data,updated_at) VALUES('library',${JSON.stringify(clean)}::jsonb,now())
           ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data, updated_at=now()`;
