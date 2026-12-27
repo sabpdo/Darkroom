@@ -141,7 +141,8 @@ connected.
 
 ## Storage — honest states
 
-- With `DATABASE_URL` + `BLOB_READ_WRITE_TOKEN` (private Blob store): library
+- With `DATABASE_URL` + a connected private Blob store (`BLOB_STORE_ID`
+  via OIDC, or a static `BLOB_READ_WRITE_TOKEN`): library
   state syncs to Neon table `sabrina_lightroom_state` (same Neon database as
   the portfolio; portfolio tables untouched until publish), and originals are
   stored in a **private** Blob store, served only through the locked
@@ -159,12 +160,15 @@ connected.
      `ADMIN_PASSWORD` is accepted as a fallback name). **Required.**
    - `DATABASE_URL` — same Neon value as sabrina-photography (enables cloud
      library + publish). `POSTGRES_URL` also accepted.
-   - `BLOB_READ_WRITE_TOKEN` — from a **private** Blob store connected to this
-     project (Storage → Blob → create a private store → connect). Required
-     for cloud originals; do not reuse the portfolio's public store here.
+   - A **private** Blob store connected to this project (Storage → Blob →
+     create a private store → connect). Connecting sets `BLOB_STORE_ID`
+     (OIDC) automatically; a static `BLOB_READ_WRITE_TOKEN` also works.
+     Required for cloud originals; do not reuse the portfolio's public
+     store here.
    - `PORTFOLIO_BLOB_READ_WRITE_TOKEN` — optional, for Publish: token from the
      public Blob store used by sabrina-photography, so published copies get a
-     public URL. Without it, publish tries the private token and will fail.
+     public URL. Without it, Publish stays disconnected (the private store
+     is never used for public copies).
 3. Redeploy. Open the site, log in, add photos.
 4. Later, when the GitHub repo exists: push this folder, then Vercel project →
    Settings → Git → connect the repo for auto-deploys. Env vars stay as-is.

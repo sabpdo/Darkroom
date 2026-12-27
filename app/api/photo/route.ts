@@ -9,7 +9,10 @@ export async function GET(req: Request) {
   if (!path.startsWith("lightroom/") || path.includes(".."))
     return NextResponse.json({ error: "Not found." }, { status: 404 });
   try {
-    const result = await get(path, { access: "private", token: process.env.BLOB_READ_WRITE_TOKEN });
+    const result = await get(path, {
+      access: "private",
+      ...(process.env.BLOB_READ_WRITE_TOKEN ? { token: process.env.BLOB_READ_WRITE_TOKEN } : {}),
+    });
     if (!result || result.statusCode !== 200 || !result.stream)
       return NextResponse.json({ error: "Not found." }, { status: 404 });
     return new Response(result.stream, {

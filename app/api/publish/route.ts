@@ -27,7 +27,10 @@ async function syncCoverCrop(s: any, sectionId: string, cover: any): Promise<boo
     WHERE id=${sectionId} RETURNING id`;
   return rows.length > 0;
 }
-const publishToken = () => process.env.PORTFOLIO_BLOB_READ_WRITE_TOKEN || process.env.BLOB_READ_WRITE_TOKEN || "";
+// Publish writes PUBLIC copies, so it must use the portfolio's public store
+// token only. The Lightroom private store (OIDC BLOB_STORE_ID or
+// BLOB_READ_WRITE_TOKEN) is never used for publishing.
+const publishToken = () => process.env.PORTFOLIO_BLOB_READ_WRITE_TOKEN || "";
 const publishConfigured = () => Boolean(dbUrl() && publishToken());
 
 export async function GET() {

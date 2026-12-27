@@ -5,7 +5,12 @@ import { normalizeLibrary, type Library } from "./types";
 // Lightroom state lives in its own table so the portfolio tables stay untouched
 // until Sabrina explicitly publishes a photo.
 export const dbUrl = () => process.env.DATABASE_URL || process.env.POSTGRES_URL || "";
-export const cloudConfigured = () => Boolean(dbUrl() && process.env.BLOB_READ_WRITE_TOKEN);
+// Vercel Blob connections now default to OIDC: connecting a store sets
+// BLOB_STORE_ID (plus a runtime VERCEL_OIDC_TOKEN) instead of a static
+// BLOB_READ_WRITE_TOKEN. Either credential shape counts as connected.
+export const blobConfigured = () =>
+  Boolean(process.env.BLOB_READ_WRITE_TOKEN || process.env.BLOB_STORE_ID);
+export const cloudConfigured = () => Boolean(dbUrl() && blobConfigured());
 
 let ready: Promise<any> | null = null;
 export function sql() {

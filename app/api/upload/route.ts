@@ -1,12 +1,13 @@
 import { NextResponse } from "next/server";
 import { put } from "@vercel/blob";
 import { isAuthed } from "@/lib/auth";
+import { blobConfigured } from "@/lib/server-store";
 export const dynamic = "force-dynamic";
 // Uploads go to a PRIVATE Blob store only. If the connected store is public,
 // the upload is refused rather than silently making an original public.
 export async function POST(req: Request) {
   if (!(await isAuthed())) return NextResponse.json({ error: "Locked." }, { status: 401 });
-  if (!process.env.BLOB_READ_WRITE_TOKEN)
+  if (!blobConfigured())
     return NextResponse.json({ error: "Private photo storage is not connected yet." }, { status: 501 });
   const form = await req.formData().catch(() => null);
   const file = form?.get("file");
@@ -18,7 +19,9 @@ export async function POST(req: Request) {
   try {
     const blob = await put(`lightroom/${crypto.randomUUID()}-${safe}`, file, {
       access: "private", addRandomSuffix: false, contentType: file.type,
-      token: process.env.BLOB_READ_WRITE_TOKEN,
+      // Omit token under OIDC (BLOB_STORE_ID) so the SDK can refresh it;
+      // pass the static token only when that is how the store was connected.
+      ...(process.env.BLOB_READ_WRITE_TOKEN ? { token: process.env.BLOB_READ_WRITE_TOKEN } : {}),
     });
     return NextResponse.json({ pathname: blob.pathname, src: `/api/photo?path=${encodeURIComponent(blob.pathname)}` });
   } catch {
