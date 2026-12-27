@@ -1,0 +1,949 @@
+"use client";
+import { useEffect, useRef, useState } from "react";
+import type { Collection, CoverCrop, Photo, QueueItem } from "@/lib/types";
+import { histogramData } from "@/lib/render";
+
+const I = ({ d, size = 16 }: { d: string; size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d} /></svg>
+);
+const ic = {
+  send: "M4 12 20 4l-5 16-3.5-6.5zM11.5 13.5 20 4",
+  queue: "M4 6h13M4 12h13M4 18h8M19 15l3 3-3 3",
+  cover: "M4 5h16v14H4zM4 5l8 7 8-7",
+  x: "M6 6l12 12M18 6L6 18",
+  check: "M4.5 12.5 10 18 19.5 6.5",
+  refresh: "M20 12a8 8 0 1 1-2.3-5.6M20 3v5h-5",
+};
+export type Section = { id: string; title: string; coverX?: number; coverY?: number; coverZoom?: number };
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now());
+
+export function Range({ label, value, min, max, step = 1, fmt, onChange }: {
+  label: string; value: number; min: number; max: number; step?: number;
+  fmt: (v: number) => string; onChange: (v: number) => void;
+}) {
+  return (
+    <div className="slider-row">
+      <label>{label}</label>
+      <input type="range" min={min} max={max} step={step} value={value} aria-label={label}
+        style={{ ["--fill" as any]: `${((value - min) / (max - min)) * 100}%` }}
+        onChange={(ev) => onChange(Number(ev.target.value))} />
+      <output>{fmt(value)}</output>
+    </div>
+  );
+}
+
+/* ---------------- histogram ---------------- */
+export function Histogram({ photo }: { photo: Photo }) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [clip, setClip] = useState<{ s: number; h: number } | null>(null);
+  const editsKey = JSON.stringify(photo.edits);
+  useEffect(() => {
+    let alive = true;
+    const t = setTimeout(async () => {
+      try {
+        const d = await histogramData(photo);
+        if (!alive || !canvasRef.current) return;
+        setClip({ s: d.shadowClip, h: d.highlightClip });
+        const c = canvasRef.current, x = c.getContext("2d")!;
+        const W = c.width, H = c.height;
+        x.clearRect(0, 0, W, H);
+        x.fillStyle = "#FFFDF8"; x.fillRect(0, 0, W, H);
+        x.strokeStyle = "#E4DACA";
+        [0.25, 0.5, 0.75].forEach((f) => { x.beginPath(); x.moveTo(W * f, 0); x.lineTo(W * f, H); x.stroke(); });
+        const peak = Math.max(1, ...d.lum.slice(3, 253));
+        const draw = (arr: number[], fill: string) => {
+          x.beginPath(); x.moveTo(0, H);
+          for (let i = 0; i < 256; i++) {
+            const v = Math.min(1, Math.sqrt(arr[i] / peak));
+            x.lineTo((i / 255) * W, H - v * (H - 4));
+          }
+          x.lineTo(W, H); x.closePath(); x.fillStyle = fill; x.fill();
+        };
+        draw(d.r, "rgba(200,70,50,.45)");
+        draw(d.g, "rgba(70,150,80,.45)");
+        draw(d.b, "rgba(60,90,200,.45)");
+        x.beginPath();
+        for (let i = 0; i < 256; i++) {
+          const v = Math.min(1, Math.sqrt(d.lum[i] / peak));
+          const px = (i / 255) * W, py = H - v * (H - 4);
+          i === 0 ? x.moveTo(px, py) : x.lineTo(px, py);
+        }
+        x.strokeStyle = "rgba(43,38,32,.85)"; x.lineWidth = 1.4; x.stroke();
+      } catch { /* histogram is advisory; editing still works */ }
+    }, 180);
+    return () => { alive = false; clearTimeout(t); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [photo.src, editsKey]);
+  return (
+    <div className="histogram">
+      <canvas ref={canvasRef} width={512} height={150} aria-label="Histogram of the edited photo" />
+      <div className="histogram-meta">
+        <span><i className="sw r" />Red <i className="sw g" />Green <i className="sw b" />Blue <i className="sw l" />Brightness</span>
+        {clip && <span>{clip.s > 0.5 ? `${clip.s.toFixed(1)}% crushed shadows. ` : ""}{clip.h > 0.5 ? `${clip.h.toFixed(1)}% blown highlights.` : ""}{clip.s <= 0.5 && clip.h <= 0.5 ? "No heavy clipping." : ""}</span>}
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- colour wheel (hue + saturation) ---------------- */
+export function ColorWheel({ label, hue, saturation, onChange }: {
+  label: string; hue: number; saturation: number;
+  onChange: (hue: number, saturation: number) => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const pick = (ev: React.PointerEvent) => {
+    const r = ref.current!.getBoundingClientRect();
+    const dx = (ev.clientX - r.left) / r.width - 0.5, dy = (ev.clientY - r.top) / r.height - 0.5;
+    const dist = Math.min(0.5, Math.hypot(dx, dy));
+    const angle = ((Math.atan2(-dy, dx) * 180) / Math.PI + 360) % 360;
+    onChange(Math.round(angle), Math.round((dist / 0.5) * 100));
+  };
+  const rad = (hue * Math.PI) / 180, dist = (saturation / 100) * 50;
+  return (
+    <div className="wheel-wrap">
+      <div ref={ref} className="wheel" role="slider" aria-label={`${label} colour wheel`}
+        aria-valuetext={`hue ${hue}, saturation ${saturation}`} tabIndex={0}
+        onPointerDown={(ev) => { ev.currentTarget.setPointerCapture(ev.pointerId); pick(ev); }}
+        onPointerMove={(ev) => { if (ev.buttons) pick(ev); }}
+        onKeyDown={(ev) => {
+          if (ev.key === "ArrowLeft") onChange((hue + 355) % 360, saturation);
+          if (ev.key === "ArrowRight") onChange((hue + 5) % 360, saturation);
+          if (ev.key === "ArrowUp") onChange(hue, Math.min(100, saturation + 5));
+          if (ev.key === "ArrowDown") onChange(hue, Math.max(0, saturation - 5));
+        }}>
+        <span className="wheel-dot" style={{
+          left: `${50 + Math.cos(rad) * dist}%`, top: `${50 - Math.sin(rad) * dist}%`,
+        }} />
+      </div>
+      <div className="wheel-label">{label}<small>{saturation === 0 ? "No tint" : `Hue ${hue} · ${saturation}%`}</small></div>
+      {saturation > 0 && <button className="mini-link" onClick={() => onChange(hue, 0)}>Clear</button>}
+    </div>
+  );
+}
+
+/* ---------------- cover crop controls (shared) ---------------- */
+function CoverControls({ photo, crop, onChange }: {
+  photo: Photo | null; crop: CoverCrop; onChange: (c: CoverCrop) => void;
+}) {
+  return (
+    <div className="cover-controls">
+      <div className="cover-preview">
+        {photo
+          ? <img src={photo.src} alt="" draggable={false} style={{
+              objectPosition: `${crop.focalX}% ${crop.focalY}%`,
+              transform: `scale(${crop.zoom})`, transformOrigin: `${crop.focalX}% ${crop.focalY}%`,
+            }} />
+          : <span>No cover photo yet</span>}
+        <span className="cover-frame-label">Cover frame</span>
+      </div>
+      <div className="cover-sliders">
+        <Range label="Focal across" value={crop.focalX} min={0} max={100} fmt={(v) => v + "%"}
+          onChange={(v) => onChange({ ...crop, focalX: v, updatedAt: Date.now() })} />
+        <Range label="Focal down" value={crop.focalY} min={0} max={100} fmt={(v) => v + "%"}
+          onChange={(v) => onChange({ ...crop, focalY: v, updatedAt: Date.now() })} />
+        <Range label="Cover zoom" value={crop.zoom} min={1} max={2.5} step={0.01} fmt={(v) => v.toFixed(2) + "×"}
+          onChange={(v) => onChange({ ...crop, zoom: v, updatedAt: Date.now() })} />
+      </div>
+    </div>
+  );
+}
+
+export function CollectionCoverPanel({ collection, photos, cover, mode, onSave, onOpenPhoto }: {
+  collection: Collection; photos: Photo[]; cover: CoverCrop | null;
+  mode: "device" | "cloud"; onSave: (c: CoverCrop) => void; onOpenPhoto: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const photo = photos.find((p) => p.id === cover?.photoId) || photos[0] || null;
+  const crop: CoverCrop = cover || {
+    targetType: "collection", targetId: collection.id, targetName: collection.name,
+    photoId: photo?.id || "", focalX: 50, focalY: 50, zoom: 1, syncState: "local", updatedAt: Date.now(),
+  };
+  return (
+    <section className="panel-box">
+      <button className="panel-head" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <I d={ic.cover} /><span className="grow">Collection cover — {collection.name}</span>
+        <span className="status-chip local">{cover ? (mode === "cloud" ? "Stored in your library" : "Stored on this device") : "Not set"}</span>
+        <span aria-hidden="true">{open ? "−" : "+"}</span>
+      </button>
+      {open && (
+        <div className="panel-body">
+          <p>Frame how this collection&rsquo;s cover photo is cropped. The crop is stored
+            {mode === "cloud" ? " in your private library" : " on this device only"} and travels with the
+            collection; when you publish to a portfolio section, set that section&rsquo;s cover crop in the
+            publish queue below and it syncs on publish.</p>
+          {photos.length > 0 && (
+            <div className="row wrap">
+              <div className="select-wrap grow"><select value={photo?.id || ""} aria-label="Cover photo"
+                onChange={(e) => onSave({ ...crop, photoId: e.target.value, updatedAt: Date.now() })}>
+                {photos.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select></div>
+              {photo && <button className="btn ghost small" onClick={() => onOpenPhoto(photo.id)}>Open cover photo</button>}
+            </div>
+          )}
+          <CoverControls photo={photo} crop={crop}
+            onChange={(c) => onSave({ ...c, photoId: photo?.id || c.photoId, syncState: "local" })} />
+        </div>
+      )}
+    </section>
+  );
+}
+
+/* ---------------- publish queue ---------------- */
+const STATUS_LABEL: Record<QueueItem["status"], string> = {
+  queued: "Queued", "waiting-setup": "Waiting for setup", publishing: "Publishing",
+  published: "Published", failed: "Needs retry",
+};
+export function PublishQueuePanel({ candidates, candidateLabel, queue, publishInfo, mode, busy, photos,
+  coverFor, onSaveCover, onQueue, onProcess, onSyncCover, onRemove, onClearPublished, say, compact }: {
+  candidates: Photo[]; candidateLabel: string; queue: QueueItem[];
+  publishInfo: { configured: boolean; sections: Section[] } | null;
+  mode: "device" | "cloud"; busy: string; photos: Photo[];
+  coverFor: (t: "collection" | "section", id: string, name: string) => CoverCrop | null;
+  onSaveCover: (c: CoverCrop) => void;
+  onQueue: (photos: Photo[], sectionId: string, sectionTitle: string) => void;
+  onProcess: () => void; onSyncCover: (c: CoverCrop) => void;
+  onRemove: (id: string) => void; onClearPublished: () => void;
+  say: (m: string) => void; compact?: boolean;
+}) {
+  const [open, setOpen] = useState(Boolean(compact));
+  const [sectionId, setSectionId] = useState("");
+  const [sectionName, setSectionName] = useState("");
+  const [showCover, setShowCover] = useState(false);
+  const sections = publishInfo?.sections || [];
+  const configured = Boolean(publishInfo?.configured);
+  useEffect(() => { if (!sectionId && sections[0]) setSectionId(sections[0].id); }, [sections, sectionId]);
+  const chosen = sections.find((s) => s.id === sectionId) || null;
+  const targetTitle = configured ? (chosen?.title || "") : sectionName.trim();
+  const waiting = queue.filter((q) => q.status !== "published").length;
+  const coverTargetId = configured ? (chosen?.id || "") : "";
+  const existingCover = targetTitle ? coverFor("section", coverTargetId, targetTitle) : null;
+  const cover: CoverCrop | null = targetTitle ? (existingCover || {
+    targetType: "section", targetId: coverTargetId, targetName: targetTitle,
+    photoId: candidates[0]?.id || "",
+    focalX: chosen?.coverX ?? 50, focalY: chosen?.coverY ?? 50, zoom: chosen?.coverZoom ?? 1,
+    syncState: configured ? "local" : "waiting-setup", updatedAt: Date.now(),
+  }) : null;
+  const coverPhoto = photos.find((p) => p.id === cover?.photoId) || candidates[0] || null;
+
+  return (
+    <section className="panel-box">
+      <button className="panel-head" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <I d={ic.queue} /><span className="grow">Publish queue</span>
+        {waiting > 0 && <span className="status-chip queued">{waiting} waiting</span>}
+        <span className={`status-chip ${configured ? "published" : "waiting-setup"}`}>
+          {publishInfo === null ? "Checking…" : configured ? "Portfolio connected" : "Setup needed"}
+        </span>
+        <span aria-hidden="true">{open ? "−" : "+"}</span>
+      </button>
+      {open && (
+        <div className="panel-body">
+          <p>{publishInfo === null ? "Checking your portfolio sections…"
+            : configured
+              ? `Queue ${candidateLabel} for a portfolio section, then process the queue. Edited copies are published; private originals stay here.`
+              : `Publishing is not connected yet (setup needed), so nothing can go public from here. You can still queue ${candidateLabel} for a section by name — the queue is stored ${mode === "cloud" ? "in your library" : "on this device"} and will be ready to process once the portfolio connection is set up. Exporting works now.`}
+          </p>
+          <div className="row wrap">
+            {configured ? (
+              <div className="select-wrap grow"><select value={sectionId} onChange={(e) => setSectionId(e.target.value)} aria-label="Portfolio section">
+                {sections.map((s) => <option key={s.id} value={s.id}>{s.title}</option>)}
+              </select></div>
+            ) : (
+              <input className="text-input grow" value={sectionName} onChange={(e) => setSectionName(e.target.value)}
+                placeholder="Portfolio section name, e.g. Travel" aria-label="Portfolio section name" />
+            )}
+            <button className="btn small" disabled={!candidates.length || !targetTitle}
+              onClick={() => onQueue(candidates, configured ? sectionId : "", targetTitle)}>
+              <I d={ic.queue} size={14} /> Queue {candidateLabel}</button>
+            <button className="btn ghost small" disabled={Boolean(busy) || !waiting} onClick={onProcess}>
+              <I d={ic.send} size={14} /> {busy.startsWith("Publishing") ? "Publishing…" : "Process queue"}</button>
+          </div>
+
+          {targetTitle && (
+            <div className="cover-block">
+              <div className="row wrap">
+                <strong className="grow" style={{ fontSize: 13.5 }}>Cover crop for “{targetTitle}”</strong>
+                <span className={`status-chip ${existingCover?.syncState === "synced" ? "published" : existingCover ? "local" : "waiting-setup"}`}>
+                  {existingCover?.syncState === "synced" ? "Synced to portfolio"
+                    : existingCover ? (configured ? "Stored here — syncs on publish" : "Stored locally — waiting for setup")
+                    : "Not set"}
+                </span>
+                <button className="mini-link" onClick={() => setShowCover(!showCover)}>{showCover ? "Hide" : "Set cover crop"}</button>
+              </div>
+              {showCover && cover && (
+                <>
+                  <CoverControls photo={coverPhoto} crop={cover} onChange={(c) => onSaveCover({
+                    ...c, targetId: coverTargetId, targetName: targetTitle,
+                    photoId: coverPhoto?.id || c.photoId,
+                    syncState: configured ? "local" : "waiting-setup",
+                  })} />
+                  <div className="row wrap">
+                    <button className="btn ghost small" onClick={() => {
+                      const c = { ...cover, targetId: coverTargetId, targetName: targetTitle, photoId: coverPhoto?.id || cover.photoId };
+                      onSaveCover(c); onSyncCover(c);
+                    }}><I d={ic.refresh} size={14} /> {configured ? "Sync cover crop now" : "Store cover crop"}</button>
+                    <span className="hint-text">The crop syncs to the section on publish{configured ? ", or right away with this button" : " once setup is connected"}.
+                      The section&rsquo;s cover photo itself stays whichever photo is first in that section.</span>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {queue.length === 0
+            ? <p className="hint-text">The queue is empty.</p>
+            : (
+              <ul className="queue-list">
+                {[...queue].reverse().map((q) => {
+                  const ph = photos.find((p) => p.id === q.photoId);
+                  return (
+                    <li key={q.id}>
+                      {ph ? <img src={ph.src} alt="" /> : <span className="queue-thumb-empty" />}
+                      <span className="grow">
+                        <strong>{q.photoName}</strong>
+                        <small>to {q.sectionTitle}{q.message ? ` — ${q.message}` : ""}</small>
+                      </span>
+                      <span className={`status-chip ${q.status}`}>{STATUS_LABEL[q.status]}</span>
+                      {q.status !== "publishing" && (
+                        <button className="mini-btn" aria-label={`Remove ${q.photoName} from queue`} onClick={() => onRemove(q.id)}>
+                          <I d={ic.x} size={14} /></button>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          {queue.some((q) => q.status === "published") && (
+            <button className="mini-link" onClick={onClearPublished}>Clear published from queue</button>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+export { uid as panelUid };
+
+/* ---------------- collapsible Develop section ---------------- */
+export function Section({ title, children, onReset, defaultOpen = false }: {
+  title: string; children: React.ReactNode; onReset?: () => void; defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <section className="dev-section">
+      <div className="dev-section-head">
+        <button className="dev-section-toggle" onClick={() => setOpen(!open)} aria-expanded={open}>
+          <span aria-hidden="true">{open ? "▾" : "▸"}</span> {title}
+        </button>
+        {onReset && <button className="mini-link" onClick={onReset}>Reset</button>}
+      </div>
+      {open && <div className="dev-section-body">{children}</div>}
+    </section>
+  );
+}
+
+/* ---------------- tone curve (point curve canvas) ---------------- */
+export function ToneCurve({ curves, onChange }: {
+  curves: Record<"rgb" | "r" | "g" | "b", { x: number; y: number }[]>;
+  onChange: (c: Record<"rgb" | "r" | "g" | "b", { x: number; y: number }[]>) => void;
+}) {
+  const [channel, setChannel] = useState<"rgb" | "r" | "g" | "b">("rgb");
+  const ref = useRef<HTMLDivElement>(null);
+  const dragIdx = useRef<number | null>(null);
+  const pts = curves[channel];
+  const pos = (ev: { clientX: number; clientY: number }) => {
+    const r = ref.current!.getBoundingClientRect();
+    return {
+      x: Math.round(Math.min(255, Math.max(0, ((ev.clientX - r.left) / r.width) * 255))),
+      y: Math.round(Math.min(255, Math.max(0, (1 - (ev.clientY - r.top) / r.height) * 255))),
+    };
+  };
+  const setPts = (next: { x: number; y: number }[]) =>
+    onChange({ ...curves, [channel]: [...next].sort((a, b) => a.x - b.x) });
+  const path = pts.map((p, i) => `${i === 0 ? "M" : "L"}${(p.x / 255) * 100},${100 - (p.y / 255) * 100}`).join(" ");
+  return (
+    <div>
+      <div className="chip-row" style={{ marginBottom: 10 }}>
+        {(["rgb", "r", "g", "b"] as const).map((ch) => (
+          <button key={ch} className={`aspect-btn ${channel === ch ? "on" : ""}`} onClick={() => setChannel(ch)}>
+            {ch === "rgb" ? "RGB" : ch.toUpperCase()}</button>
+        ))}
+        <button className="mini-link" onClick={() => setPts([{ x: 0, y: 0 }, { x: 255, y: 255 }])}>Reset curve</button>
+      </div>
+      <div ref={ref} className="curve-box" role="application" aria-label={`${channel} tone curve. Click to add a point, drag points, double-click a point to remove it.`}
+        onPointerDown={(ev) => {
+          const p = pos(ev);
+          const near = pts.findIndex((pt) => Math.hypot(pt.x - p.x, pt.y - p.y) < 18);
+          if (near >= 0) { dragIdx.current = near; }
+          else { const next = [...pts, p]; setPts(next); dragIdx.current = next.sort((a, b) => a.x - b.x).indexOf(p); }
+          ev.currentTarget.setPointerCapture(ev.pointerId);
+        }}
+        onPointerMove={(ev) => {
+          if (dragIdx.current === null || !ev.buttons) return;
+          const p = pos(ev), next = pts.map((pt, i) => i === dragIdx.current ? p : pt);
+          setPts(next);
+          dragIdx.current = [...next].sort((a, b) => a.x - b.x).findIndex((pt) => pt.x === p.x && pt.y === p.y);
+        }}
+        onPointerUp={() => { dragIdx.current = null; }}
+        onDoubleClick={(ev) => {
+          const p = pos(ev);
+          const near = pts.findIndex((pt) => Math.hypot(pt.x - p.x, pt.y - p.y) < 18);
+          if (near > 0 && near < pts.length - 1) setPts(pts.filter((_, i) => i !== near));
+        }}>
+        <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+          {[25, 50, 75].map((v) => <line key={"v" + v} x1={v} y1="0" x2={v} y2="100" />)}
+          {[25, 50, 75].map((v) => <line key={"h" + v} x1="0" y1={v} x2="100" y2={v} />)}
+          <line x1="0" y1="100" x2="100" y2="0" className="curve-diagonal" />
+          <path d={path} className={`curve-line ch-${channel}`} />
+        </svg>
+        {pts.map((p, i) => (
+          <span key={i} className="curve-point" style={{ left: `${(p.x / 255) * 100}%`, top: `${100 - (p.y / 255) * 100}%` }} />
+        ))}
+      </div>
+      <p className="hint-text" style={{ marginTop: 8 }}>Click to add a point, drag to bend the curve, double-click a middle point to remove it.</p>
+    </div>
+  );
+}
+
+/* =====================================================================
+   Classic module panels. Props are intentionally simple / any-typed so
+   page.tsx can wire its own state shapes. Callback conventions:
+   - value panels call onChange(key, value) (onAdjust is an alias)
+   - list panels call onSelect/onRestore(item), onDelete(item)
+   - action panels call their named callback with a plain settings object
+   Icons are drawn SVG; approximation limits are labelled in the UI.
+   ===================================================================== */
+const ic2 = {
+  chevron: "M9 5l7 7-7 7",
+  tag: "M4 4h7l9 9-7 7-9-9zM8 8h.01",
+  info: "M12 11v6M12 7.5h.01M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z",
+  history: "M4 12a8 8 0 1 1 2.3 5.6M4 21v-5h5M12 8v4l3 2",
+  snapshot: "M4 8h3l2-3h6l2 3h3v11H4zM12 16a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z",
+  sliders: "M5 7h9M18 7h1M5 17h3M12 17h7M16 4v6M10 14v6",
+  spark: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z",
+  download: "M12 4v11m0 0 4-4m-4 4-4-4M4 20h16",
+  share: "M12 15V4m0 0L8 8m4-4 4 4M5 12v8h14v-8",
+  plus: "M12 5v14M5 12h14",
+  trash: "M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13",
+  link: "M10 14a4 4 0 0 0 6 0l3-3a4 4 0 1 0-6-6l-1.5 1.5M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 1 0 6 6L12.5 17.5",
+  wand: "M5 19 16 8M14 4l.7 1.8L16.5 6.5l-1.8.7L14 9l-.7-1.8L11.5 6.5l1.8-.7zM19 11l.5 1.3 1.3.5-1.3.5L19 15l-.5-1.7-1.3-.5 1.3-.5z",
+};
+const asArray = (v: any): any[] => (Array.isArray(v) ? v : []);
+const itemLabel = (it: any, fallback: string) =>
+  typeof it === "string" ? it : it?.label || it?.title || it?.name || it?.action || fallback;
+const itemDetail = (it: any) => {
+  if (!it || typeof it === "string") return "";
+  if (it.detail || it.subtitle || it.description) return it.detail || it.subtitle || it.description;
+  const t = it.createdAt || it.time || it.at || it.timestamp;
+  if (t) {
+    const d = new Date(t);
+    if (!Number.isNaN(d.getTime()))
+      return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+    return String(t);
+  }
+  return "";
+};
+
+/* ---------------- PanelHead ---------------- */
+export function PanelHead(props: any) {
+  const { title, subtitle, badge, icon, open, onToggle, action, children } = props || {};
+  const inner = (
+    <>
+      {icon ? <span className="panel-head-icon"><I d={icon} size={14} /></span> : null}
+      <span className="grow">{title}{subtitle ? <span className="stage-subtitle"> — {subtitle}</span> : null}</span>
+      {badge != null && badge !== "" ? <span className="panel-badge">{badge}</span> : null}
+      {action || null}
+      {children || null}
+      {onToggle ? <span className="panel-chevron" aria-hidden="true"><I d={ic2.chevron} size={13} /></span> : null}
+    </>
+  );
+  if (onToggle)
+    return (
+      <button type="button" className="panel-head" onClick={onToggle}
+        aria-expanded={open == null ? undefined : Boolean(open)}>{inner}</button>
+    );
+  return <div className="panel-head">{inner}</div>;
+}
+
+/* ---------------- KeywordEditor ---------------- */
+export function KeywordEditor(props: any) {
+  const keywords: string[] = asArray(props?.keywords || props?.value).map(String);
+  const suggestions: string[] = asArray(props?.suggestions)
+    .map(String).filter((s) => !keywords.some((k) => k.toLowerCase() === s.toLowerCase()));
+  const [draft, setDraft] = useState("");
+  const emit = (next: string[]) => {
+    props?.onChange?.(next);
+    props?.onKeywordsChange?.(next);
+  };
+  const add = (raw: string) => {
+    const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
+    if (!parts.length) return;
+    const next = [...keywords];
+    for (const p of parts)
+      if (!next.some((k) => k.toLowerCase() === p.toLowerCase())) next.push(p);
+    emit(next);
+    parts.forEach((p) => props?.onAdd?.(p));
+    setDraft("");
+  };
+  const remove = (kw: string) => {
+    emit(keywords.filter((k) => k !== kw));
+    props?.onRemove?.(kw);
+  };
+  return (
+    <div className="keyword-editor">
+      {keywords.length ? (
+        <div className="keyword-chips">
+          {keywords.map((kw) => (
+            <span key={kw} className="keyword-chip"><span>{kw}</span>
+              <button type="button" aria-label={`Remove keyword ${kw}`}
+                disabled={props?.disabled} onClick={() => remove(kw)}>
+                <I d={ic.x} size={11} /></button>
+            </span>
+          ))}
+        </div>
+      ) : <p className="keyword-empty">No keywords yet. Add a few so this photo is findable later.</p>}
+      <div className="keyword-input-row">
+        <input className="compact-input" value={draft} disabled={props?.disabled}
+          placeholder={props?.placeholder || "Add keywords, comma separated"}
+          aria-label="Add keywords"
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); add(draft); } }} />
+        <button type="button" className="compact-btn" disabled={props?.disabled || !draft.trim()}
+          onClick={() => add(draft)}><I d={ic2.plus} size={13} /> Add</button>
+      </div>
+      {suggestions.length > 0 && (
+        <div className="keyword-suggestions" aria-label="Suggested keywords">
+          {suggestions.slice(0, 12).map((s) => (
+            <button key={s} type="button" className="keyword-chip suggestion"
+              disabled={props?.disabled} onClick={() => add(s)}>{s}</button>
+          ))}
+        </div>
+      )}
+      {props?.note ? <p className="hint-text" style={{ marginTop: 8 }}>{props.note}</p> : null}
+    </div>
+  );
+}
+
+/* ---------------- MetadataPanel ---------------- */
+export function MetadataPanel(props: any) {
+  const photo = props?.photo || {};
+  const meta = props?.metadata || photo.metadata || {};
+  const pick = (...keys: string[]) => {
+    for (const k of keys) {
+      const v = meta?.[k] ?? photo?.[k];
+      if (v != null && v !== "") return v;
+    }
+    return "";
+  };
+  const gps = pick("gps", "locationGps") ||
+    (pick("latitude", "lat") !== "" && pick("longitude", "lng", "lon") !== ""
+      ? `${pick("latitude", "lat")}, ${pick("longitude", "lng", "lon")}` : "");
+  const defaults = [
+    { key: "name", label: "File name", value: pick("name", "fileName", "filename") },
+    { key: "title", label: "Title", value: pick("title"), editable: true },
+    { key: "caption", label: "Caption", value: pick("caption", "description"), editable: true },
+    { key: "creator", label: "Creator", value: pick("creator", "artist", "author"), editable: true },
+    { key: "copyright", label: "Copyright", value: pick("copyright"), editable: true },
+    { key: "capturedAt", label: "Date captured", value: pick("capturedAt", "dateTaken", "takenAt") },
+    { key: "camera", label: "Camera", value: pick("camera", "cameraModel", "model") },
+    { key: "lens", label: "Lens", value: pick("lens", "lensModel") },
+    { key: "iso", label: "ISO", value: pick("iso") },
+    { key: "aperture", label: "Aperture", value: pick("aperture", "fNumber") },
+    { key: "shutter", label: "Shutter", value: pick("shutter", "shutterSpeed", "exposureTime") },
+    { key: "focalLength", label: "Focal length", value: pick("focalLength") },
+    { key: "dimensions", label: "Dimensions", value: pick("dimensions") ||
+      (photo.width && photo.height ? `${photo.width} × ${photo.height}` : "") },
+    { key: "location", label: "Location", value: pick("location", "place"), editable: true },
+    { key: "gps", label: "GPS", value: gps },
+  ];
+  const fields = asArray(props?.fields).length ? props.fields
+    : defaults.filter((f) => f.editable || f.value !== "");
+  const change = (key: string, value: string) => {
+    props?.onChange?.(key, value);
+    props?.onFieldChange?.(key, value);
+  };
+  if (!fields.length)
+    return <p className="list-empty">No metadata recorded for this photo yet.</p>;
+  return (
+    <div className="metadata-panel">
+      <dl className="metadata-grid">
+        {fields.map((f: any, i: number) => {
+          const key = f.key || f.label || String(i);
+          const editable = Boolean(f.editable && (props?.onChange || props?.onFieldChange) && !props?.readOnly);
+          return (
+            <div key={key} className="metadata-row">
+              <dt className="metadata-label">{f.label || key}</dt>
+              <dd className="metadata-value">
+                {editable ? (
+                  f.multiline || key === "caption"
+                    ? <textarea rows={2} value={String(f.value ?? "")} aria-label={f.label || key}
+                        placeholder={f.placeholder || "—"}
+                        onChange={(e) => change(key, e.target.value)} />
+                    : <input value={String(f.value ?? "")} aria-label={f.label || key}
+                        placeholder={f.placeholder || "—"}
+                        onChange={(e) => change(key, e.target.value)} />
+                ) : (f.value == null || f.value === "" ? "—" : String(f.value))}
+              </dd>
+            </div>
+          );
+        })}
+      </dl>
+      <p className="hint-text" style={{ marginTop: 8 }}>
+        {props?.note || "Camera fields come from the file when present; blank fields were not in the upload. Edits here change library metadata, not the original file."}
+      </p>
+      {props?.onSave ? (
+        <button type="button" className="compact-btn" style={{ marginTop: 8 }}
+          onClick={() => props.onSave()}><I d={ic.check} size={13} /> Save metadata</button>
+      ) : null}
+    </div>
+  );
+}
+
+/* ---------------- HistoryPanel ---------------- */
+export function HistoryPanel(props: any) {
+  const items = asArray(props?.items || props?.entries || props?.history);
+  const activeId = props?.activeId ?? props?.currentId;
+  const select = (it: any, i: number) => {
+    props?.onSelect?.(it, i);
+    props?.onRestore?.(it, i);
+  };
+  if (!items.length)
+    return <p className="list-empty">No history yet. Edits you make in Develop will be listed here, newest last.</p>;
+  return (
+    <div>
+      <ol className="history-list">
+        {items.map((it: any, i: number) => {
+          const id = typeof it === "string" ? i : it?.id ?? i;
+          const active = activeId != null ? String(id) === String(activeId) : Boolean(it?.active || it?.current);
+          return (
+            <li key={String(id)}>
+              <button type="button" className={`history-item ${active ? "active" : ""}`}
+                aria-current={active || undefined} onClick={() => select(it, i)}>
+                <span className="history-dot" aria-hidden="true" />
+                <span className="grow"><strong>{itemLabel(it, `Step ${i + 1}`)}</strong>
+                  {itemDetail(it) ? <small>{itemDetail(it)}</small> : null}</span>
+                {active ? <span className="panel-badge">Current</span> : null}
+              </button>
+            </li>
+          );
+        })}
+      </ol>
+      <div className="panel-row wrap" style={{ marginTop: 9 }}>
+        {props?.onUndo ? <button type="button" className="compact-btn" onClick={() => props.onUndo()}>Undo</button> : null}
+        {props?.onRedo ? <button type="button" className="compact-btn" onClick={() => props.onRedo()}>Redo</button> : null}
+        {props?.onClear ? <button type="button" className="compact-btn danger" onClick={() => props.onClear()}>Clear history</button> : null}
+      </div>
+      {props?.note ? <p className="hint-text">{props.note}</p> : null}
+    </div>
+  );
+}
+
+/* ---------------- SnapshotPanel ---------------- */
+export function SnapshotPanel(props: any) {
+  const items = asArray(props?.snapshots || props?.items);
+  const [name, setName] = useState("");
+  const create = () => {
+    props?.onCreate?.(name.trim() || undefined);
+    props?.onAdd?.(name.trim() || undefined);
+    setName("");
+  };
+  return (
+    <div>
+      {items.length ? (
+        <ul className="snapshot-list">
+          {items.map((it: any, i: number) => {
+            const id = typeof it === "string" ? i : it?.id ?? i;
+            const active = props?.activeId != null
+              ? String(id) === String(props.activeId) : Boolean(it?.active);
+            return (
+              <li key={String(id)} className={`snapshot-item ${active ? "active" : ""}`}>
+                <span className="panel-head-icon"><I d={ic2.snapshot} size={14} /></span>
+                <span className="grow"><strong>{itemLabel(it, `Snapshot ${i + 1}`)}</strong>
+                  {itemDetail(it) ? <small>{itemDetail(it)}</small> : null}</span>
+                <span className="snapshot-actions">
+                  <button type="button" className="compact-btn"
+                    onClick={() => { props?.onRestore?.(it, i); props?.onSelect?.(it, i); }}>Restore</button>
+                  {props?.onDelete ? (
+                    <button type="button" className="mini-btn" aria-label={`Delete ${itemLabel(it, "snapshot")}`}
+                      onClick={() => props.onDelete(it, i)}><I d={ic2.trash} size={14} /></button>
+                  ) : null}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      ) : <p className="list-empty">No snapshots yet. Save the current Develop settings as a named snapshot to return to them later.</p>}
+      {(props?.onCreate || props?.onAdd) && (
+        <div className="keyword-input-row" style={{ marginTop: 9 }}>
+          <input className="compact-input" value={name} placeholder="Snapshot name (optional)"
+            aria-label="Snapshot name" onChange={(e) => setName(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); create(); } }} />
+          <button type="button" className="compact-btn" onClick={create}>
+            <I d={ic2.plus} size={13} /> Snapshot</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------- QuickDevelopPanel ---------------- */
+const QD_SLIDERS: [string, string, number, number][] = [
+  ["temp", "Temp", -100, 100], ["tint", "Tint", -100, 100],
+  ["exposure", "Exposure", -100, 100], ["contrast", "Contrast", -100, 100],
+  ["highlights", "Highlights", -100, 100], ["shadows", "Shadows", -100, 100],
+  ["clarity", "Clarity", -100, 100], ["vibrance", "Vibrance", -100, 100],
+  ["saturation", "Saturation", -100, 100],
+];
+export function QuickDevelopPanel(props: any) {
+  const values = props?.values || props?.edits || props?.settings || {};
+  const get = (k: string) => {
+    const v = values?.[k] ?? values?.basic?.[k];
+    return typeof v === "number" ? v : 0;
+  };
+  const change = (k: string, v: number) => {
+    props?.onChange?.(k, v);
+    props?.onAdjust?.(k, v);
+  };
+  const presets = asArray(props?.presets);
+  return (
+    <div className="quick-develop">
+      {props?.count != null ? (
+        <p className="hint-text" style={{ marginBottom: 9 }}>
+          Applies to {props.count} selected photo{props.count === 1 ? "" : "s"} without opening Develop.</p>
+      ) : null}
+      {presets.length > 0 && (
+        <>
+          <label className="compact-label" htmlFor="qd-preset">Preset</label>
+          <select id="qd-preset" className="compact-select" defaultValue=""
+            onChange={(e) => {
+              const p = presets.find((x: any) => String(x?.id ?? x?.name ?? x) === e.target.value);
+              if (p) { props?.onApplyPreset?.(p); props?.onPreset?.(p); }
+              e.target.value = "";
+            }}>
+            <option value="">Apply a preset…</option>
+            {presets.map((p: any, i: number) => (
+              <option key={String(p?.id ?? i)} value={String(p?.id ?? p?.name ?? p)}>
+                {itemLabel(p, `Preset ${i + 1}`)}</option>
+            ))}
+          </select>
+        </>
+      )}
+      <div style={{ marginTop: presets.length ? 10 : 0 }}>
+        {(props?.sliders ? asArray(props.sliders) : QD_SLIDERS).map((s: any) => {
+          const [key, label, min, max] = Array.isArray(s) ? s : [s.key, s.label || s.key, s.min ?? -100, s.max ?? 100];
+          return (
+            <Range key={key} label={label} value={get(key)} min={min} max={max}
+              fmt={(v) => (v > 0 ? `+${v}` : String(v))}
+              onChange={(v) => change(key, v)} />
+          );
+        })}
+      </div>
+      <div className="panel-row wrap" style={{ marginTop: 9 }}>
+        {props?.onAuto ? (
+          <button type="button" className="compact-btn" onClick={() => props.onAuto()}>
+            <I d={ic2.wand} size={13} /> Auto tone</button>
+        ) : null}
+        {props?.onReset ? (
+          <button type="button" className="compact-btn" onClick={() => props.onReset()}>Reset</button>
+        ) : null}
+        {props?.onSync ? (
+          <button type="button" className="compact-btn" onClick={() => props.onSync()}>Sync settings</button>
+        ) : null}
+        {props?.onOpenDevelop ? (
+          <button type="button" className="compact-btn primary" onClick={() => props.onOpenDevelop()}>
+            <I d={ic2.sliders} size={13} /> Open in Develop</button>
+        ) : null}
+      </div>
+      <p className="approx-note"><strong>Approximation:</strong> Quick Develop nudges the same
+        canvas edit stack as Develop — it is not Adobe Camera Raw processing.</p>
+    </div>
+  );
+}
+
+/* ---------------- EnhancePanel ---------------- */
+export function EnhancePanel(props: any) {
+  const values = props?.values || props?.settings || {};
+  const [denoise, setDenoise] = useState<number>(values.denoise ?? props?.denoise ?? 40);
+  const [upscale, setUpscale] = useState<number>(values.upscale ?? props?.upscale ?? 2);
+  const [sharpen, setSharpen] = useState<number>(values.sharpen ?? props?.sharpen ?? 25);
+  const busy = Boolean(props?.busy);
+  const run = (action: string) => {
+    const settings = { denoise, upscale, sharpen };
+    props?.onEnhance?.(action, settings);
+    if (action === "denoise") props?.onDenoise?.(settings);
+    if (action === "upscale") props?.onUpscale?.(settings);
+    if (action === "content-aware") props?.onContentAware?.(settings);
+    if (action === "mask-subject") props?.onMask?.("subject", settings);
+    if (action === "mask-sky") props?.onMask?.("sky", settings);
+  };
+  return (
+    <div className="enhance-panel">
+      <Range label="Denoise" value={denoise} min={0} max={100} fmt={(v) => `${v}%`}
+        onChange={(v) => { setDenoise(v); props?.onChange?.("denoise", v); }} />
+      <Range label="Sharpen" value={sharpen} min={0} max={100} fmt={(v) => `${v}%`}
+        onChange={(v) => { setSharpen(v); props?.onChange?.("sharpen", v); }} />
+      <label className="compact-label" htmlFor="enhance-upscale">Upscale</label>
+      <select id="enhance-upscale" className="compact-select" value={upscale}
+        onChange={(e) => { const v = Number(e.target.value); setUpscale(v); props?.onChange?.("upscale", v); }}>
+        <option value={1}>No upscale (1×)</option>
+        <option value={2}>2× canvas upscale</option>
+        <option value={4}>4× canvas upscale</option>
+      </select>
+      <div className="enhance-row" style={{ marginTop: 10 }}>
+        <span className="grow"><strong>Denoise + upscale</strong>
+          <small>Canvas smoothing and resampling, baked into a new copy.</small></span>
+        <button type="button" className="compact-btn primary" disabled={busy}
+          onClick={() => run("enhance")}>
+          <I d={ic2.spark} size={13} /> {busy ? "Working…" : "Enhance"}</button>
+      </div>
+      <div className="enhance-row">
+        <span className="grow"><strong>Subject / sky mask</strong>
+          <small>Heuristic colour-and-position guess, then refine by brush.</small></span>
+        <button type="button" className="compact-btn" disabled={busy}
+          onClick={() => run("mask-subject")}>Subject</button>
+        <button type="button" className="compact-btn" disabled={busy}
+          onClick={() => run("mask-sky")}>Sky</button>
+      </div>
+      <div className="enhance-row">
+        <span className="grow"><strong>Content-aware fill</strong>
+          <small>Nearby-pixel approximation for small spots and edges.</small></span>
+        <button type="button" className="compact-btn" disabled={busy}
+          onClick={() => run("content-aware")}>Fill</button>
+      </div>
+      {props?.status ? <p className="status-line ok"><span className="dot" />{props.status}</p> : null}
+      <p className="approx-note"><strong>Honest limit:</strong> no Adobe AI here. Denoise and
+        upscale are canvas operations, masks are heuristic, and content-aware fill is an
+        approximation — check edges and fine detail before exporting.</p>
+    </div>
+  );
+}
+
+/* ---------------- BatchExportPanel ---------------- */
+export function BatchExportPanel(props: any) {
+  const count = props?.count ?? asArray(props?.photos).length ?? 0;
+  const [format, setFormat] = useState<string>(props?.format || "jpeg");
+  const [quality, setQuality] = useState<number>(props?.quality ?? 88);
+  const [longEdge, setLongEdge] = useState<number>(props?.longEdge ?? 3000);
+  const [colorSpace, setColorSpace] = useState<string>(props?.colorSpace || "srgb");
+  const [watermark, setWatermark] = useState<boolean>(Boolean(props?.watermark));
+  const [watermarkText, setWatermarkText] = useState<string>(props?.watermarkText || "");
+  const busy = Boolean(props?.busy);
+  const progress = typeof props?.progress === "number"
+    ? Math.max(0, Math.min(100, props.progress)) : null;
+  const settings = () => ({ format, quality, longEdge, colorSpace, watermark, watermarkText });
+  const change = (k: string, v: any) => props?.onChange?.(k, v, { ...settings(), [k]: v });
+  return (
+    <div className="batch-export">
+      <p className="hint-text" style={{ marginBottom: 9 }}>
+        Export {count} photo{count === 1 ? "" : "s"} with the full edit stack baked in.
+        Originals are never modified.</p>
+      <label className="compact-label" htmlFor="batch-format">Format</label>
+      <select id="batch-format" className="compact-select" value={format}
+        onChange={(e) => { setFormat(e.target.value); change("format", e.target.value); }}>
+        <option value="jpeg">JPEG</option>
+        <option value="png">PNG</option>
+        <option value="webp">WebP</option>
+      </select>
+      <label className="compact-label" htmlFor="batch-size">Long edge</label>
+      <select id="batch-size" className="compact-select" value={longEdge}
+        onChange={(e) => { const v = Number(e.target.value); setLongEdge(v); change("longEdge", v); }}>
+        <option value={1200}>1200 px — web</option>
+        <option value={2048}>2048 px — sharing</option>
+        <option value={3000}>3000 px — large</option>
+        <option value={4000}>4000 px — maximum</option>
+        <option value={0}>Original size (canvas permitting)</option>
+      </select>
+      <label className="compact-label" htmlFor="batch-space">Colour space</label>
+      <select id="batch-space" className="compact-select" value={colorSpace}
+        onChange={(e) => { setColorSpace(e.target.value); change("colorSpace", e.target.value); }}>
+        <option value="srgb">sRGB</option>
+        <option value="p3">Display P3 (approximation)</option>
+      </select>
+      {format !== "png" && (
+        <Range label="Quality" value={quality} min={40} max={100} fmt={(v) => `${v}%`}
+          onChange={(v) => { setQuality(v); change("quality", v); }} />
+      )}
+      <button type="button" className={`toggle-row ${watermark ? "on" : ""}`}
+        aria-pressed={watermark}
+        onClick={() => { const v = !watermark; setWatermark(v); change("watermark", v); }}>
+        <span className="box">{watermark ? <I d={ic.check} size={12} /> : null}</span>
+        Watermark<span className="hint">drawn on export</span>
+      </button>
+      {watermark && (
+        <input className="compact-input" value={watermarkText} placeholder="Watermark text"
+          aria-label="Watermark text"
+          onChange={(e) => { setWatermarkText(e.target.value); change("watermarkText", e.target.value); }} />
+      )}
+      {progress != null && (
+        <div className="export-progress" role="progressbar" aria-valuenow={Math.round(progress)}
+          aria-valuemin={0} aria-valuemax={100} aria-label="Export progress">
+          <i style={{ width: `${progress}%` }} /></div>
+      )}
+      {props?.status ? <p className="status-line"><span className="dot" />{props.status}</p> : null}
+      <button type="button" className="compact-btn primary block" style={{ marginTop: 9 }}
+        disabled={busy || !count}
+        onClick={() => { props?.onExport?.(settings()); props?.onBatchExport?.(settings()); }}>
+        <I d={ic2.download} size={14} /> {busy ? "Exporting…" : `Export ${count} photo${count === 1 ? "" : "s"}`}
+      </button>
+      <p className="approx-note"><strong>Note:</strong> Display P3 export is an approximation —
+        the canvas pipeline is sRGB-based, so colours may shift slightly in P3 viewers.
+        Pixel-level edits cap the long edge so phones stay responsive.</p>
+    </div>
+  );
+}
+
+/* ---------------- SharedAlbumPanel ---------------- */
+export function SharedAlbumPanel(props: any) {
+  const album = props?.album || {};
+  const link = props?.link || props?.url || album.link || album.url || "";
+  const shared = Boolean(props?.shared ?? props?.enabled ?? album.shared ?? link);
+  const configured = props?.configured ?? props?.mode === "cloud";
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    if (props?.onCopy) { props.onCopy(link); }
+    else if (link && navigator?.clipboard) {
+      try { await navigator.clipboard.writeText(link); } catch { /* link stays visible to copy by hand */ }
+    }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2200);
+  };
+  return (
+    <div className="shared-album">
+      <p className={`status-line ${configured ? "ok" : "off"}`} style={{ marginTop: 0 }}>
+        <span className="dot" />
+        {configured
+          ? (shared ? "Shared album is live. Anyone with the link can view it."
+                    : "Cloud storage is connected, so a shared album link can be created.")
+          : "Sync is off: sharing needs the storage env vars connected first. Nothing is public."}
+      </p>
+      {props?.title || album.title || album.name ? (
+        <p className="hint-text">{props?.title || album.title || album.name}
+          {props?.count != null ? ` · ${props.count} photos` : ""}</p>
+      ) : null}
+      {shared && link ? (
+        <div className="shared-link-row">
+          <input className="compact-input" value={link} readOnly aria-label="Shared album link"
+            onFocus={(e) => e.target.select()} />
+          <button type="button" className="compact-btn" onClick={copy}>
+            <I d={ic2.link} size={13} /> {copied ? "Copied" : "Copy"}</button>
+        </div>
+      ) : null}
+      <div className="panel-row wrap">
+        {!shared && (props?.onCreate || props?.onShare || props?.onToggle) ? (
+          <button type="button" className="compact-btn primary" disabled={!configured && !props?.allowLocal}
+            onClick={() => { props?.onCreate?.(); props?.onShare?.(); props?.onToggle?.(true); }}>
+            <I d={ic2.share} size={13} /> Create shared album</button>
+        ) : null}
+        {shared && (props?.onRevoke || props?.onToggle) ? (
+          <button type="button" className="compact-btn danger"
+            onClick={() => { props?.onRevoke?.(); props?.onToggle?.(false); }}>
+            Stop sharing</button>
+        ) : null}
+        {props?.onOpen && link ? (
+          <button type="button" className="compact-btn" onClick={() => props.onOpen(link)}>Open album</button>
+        ) : null}
+      </div>
+      <p className="approx-note"><strong>Honest limit:</strong> a shared album only exists when
+        cloud sync is configured via env vars. On this device alone there is no public link,
+        and stopping sharing revokes the link rather than recalling copies already downloaded.</p>
+    </div>
+  );
+}

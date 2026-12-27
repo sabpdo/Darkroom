@@ -1,0 +1,2875 @@
+"use client";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Aspect, Collection, CoverCrop, Edits, Flag, Grading, HSL_BANDS, HslBandName, Library, Mask, MaskType,
+  Photo, Preset, QueueItem, applyPreset, aspectValue, defaultEdits, emptyLibrary, filterCss,
+  hasAdvancedEdits, newMask, normalizeEdits, normalizeLibrary, normalizePreset, presetFromEdits,
+  LENS_PROFILES, CAMERA_PROFILES, CALIBRATION_PRESETS,
+  applyLensProfile, applyCameraProfile, applyCalibrationPreset,
+} from "@/lib/types";
+import { loadImage, renderEdited } from "@/lib/render";
+import { CollectionCoverPanel, ColorWheel, Histogram, PublishQueuePanel, Range, Section, ToneCurve, type Section as PortfolioSection } from "./panels";
+
+/* Sabrina's private photo editor. Module layout follows the familiar
+   Library / Develop / Map / Book / Slideshow / Print arrangement.
+   No third-party logos or branding; icons are drawn paths, no emoji.
+   Newer per-photo fields (keywords, faces, GPS, EXIF, snapshots, history,
+   smart previews, comments, enhance) are read/written defensively via
+   `any` so this page keeps working whether or not lib/types.ts has been
+   extended with them yet. lib/audit.ts is loaded dynamically if present. */
+
+/* ---------------- icons (drawn, no emoji) ---------------- */
+const I = ({ d, size = 17, fill = false }: { d: string; size?: number; fill?: boolean }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill={fill ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d} /></svg>
+);
+const icon = {
+  upload: "M12 16V4m0 0 4 4m-4-4L8 8M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",
+  lock: "M6 11V8a6 6 0 1 1 12 0v3M5 11h14v9H5zM12 15v2",
+  plus: "M12 5v14M5 12h14",
+  star: "M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z",
+  flag: "M5 21V4m0 1h11l-2.5 3.5L16 12H5",
+  x: "M6 6l12 12M18 6L6 18",
+  check: "M4.5 12.5 10 18 19.5 6.5",
+  copy: "M9 9h10v11H9zM5 15H4V4h11v1",
+  paste: "M9 4h6v3H9zM9 5H6v15h12V5h-3",
+  download: "M12 4v12m0 0 4-4m-4 4-4-4M4 19h16",
+  trash: "M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13",
+  search: "M11 5a6 6 0 1 0 0 12 6 6 0 0 0 0-12zm4.5 10.5L20 20",
+  image: "M4 5h16v14H4zM4 15l5-5 4 4 3-3 4 4M9 9h.01",
+  layers: "M12 3 3 8l9 5 9-5zM3 13l9 5 9-5",
+  inbox: "M4 13l2-8h12l2 8v6H4zM4 13h5l1.5 2h3L15 13h5",
+  sliders: "M5 7h9M18 7h1M5 17h3M12 17h7M16 4v6M10 14v6",
+  send: "M4 12 20 4l-5 16-3.5-6.5zM11.5 13.5 20 4",
+  pencil: "M4 20l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19z",
+  eye: "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zm9.5-3a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+  compare: "M12 3v18M12 5H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h6M12 5h6a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-6",
+  chart: "M4 20V10M10 20V4M16 20v-8M22 20H2",
+  brush: "M4 20c3 0 5-1.5 5-4L15.5 9.5a2.1 2.1 0 0 0-3-3L6 13c-2.5 0-4 2-4 4l2 3zM14 5l5 5",
+  heal: "M7 21a4 4 0 0 1-4-4c0-3 2-5 4-5h10v9zM13 4l7 7M17 3l4 4",
+  aperture: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zm0 5a4 4 0 1 0 0 8 4 4 0 0 0 0-8z",
+  wheel: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 3v9l7.8 4.5M12 12L4.2 16.5",
+  bookmark: "M6 3h12v18l-6-4.5L6 21z",
+  queue: "M4 6h13M4 12h13M4 18h8M19 15l3 3-3 3",
+  cover: "M4 5h16v14H4zM4 5l8 7 8-7",
+  undo: "M8 5 4 9l4 4M4 9h9a7 7 0 0 1 0 14h-3",
+  crop: "M6 2v14a2 2 0 0 0 2 2h14M2 6h14a2 2 0 0 1 2 2v14",
+  flip: "M12 3v18M7 8l-4 4 4 4M17 8l4 4-4 4",
+  rotate: "M20 12a8 8 0 1 1-2.3-5.6M20 3v5h-5",
+  pin: "M12 21s-7-6.2-7-11a7 7 0 0 1 14 0c0 4.8-7 11-7 11zm0-8.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z",
+  book: "M5 3h14v18H5zM5 3v18M9 7h6M9 11h6",
+  play: "M7 4l13 8-13 8z",
+  pause: "M7 4h4v16H7zM13 4h4v16h-4z",
+  printer: "M7 8V3h10v5M7 17H4V8h16v9h-3M7 14h10v7H7z",
+  folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
+  camera: "M4 8h3l2-3h6l2 3h3v11H4zM12 16a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z",
+  tag: "M3 12V4h8l9 9-8 8zM7.5 7.5h.01",
+  face: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9 10h.01M15 10h.01M8.5 15a5 5 0 0 0 7 0",
+  share: "M12 3v12m0-12L8 7m4-4 4 4M5 13v7h14v-7",
+  comment: "M4 5h16v11H9l-5 4z",
+  history: "M4 12a8 8 0 1 1 2.3 5.6M4 21v-5h5M12 8v4l3 2",
+  sparkle: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9z",
+  expand: "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5",
+  prev: "M15 5l-7 7 7 7",
+  next: "M9 5l7 7-7 7",
+  panel: "M4 5h16v14H4zM9 5v14",
+};
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now());
+const edited = (raw: Edits) => { const e = normalizeEdits(raw);
+  return e.exposure !== 0 || e.contrast !== 0 || e.saturation !== 0 || e.zoom !== 1 || e.aspect !== "original" || e.focalX !== 50 || e.focalY !== 50 || hasAdvancedEdits(e); };
+type Module = "library" | "develop" | "map" | "book" | "slideshow" | "print";
+const MODULES: { id: Module; label: string }[] = [
+  { id: "library", label: "Library" }, { id: "develop", label: "Develop" },
+  { id: "map", label: "Map" }, { id: "book", label: "Book" },
+  { id: "slideshow", label: "Slideshow" }, { id: "print", label: "Print" },
+];
+const RAW_EXT = [".dng", ".cr3", ".cr2", ".nef", ".arw", ".raf", ".orf", ".rw2"];
+const isRaw = (name: string) => RAW_EXT.some((x) => name.toLowerCase().endsWith(x));
+const px = (p: Photo): any => p as any; // defensive access to newer fields
+const keywordsOf = (p: Photo): string[] => Array.isArray(px(p).keywords) ? px(p).keywords : [];
+const facesOf = (p: Photo): any[] => Array.isArray(px(p).faceTags) ? px(p).faceTags : Array.isArray(px(p).faces) ? px(p).faces : [];
+const gpsOf = (p: Photo): { lat: number; lon: number } | null => {
+  const g = px(p).gps;
+  const lon = g?.lng ?? g?.lon ?? px(p).exif?.gpsLng;
+  const lat = g?.lat ?? px(p).exif?.gpsLat;
+  return Number.isFinite(Number(lat)) && Number.isFinite(Number(lon)) && lat !== undefined
+    ? { lat: Number(lat), lon: Number(lon) } : null;
+};
+const downloadBlob = (blob: Blob, name: string) => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+};
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/* lib/audit.ts is optional / may land concurrently: load it dynamically and
+   use whatever helpers it exports, with local fallbacks otherwise. */
+let auditCache: any = undefined;
+async function audit(): Promise<any> {
+  if (auditCache !== undefined) return auditCache;
+  try { auditCache = await import("@/lib/audit" as any); }
+  catch { auditCache = null; }
+  return auditCache;
+}
+async function auditCall(names: string[], ...args: any[]): Promise<any> {
+  const mod = await audit(); if (!mod) return undefined;
+  for (const n of names) {
+    const fn = mod[n] || mod.default?.[n];
+    if (typeof fn === "function") { try { return await fn(...args); } catch { return undefined; } }
+  }
+  return undefined;
+}
+
+/* ---------------- on-device storage (IndexedDB) ---------------- */
+function idb(): Promise<IDBDatabase> {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open("sabrina-lightroom", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("kv");
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+}
+async function idbGet(): Promise<Library | null> {
+  try {
+    const db = await idb();
+    return await new Promise((res) => {
+      const q = db.transaction("kv").objectStore("kv").get("library");
+      q.onsuccess = () => res((q.result as Library) || null); q.onerror = () => res(null);
+    });
+  } catch { return null; }
+}
+async function idbPut(lib: Library) {
+  try {
+    const db = await idb();
+    db.transaction("kv", "readwrite").objectStore("kv").put(lib, "library");
+  } catch { /* storage full/blocked: library stays in memory for this visit */ }
+}
+
+async function shrinkForUpload(file: File): Promise<File> {
+  if (file.size <= 3_800_000 || isRaw(file.name)) return file;
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await loadImage(url);
+    const scale = Math.min(1, 3000 / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement("canvas");
+    c.width = Math.round(img.naturalWidth * scale); c.height = Math.round(img.naturalHeight * scale);
+    c.getContext("2d")!.drawImage(img, 0, 0, c.width, c.height);
+    const blob = await new Promise<Blob | null>((res) => c.toBlob(res, "image/jpeg", 0.9));
+    if (blob && blob.size < file.size) return new File([blob], file.name.replace(/\.\w+$/, "") + ".jpg", { type: "image/jpeg" });
+    return file;
+  } finally { URL.revokeObjectURL(url); }
+}
+function samplePhoto(name: string, stops: string[], sort: number): Photo {
+  const c = document.createElement("canvas"); c.width = 1200; c.height = 900;
+  const x = c.getContext("2d")!;
+  const g = x.createLinearGradient(0, 0, 1200, 900);
+  stops.forEach((s, i) => g.addColorStop(i / (stops.length - 1), s));
+  x.fillStyle = g; x.fillRect(0, 0, 1200, 900);
+  x.fillStyle = "rgba(255,253,248,.85)"; x.beginPath(); x.arc(880, 240, 110, 0, 7); x.fill();
+  x.fillStyle = "rgba(43,38,32,.28)";
+  x.beginPath(); x.moveTo(0, 900); x.lineTo(420, 480); x.lineTo(760, 900); x.closePath(); x.fill();
+  x.fillStyle = "rgba(43,38,32,.45)";
+  x.beginPath(); x.moveTo(430, 900); x.lineTo(860, 540); x.lineTo(1200, 900); x.closePath(); x.fill();
+  return {
+    id: uid(), name, caption: "", src: c.toDataURL("image/jpeg", 0.9), rating: 0, flag: "none",
+    edits: defaultEdits(), memberships: [], sort, createdAt: Date.now(), sample: true,
+  };
+}
+/* Placeholder frame for a RAW file whose embedded preview we could not read. */
+function rawPlaceholder(name: string): string {
+  const c = document.createElement("canvas"); c.width = 1200; c.height = 900;
+  const x = c.getContext("2d")!;
+  x.fillStyle = "#333"; x.fillRect(0, 0, 1200, 900);
+  x.strokeStyle = "#D9A05B"; x.lineWidth = 6; x.strokeRect(60, 60, 1080, 780);
+  x.fillStyle = "#F1E8D8"; x.textAlign = "center";
+  x.font = "600 54px Georgia, serif"; x.fillText("RAW", 600, 400);
+  x.font = "30px sans-serif"; x.fillStyle = "#A99F8D";
+  x.fillText(name.slice(0, 42), 600, 470);
+  x.font = "24px sans-serif";
+  x.fillText("Embedded preview not readable in this browser.", 600, 530);
+  x.fillText("Export a JPEG from your camera app to edit it here.", 600, 570);
+  return c.toDataURL("image/jpeg", 0.9);
+}
+
+/* -------- minimal JPEG EXIF reader (fallback when lib/audit is absent) -------- */
+async function readExif(file: File): Promise<any> {
+  const viaAudit = await auditCall(["readExif", "parseExif", "extractExif", "getExif"], file);
+  if (viaAudit && typeof viaAudit === "object") return viaAudit;
+  try {
+    const buf = new Uint8Array(await file.slice(0, 262144).arrayBuffer());
+    if (buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+    let off = 2;
+    while (off + 4 < buf.length) {
+      if (buf[off] !== 0xff) break;
+      const marker = buf[off + 1], size = (buf[off + 2] << 8) | buf[off + 3];
+      if (marker === 0xe1 && buf[off + 4] === 0x45 && buf[off + 5] === 0x78) { // "Ex"
+        return parseTiff(buf.subarray(off + 10, off + 2 + size));
+      }
+      off += 2 + size;
+    }
+  } catch { /* not a JPEG or no EXIF */ }
+  return null;
+}
+function parseTiff(t: Uint8Array): any {
+  const le = t[0] === 0x49;
+  const u16 = (o: number) => le ? t[o] | (t[o + 1] << 8) : (t[o] << 8) | t[o + 1];
+  const u32 = (o: number) => le
+    ? (t[o] | (t[o + 1] << 8) | (t[o + 2] << 16) | (t[o + 3] << 24)) >>> 0
+    : ((t[o] << 24) | (t[o + 1] << 16) | (t[o + 2] << 8) | t[o + 3]) >>> 0;
+  const typeSize: Record<number, number> = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8 };
+  const readVal = (type: number, count: number, valOff: number): any => {
+    const bytes = typeSize[type] * count;
+    const o = bytes <= 4 ? valOff : u32(valOff);
+    if (type === 2) return new TextDecoder().decode(t.subarray(o, o + count)).replace(/\0+$/, "").trim();
+    const nums: number[] = [];
+    for (let i = 0; i < count; i++) {
+      if (type === 3) nums.push(u16(o + i * 2));
+      else if (type === 4 || type === 9) nums.push(u32(o + i * 4));
+      else if (type === 5 || type === 10) { const d = u32(o + i * 8 + 4); nums.push(d ? u32(o + i * 8) / d : 0); }
+      else nums.push(t[o + i]);
+    }
+    return count === 1 ? nums[0] : nums;
+  };
+  const readIfd = (o: number): Record<number, any> => {
+    const out: Record<number, any> = {};
+    if (o <= 0 || o + 2 > t.length) return out;
+    const n = u16(o);
+    for (let i = 0; i < n; i++) {
+      const e = o + 2 + i * 12; if (e + 12 > t.length) break;
+      try { out[u16(e)] = readVal(u16(e + 2), u32(e + 4), e + 8); } catch { /* skip tag */ }
+    }
+    return out;
+  };
+  const ifd0 = readIfd(u32(4));
+  const exif = ifd0[0x8769] ? readIfd(ifd0[0x8769]) : {};
+  const gpsIfd = ifd0[0x8825] ? readIfd(ifd0[0x8825]) : {};
+  const dms = (v: any) => Array.isArray(v) && v.length >= 3 ? v[0] + v[1] / 60 + v[2] / 3600 : null;
+  let gps = null;
+  const lat = dms(gpsIfd[2]), lon = dms(gpsIfd[4]);
+  if (lat !== null && lon !== null) gps = {
+    lat: gpsIfd[1] === "S" ? -lat : lat, lon: gpsIfd[3] === "W" ? -lon : lon,
+  };
+  const out: any = {
+    make: ifd0[0x010f] || undefined, model: ifd0[0x0110] || undefined,
+    dateTime: exif[0x9003] || ifd0[0x0132] || undefined,
+    iso: exif[0x8827] || undefined,
+    fNumber: exif[0x829d] ? Math.round(exif[0x829d] * 10) / 10 : undefined,
+    exposureTime: exif[0x829a] || undefined,
+    focalLength: exif[0x920a] ? Math.round(exif[0x920a]) : undefined,
+    lens: exif[0xa434] || undefined, gps,
+  };
+  return Object.values(out).some((v) => v !== undefined && v !== null) ? out : null;
+}
+
+/* -------- tiny PDF writer (JPEG pages) for Book / Print export -------- */
+type PdfItem = { dataUrl: string; x: number; y: number; w: number; h: number; caption?: string };
+async function buildPdf(pages: { w: number; h: number; items: PdfItem[] }[]): Promise<Blob> {
+  const enc = new TextEncoder();
+  const chunks: Uint8Array[] = []; let length = 0;
+  const push = (b: Uint8Array | string) => { const u = typeof b === "string" ? enc.encode(b) : b; chunks.push(u); length += u.length; };
+  const offsets: number[] = [];
+  const objects: (string | Uint8Array)[][] = []; // per object: parts
+  const addObj = (parts: (string | Uint8Array)[]) => { objects.push(parts); return objects.length; };
+  const catalogId = 1, pagesId = 2;
+  objects.push([], []); // placeholders
+  const pageIds: number[] = [];
+  for (const page of pages) {
+    const xrefs: string[] = []; let content = "";
+    for (const item of page.items) {
+      const img = await loadImage(item.dataUrl);
+      const b64 = item.dataUrl.split(",")[1] || "";
+      const bin = atob(b64); const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const imgId = addObj([
+        `<< /Type /XObject /Subtype /Image /Width ${img.naturalWidth} /Height ${img.naturalHeight} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${bytes.length} >>\nstream\n`,
+        bytes, "\nendstream",
+      ]);
+      const name = `Im${imgId}`;
+      xrefs.push(`/${name} ${imgId} 0 R`);
+      const y = page.h - item.y - item.h;
+      content += `q ${item.w.toFixed(1)} 0 0 ${item.h.toFixed(1)} ${item.x.toFixed(1)} ${y.toFixed(1)} cm /${name} Do Q\n`;
+      if (item.caption) {
+        const safe = item.caption.replace(/[\\()]/g, " ").slice(0, 90);
+        content += `BT /F1 10 Tf 0.25 0.22 0.19 rg ${item.x.toFixed(1)} ${(y - 14).toFixed(1)} Td (${safe}) Tj ET\n`;
+      }
+    }
+    const contentId = addObj([`<< /Length ${enc.encode(content).length} >>\nstream\n${content}endstream`]);
+    const pageId = addObj([`<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 ${page.w} ${page.h}] /Contents ${contentId} 0 R /Resources << /XObject << ${xrefs.join(" ")} >> /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>`]);
+    pageIds.push(pageId);
+  }
+  objects[catalogId - 1] = [`<< /Type /Catalog /Pages ${pagesId} 0 R >>`];
+  objects[pagesId - 1] = [`<< /Type /Pages /Kids [${pageIds.map((i) => `${i} 0 R`).join(" ")}] /Count ${pageIds.length} >>`];
+  push("%PDF-1.4\n");
+  objects.forEach((parts, i) => {
+    offsets[i] = length;
+    push(`${i + 1} 0 obj\n`); parts.forEach(push); push("\nendobj\n");
+  });
+  const xrefAt = length;
+  push(`xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`);
+  offsets.forEach((o) => push(`${String(o).padStart(10, "0")} 00000 n \n`));
+  push(`trailer\n<< /Size ${objects.length + 1} /Root ${catalogId} 0 R >>\nstartxref\n${xrefAt}\n%%EOF`);
+  return new Blob(chunks as BlobPart[], { type: "application/pdf" });
+}
+
+const PAPER: Record<string, { w: number; h: number; label: string }> = {
+  letter: { w: 612, h: 792, label: "US Letter (8.5×11 in)" },
+  a4: { w: 595, h: 842, label: "A4 (210×297 mm)" },
+  "4x6": { w: 288, h: 432, label: "4×6 in" },
+  "5x7": { w: 360, h: 504, label: "5×7 in" },
+  "8x10": { w: 576, h: 720, label: "8×10 in" },
+  square: { w: 612, h: 612, label: "Square book (8.5×8.5 in)" },
+};
+
+type View = "all" | "pool" | "picks" | "rejects" | string;
+
+export default function Page() {
+  const [phase, setPhase] = useState<"loading" | "locked" | "setup" | "open">("loading");
+  const [localPreview, setLocalPreview] = useState(false);
+  const [password, setPassword] = useState("");
+  const [loginError, setLoginError] = useState("");
+  const [lib, setLib] = useState<Library>(emptyLibrary());
+  const [mode, setMode] = useState<"device" | "cloud">("device");
+  const [saveState, setSaveState] = useState("");
+  const [module, setModule] = useState<Module>("library");
+  const [view, setView] = useState<View>("pool");
+  const [folderFilter, setFolderFilter] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [flagFilter, setFlagFilter] = useState<"all" | Flag>("all");
+  const [minRating, setMinRating] = useState(0);
+  const [sortMode, setSortMode] = useState<"manual" | "newest" | "name" | "rating">("manual");
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [clipboard, setClipboard] = useState<string[]>([]);
+  const [toast, setToast] = useState("");
+  const [newName, setNewName] = useState("");
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [renameText, setRenameText] = useState("");
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<string | null>(null);
+  const [fileOver, setFileOver] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [busy, setBusy] = useState("");
+  const [settingsClipboard, setSettingsClipboard] = useState<Edits | null>(null);
+  const [publishInfo, setPublishInfo] = useState<{ configured: boolean; sections: PortfolioSection[] } | null>(null);
+  const [isMobile, setIsMobile] = useState(false);
+  const [leftOpen, setLeftOpen] = useState(false);
+  const [rightOpen, setRightOpen] = useState(false);
+  const [online, setOnline] = useState(true);
+  const [watchName, setWatchName] = useState("");
+  const [keywordText, setKeywordText] = useState("");
+  const [faceText, setFaceText] = useState("");
+  const [commentText, setCommentText] = useState("");
+  const [albumCommentText, setAlbumCommentText] = useState("");
+  const [snapshotName, setSnapshotName] = useState("");
+  const [gpsLat, setGpsLat] = useState(""); const [gpsLon, setGpsLon] = useState("");
+  const [exportOpen, setExportOpen] = useState(false);
+  const [expWatermark, setExpWatermark] = useState("");
+  const [expTemplate, setExpTemplate] = useState("{name}-{seq}");
+  const [expColor, setExpColor] = useState("sRGB");
+  const [expUpscale, setExpUpscale] = useState(1);
+  const [expFormat, setExpFormat] = useState<"jpeg" | "png">("jpeg");
+  const [bookPerPage, setBookPerPage] = useState(2);
+  const [bookPaper, setBookPaper] = useState("square");
+  const [bookCaptions, setBookCaptions] = useState(true);
+  const [bookTitle, setBookTitle] = useState("Sabrina — Photo Book");
+  const [printPaper, setPrintPaper] = useState("letter");
+  const [printTemplate, setPrintTemplate] = useState<"single" | "contact" | "two">("contact");
+  const [printMargin, setPrintMargin] = useState(36);
+  const [printCaptions, setPrintCaptions] = useState(false);
+  const [showInterval, setShowInterval] = useState(4);
+  const [showCaptions, setShowCaptions] = useState(true);
+  const [showPlaying, setShowPlaying] = useState(false);
+  const [showIndex, setShowIndex] = useState(0);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const cameraRef = useRef<HTMLInputElement>(null);
+  const catalogRef = useRef<HTMLInputElement>(null);
+  const loadedRef = useRef(false);
+  const toastTimer = useRef<any>(null);
+  const watchHandle = useRef<any>(null);
+  const watchSeen = useRef<Set<string>>(new Set());
+  const stageRef = useRef<HTMLDivElement>(null);
+  const historySuppress = useRef(0);
+  const historySeen = useRef<Record<string, string>>({});
+
+  const say = useCallback((msg: string) => {
+    setToast(msg); clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(""), 3800);
+  }, []);
+
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 900px)");
+    const apply = () => setIsMobile(mq.matches); apply();
+    mq.addEventListener("change", apply);
+    const onNet = () => setOnline(navigator.onLine); onNet();
+    window.addEventListener("online", onNet); window.addEventListener("offline", onNet);
+    return () => { mq.removeEventListener("change", apply);
+      window.removeEventListener("online", onNet); window.removeEventListener("offline", onNet); };
+  }, []);
+
+  const openLibrary = useCallback(async () => {
+    try {
+      const r = await fetch("/api/library"); const d = await r.json();
+      if (d.configured && d.library) { setMode("cloud"); setLib(normalizeLibrary(d.library)); }
+      else { setMode("device"); setLib(normalizeLibrary(await idbGet())); }
+    } catch { setMode("device"); setLib(normalizeLibrary(await idbGet())); }
+    fetch("/api/publish").then((r) => r.json())
+      .then((d) => setPublishInfo({ configured: Boolean(d.configured), sections: d.sections || [] }))
+      .catch(() => setPublishInfo({ configured: false, sections: [] }));
+    loadedRef.current = true; setPhase("open");
+  }, []);
+
+  useEffect(() => {
+    fetch("/api/session").then((r) => r.json()).then((d) => {
+      setLocalPreview(Boolean(d.localPreview));
+      if (d.setupNeeded) setPhase("setup");
+      else if (d.authed) openLibrary();
+      else setPhase("locked");
+    }).catch(() => setPhase("locked"));
+  }, [openLibrary]);
+
+  useEffect(() => {
+    if (!loadedRef.current || phase !== "open") return;
+    if (mode === "device") { idbPut(lib); setSaveState("Saved on this device"); return; }
+    setSaveState("Saving…");
+    const t = setTimeout(async () => {
+      try {
+        const r = await fetch("/api/library", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(lib) });
+        setSaveState(r.ok ? "Saved to your private library" : "Could not save — check your connection");
+      } catch { setSaveState("Could not save — check your connection"); }
+    }, 700);
+    return () => clearTimeout(t);
+  }, [lib, mode, phase]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { setExportOpen(false); if (module === "develop") setModule("library"); }
+      if (module === "slideshow") {
+        if (e.key === "ArrowRight") setShowIndex((i) => i + 1);
+        if (e.key === "ArrowLeft") setShowIndex((i) => Math.max(0, i - 1));
+        if (e.key === " ") { e.preventDefault(); setShowPlaying((p) => !p); }
+      }
+    };
+    window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey);
+  }, [module]);
+
+  const login = async (e: React.FormEvent) => {
+    e.preventDefault(); setLoginError("");
+    const r = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { setLoginError(d.error || "That password did not match. Try again."); return; }
+    setPassword(""); openLibrary();
+  };
+  const lock = async () => { await fetch("/api/logout", { method: "POST" }); loadedRef.current = false; setLib(emptyLibrary()); setPhase("locked"); };
+
+  /* ---------- derived ---------- */
+  const collections = useMemo(() => [...lib.collections].sort((a, b) => a.sort - b.sort), [lib.collections]);
+  const activeCollection = collections.find((c) => c.id === view) || null;
+  const folders = useMemo(() => {
+    const map = new Map<string, number>();
+    lib.photos.forEach((p) => { const f = px(p).folder; if (f) map.set(f, (map.get(f) || 0) + 1); });
+    return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  }, [lib.photos]);
+  const countFor = (v: View) =>
+    v === "all" ? lib.photos.length
+    : v === "pool" ? lib.photos.filter((p) => !p.memberships.length).length
+    : v === "picks" ? lib.photos.filter((p) => p.flag === "pick").length
+    : v === "rejects" ? lib.photos.filter((p) => p.flag === "reject").length
+    : lib.photos.filter((p) => p.memberships.some((m) => m.collectionId === v)).length;
+
+  const visible = useMemo(() => {
+    let list = lib.photos.filter((p) =>
+      view === "all" ? true
+      : view === "pool" ? !p.memberships.length
+      : view === "picks" ? p.flag === "pick"
+      : view === "rejects" ? p.flag === "reject"
+      : p.memberships.some((m) => m.collectionId === view));
+    if (folderFilter) list = list.filter((p) => px(p).folder === folderFilter);
+    if (flagFilter !== "all") list = list.filter((p) => p.flag === flagFilter);
+    if (minRating) list = list.filter((p) => p.rating >= minRating);
+    if (query.trim()) { const q = query.toLowerCase();
+      list = list.filter((p) => (p.name + " " + p.caption + " " + keywordsOf(p).join(" ") + " " +
+        facesOf(p).map((f: any) => f.name).join(" ")).toLowerCase().includes(q)); }
+    const manual = (p: Photo) => activeCollection ? (p.memberships.find((m) => m.collectionId === activeCollection.id)?.sort ?? 0) : p.sort;
+    return [...list].sort((a, b) =>
+      sortMode === "newest" ? b.createdAt - a.createdAt
+      : sortMode === "name" ? a.name.localeCompare(b.name)
+      : sortMode === "rating" ? b.rating - a.rating || manual(a) - manual(b)
+      : manual(a) - manual(b) || a.createdAt - b.createdAt);
+  }, [lib.photos, view, folderFilter, flagFilter, minRating, query, sortMode, activeCollection]);
+
+  const selectedIds = [...selected].filter((id) => lib.photos.some((p) => p.id === id));
+  const activePhoto = lib.photos.find((p) => p.id === activeId)
+    || lib.photos.find((p) => p.id === selectedIds[0]) || visible[0] || lib.photos[0] || null;
+  const workingSet = selectedIds.length
+    ? lib.photos.filter((p) => selectedIds.includes(p.id)) : visible;
+  const viewTitle = view === "all" ? "All Photographs" : view === "pool" ? "Unassigned" : view === "picks" ? "Picks" : view === "rejects" ? "Rejected" : activeCollection?.name || "Collection";
+  const syncLabel = mode === "cloud"
+    ? "Stored in your private library and synced to your devices. Sharing here is a local marker — no public link is created."
+    : "Stored on this device only. Sharing and comments stay on this device until private cloud storage is connected.";
+
+  /* history: record edit changes (debounced) for the active photo */
+  const activeEditsKey = activePhoto ? JSON.stringify(normalizeEdits(activePhoto.edits)) : "";
+  useEffect(() => {
+    if (!activePhoto || phase !== "open") return;
+    const id = activePhoto.id;
+    if (historySeen.current[id] === activeEditsKey) return;
+    const first = historySeen.current[id] === undefined;
+    historySeen.current[id] = activeEditsKey;
+    if (first || Date.now() < historySuppress.current) return;
+    const edits = JSON.parse(activeEditsKey);
+    const t = setTimeout(() => {
+      setLib((l) => ({ ...l, photos: l.photos.map((p) => {
+        if (p.id !== id) return p;
+        const hist: any[] = Array.isArray(px(p).history) ? px(p).history : [];
+        if (hist.length && JSON.stringify(hist[hist.length - 1].edits) === activeEditsKey) return p;
+        return { ...p, history: [...hist.slice(-29),
+          { id: uid(), label: "Edit", at: Date.now(), time: Date.now(), edits }] } as Photo;
+      }) }));
+    }, 900);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activePhoto?.id, activeEditsKey, phase]);
+
+  /* slideshow playback */
+  useEffect(() => {
+    if (!showPlaying || module !== "slideshow" || workingSet.length < 2) return;
+    const t = setInterval(() => setShowIndex((i) => (i + 1) % workingSet.length), Math.max(1, showInterval) * 1000);
+    return () => clearInterval(t);
+  }, [showPlaying, module, showInterval, workingSet.length]);
+
+  /* ---------- mutations ---------- */
+  const patchPhoto = (id: string, patch: Partial<Photo> & Record<string, any>) =>
+    setLib((l) => ({ ...l, photos: l.photos.map((p) => (p.id === id ? { ...p, ...patch } : p)) }));
+  const patchMany = (ids: string[], patch: Partial<Photo> & Record<string, any>) =>
+    setLib((l) => ({ ...l, photos: l.photos.map((p) => (ids.includes(p.id) ? { ...p, ...patch } : p)) }));
+  const patchCollection = (id: string, patch: Record<string, any>) =>
+    setLib((l) => ({ ...l, collections: l.collections.map((c) => (c.id === id ? { ...c, ...patch } : c)) }));
+
+  const addToCollection = (ids: string[], collectionId: string) => {
+    setLib((l) => {
+      let next = Math.max(0, ...l.photos.flatMap((p) => p.memberships.filter((m) => m.collectionId === collectionId).map((m) => m.sort))) + 10;
+      return { ...l, photos: l.photos.map((p) => ids.includes(p.id) && !p.memberships.some((m) => m.collectionId === collectionId)
+        ? { ...p, memberships: [...p.memberships, { collectionId, sort: next += 10 }] } : p) };
+    });
+    const c = collections.find((x) => x.id === collectionId);
+    say(ids.length === 1 ? `Added to ${c?.name || "collection"}.` : `${ids.length} photos added to ${c?.name || "collection"}.`);
+  };
+  const removeFromCollection = (ids: string[], collectionId: string) =>
+    setLib((l) => ({ ...l, photos: l.photos.map((p) => ids.includes(p.id)
+      ? { ...p, memberships: p.memberships.filter((m) => m.collectionId !== collectionId) } : p) }));
+  const unassign = (ids: string[]) => { patchMany(ids, { memberships: [] }); say("Moved back to Unassigned."); };
+
+  const duplicateInto = (ids: string[], collectionId: string | null, virtual = false) => {
+    const newIds: string[] = [];
+    setLib((l) => {
+      let sort = Math.max(0, ...l.photos.map((p) => p.sort)) + 10;
+      let memberSort = collectionId
+        ? Math.max(0, ...l.photos.flatMap((p) => p.memberships.filter((m) => m.collectionId === collectionId).map((m) => m.sort))) + 10 : 0;
+      const copies: Photo[] = [];
+      for (const id of ids) {
+        const src = l.photos.find((p) => p.id === id); if (!src) continue;
+        const copyCount = l.photos.filter((p) => px(p).virtualCopyOf === src.id).length + 1;
+        const copy: any = {
+          ...src, id: uid(),
+          name: virtual ? `${src.name.replace(/ Copy \d+$/, "")} Copy ${copyCount}`
+            : src.name.replace(/ copy$/, "") + " copy",
+          edits: JSON.parse(JSON.stringify(src.edits)), sort: sort += 10, createdAt: Date.now(),
+          memberships: collectionId ? [{ collectionId, sort: memberSort += 10 }]
+            : virtual ? src.memberships.map((m) => ({ ...m })) : [],
+          history: [], snapshots: [],
+        };
+        if (virtual) copy.virtualCopyOf = px(src).virtualCopyOf || src.id;
+        newIds.push(copy.id); copies.push(copy);
+      }
+      return { ...l, photos: [...l.photos, ...copies] };
+    });
+    say(virtual
+      ? "Virtual copy created — same original file, its own edit stack."
+      : ids.length === 1 ? "Copy made." : `${ids.length} copies made.`);
+    if (newIds[0]) setActiveId(newIds[0]);
+  };
+
+  const deletePhotos = (ids: string[]) => {
+    setLib((l) => ({ ...l, photos: l.photos.filter((p) => !ids.includes(p.id)),
+      publishQueue: l.publishQueue.filter((q) => !ids.includes(q.photoId) || q.status === "published") }));
+    setSelected(new Set()); if (activeId && ids.includes(activeId)) setActiveId(null);
+    setConfirmDelete(null); say(ids.length === 1 ? "Photo deleted." : `${ids.length} photos deleted.`);
+  };
+
+  const createCollection = () => {
+    const name = newName.trim(); if (!name) return;
+    const c: Collection = { id: uid(), name, sort: Math.max(0, ...collections.map((x) => x.sort)) + 10 };
+    setLib((l) => ({ ...l, collections: [...l.collections, c] }));
+    setNewName(""); setView(c.id); say(`Collection “${name}” created. Drag photos onto it, or add them from a photo.`);
+  };
+  const deleteCollection = (id: string) => {
+    setLib((l) => ({ ...l,
+      collections: l.collections.filter((c) => c.id !== id),
+      photos: l.photos.map((p) => ({ ...p, memberships: p.memberships.filter((m) => m.collectionId !== id) })),
+      coverCrops: l.coverCrops.filter((c) => !(c.targetType === "collection" && c.targetId === id)),
+    }));
+    if (view === id) setView("pool"); say("Collection deleted. Its photos are back in Unassigned unless they are in another collection.");
+  };
+
+  const reorder = (draggedId: string, targetId: string) => {
+    if (draggedId === targetId) return;
+    const ids = visible.map((p) => p.id);
+    const from = ids.indexOf(draggedId), to = ids.indexOf(targetId);
+    if (from < 0 || to < 0) return;
+    ids.splice(to, 0, ids.splice(from, 1)[0]);
+    setSortMode("manual");
+    setLib((l) => ({ ...l, photos: l.photos.map((p) => {
+      const idx = ids.indexOf(p.id); if (idx < 0) return p;
+      if (activeCollection) return { ...p, memberships: p.memberships.map((m) => m.collectionId === activeCollection.id ? { ...m, sort: (idx + 1) * 10 } : m) };
+      return { ...p, sort: (idx + 1) * 10 };
+    }) }));
+  };
+
+  /* ---------- import (images + RAW, EXIF/GPS, folders) ---------- */
+  const addFiles = async (files: FileList | File[], folderName?: string) => {
+    const incoming = [...files].filter((f) => f.type.startsWith("image/") || isRaw(f.name));
+    if (!incoming.length) { say("Choose image or RAW files (.dng, .cr3, .nef, .arw) to add."); return; }
+    setBusy(`Importing ${incoming.length} photo${incoming.length === 1 ? "" : "s"}…`);
+    const added: Photo[] = []; let rawNotes = 0;
+    let base = Math.max(0, ...lib.photos.map((p) => p.sort));
+    let memberBase = activeCollection
+      ? Math.max(0, ...lib.photos.flatMap((p) => p.memberships.filter((m) => m.collectionId === activeCollection.id).map((m) => m.sort))) : 0;
+    for (const file of incoming) {
+      try {
+        const rel = (file as any).webkitRelativePath as string | undefined;
+        const folder = folderName || (rel ? rel.split("/").slice(0, -1).join("/") : undefined);
+        const buffer = await file.arrayBuffer().catch(() => null);
+        const auditExif = buffer ? await auditCall(["parseExif"], buffer) : undefined;
+        const localExif = auditExif ? null : await readExif(file);
+        const exifData: any = auditExif || localExif;
+        const exifRecord = auditExif
+          ? (await auditCall(["exifToRecord"], auditExif)) || { ...(auditExif.raw || {}) }
+          : localExif ? Object.fromEntries(Object.entries(localExif)
+              .filter(([k, v]) => k !== "gps" && v !== undefined && v !== null)) : undefined;
+        const gps = exifData?.gps
+          ? { lat: exifData.gps.lat, lng: exifData.gps.lng ?? exifData.gps.lon } : undefined;
+        let src = "", pathname: string | undefined, rawPreview = false;
+        let rawInfo: any = undefined;
+        if (isRaw(file.name)) {
+          const preview = buffer
+            ? await auditCall(["extractEmbeddedJpegDataUrl"], buffer) : undefined;
+          rawInfo = buffer ? await auditCall(["detectRaw"], file.name, buffer) : undefined;
+          if (typeof preview === "string" && preview) { src = preview; rawPreview = true; }
+          else { src = rawPlaceholder(file.name); rawNotes++; }
+          if (!rawInfo) rawInfo = { format: (file.name.split(".").pop() || "RAW").toUpperCase(),
+            preview: rawPreview,
+            note: rawPreview ? "Editing the embedded JPEG preview; the RAW data is not developed here."
+              : "No embedded JPEG preview found, so there is nothing to edit here yet." };
+        } else if (mode === "cloud") {
+          const up = await shrinkForUpload(file);
+          const form = new FormData(); form.append("file", up);
+          const r = await fetch("/api/upload", { method: "POST", body: form });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(d.error || "Upload failed.");
+          src = d.src; pathname = d.pathname;
+        } else {
+          src = await new Promise<string>((res, rej) => {
+            const fr = new FileReader(); fr.onload = () => res(String(fr.result)); fr.onerror = rej; fr.readAsDataURL(file);
+          });
+        }
+        let dims: any = {};
+        try { const img = await loadImage(src); dims = { width: img.naturalWidth, height: img.naturalHeight }; } catch { /* placeholder */ }
+        added.push({
+          id: uid(), name: file.name.replace(/\.[^.]+$/, ""), caption: "", src, pathname,
+          rating: 0, flag: "none", edits: defaultEdits(), sort: base += 10,
+          createdAt: file.lastModified || Date.now(),
+          memberships: activeCollection ? [{ collectionId: activeCollection.id, sort: memberBase += 10 }] : [],
+          ...( { folder, exif: exifRecord, gps, raw: rawInfo,
+            keywords: [], faceTags: [], comments: [], snapshots: [], history: [],
+            fileName: file.name, ...dims } as any),
+        } as Photo);
+      } catch (err: any) { say(err?.message || "One photo could not be added."); }
+    }
+    if (added.length) {
+      setLib((l) => ({ ...l, photos: [...l.photos, ...added] }));
+      setActiveId(added[0].id);
+      say(rawNotes
+        ? `Imported ${added.length}. ${rawNotes} RAW file${rawNotes === 1 ? "" : "s"} had no readable embedded preview in this browser, so a labelled placeholder stands in — the RAW file itself was not developed.`
+        : activeCollection ? `Added to ${activeCollection.name}.` : "Added to your Unassigned pool.");
+    }
+    setBusy("");
+  };
+
+  /* watched folder via File System Access (Chromium); polls for new files */
+  const watchFolder = async () => {
+    const picker = (window as any).showDirectoryPicker;
+    if (!picker) { say("Watched folders need the File System Access API (Chrome/Edge on desktop). On this browser, use Add photos or camera capture instead."); return; }
+    try {
+      const handle = await picker();
+      watchHandle.current = handle; watchSeen.current = new Set();
+      setWatchName(handle.name);
+      say(`Watching “${handle.name}”. New photos dropped there import automatically while this page stays open.`);
+    } catch { /* user cancelled */ }
+  };
+  useEffect(() => {
+    if (!watchName) return;
+    let alive = true;
+    const poll = async () => {
+      const handle = watchHandle.current; if (!handle) return;
+      try {
+        const fresh: File[] = [];
+        for await (const entry of handle.values()) {
+          if (entry.kind !== "file") continue;
+          if (!(entry.name.match(/\.(jpe?g|png|webp|gif|heic|dng|cr3|cr2|nef|arw|raf|orf|rw2)$/i))) continue;
+          const file = await entry.getFile();
+          const key = `${entry.name}:${file.size}:${file.lastModified}`;
+          if (!watchSeen.current.has(key)) { watchSeen.current.add(key); fresh.push(file); }
+        }
+        if (alive && fresh.length) addFiles(fresh, watchName);
+      } catch { if (alive) { setWatchName(""); say("Watched-folder access ended (permission or folder moved). Pick the folder again to resume."); } }
+    };
+    poll();
+    const t = setInterval(poll, 6000);
+    return () => { alive = false; clearInterval(t); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [watchName]);
+
+  const addSamples = () => {
+    let base = Math.max(0, ...lib.photos.map((p) => p.sort));
+    const samples = [
+      samplePhoto("Sample — coast light", ["#E8D9B8", "#D99A6C", "#8C5A3C"], base += 10),
+      samplePhoto("Sample — morning hills", ["#DCE8D8", "#93B48C", "#4C7A4F"], base += 10),
+      samplePhoto("Sample — dusk water", ["#F3E2D6", "#C98A7A", "#5C4A5E"], base += 10),
+    ];
+    setLib((l) => ({ ...l, photos: [...l.photos, ...samples] }));
+    say("Three sample photos added so you can try rating, editing, and collections.");
+  };
+
+  /* ---------- export ---------- */
+  const colorSpaceId = () => expColor === "Display P3" ? "display-p3" as const
+    : expColor.startsWith("Adobe") ? "adobe-rgb" as const : "srgb" as const;
+  const renderForExport = async (photo: Photo, upscale: number, watermark: string,
+    format: "jpeg" | "png", colorSpace: "srgb" | "display-p3" | "adobe-rgb" = "srgb") => {
+    // renderEdited bakes watermark / colour-space matrix / 2x upscale itself;
+    // a 4x request renders 2x there and interpolates once more here.
+    const { blob, dataUrl } = await renderEdited(photo, 4000, {
+      watermarkText: watermark || undefined, colorSpace,
+      upscale: upscale >= 2 ? 2 : 1,
+    } as any);
+    if (format === "jpeg" && upscale < 4) return blob;
+    const img = await loadImage(dataUrl);
+    const extra = upscale >= 4 ? 2 : 1;
+    const c = document.createElement("canvas");
+    c.width = img.naturalWidth * extra; c.height = img.naturalHeight * extra;
+    const x = c.getContext("2d")!;
+    x.imageSmoothingEnabled = true; x.imageSmoothingQuality = "high";
+    x.drawImage(img, 0, 0, c.width, c.height);
+    return new Promise<Blob>((res) => c.toBlob((b) => res(b || new Blob()),
+      format === "png" ? "image/png" : "image/jpeg", 0.92));
+  };
+  const exportPhoto = async (photo: Photo) => {
+    setBusy("Preparing your download…");
+    try {
+      const blob = await renderForExport(photo, 1, "", "jpeg");
+      downloadBlob(blob, (photo.name || "photo").replace(/[^\w-]+/g, "-") + "-edited.jpg");
+      say("Edited photo downloaded. Your original is unchanged.");
+    } catch { say("That photo could not be exported. Try again."); }
+    setBusy("");
+  };
+  const batchExport = async () => {
+    const set = workingSet; if (!set.length) return;
+    setExportOpen(false); setBusy(`Exporting ${set.length} photos…`);
+    let done = 0;
+    for (let i = 0; i < set.length; i++) {
+      const photo = set[i];
+      try {
+        const blob = await renderForExport(photo, expUpscale, expWatermark, expFormat, colorSpaceId());
+        const viaAudit = await auditCall(["formatExportName"], expTemplate || "{name}", {
+          name: photo.name, date: photo.createdAt, seq: i + 1, rating: photo.rating,
+          collection: activeCollection?.name, ext: expFormat === "png" ? "png" : "jpg",
+        });
+        const name = typeof viaAudit === "string" && viaAudit ? viaAudit : (expTemplate || "{name}")
+          .replaceAll("{name}", (photo.name || "photo").replace(/[^\w-]+/g, "-"))
+          .replaceAll("{seq}", String(i + 1).padStart(3, "0"))
+          .replaceAll("{date}", new Date(photo.createdAt).toISOString().slice(0, 10))
+          .replaceAll("{rating}", String(photo.rating));
+        downloadBlob(blob, name.includes(".") ? name : `${name}.${expFormat === "png" ? "png" : "jpg"}`);
+        done++; await sleep(450); // sequential downloads, one at a time
+      } catch { /* keep going with the rest */ }
+    }
+    setBusy("");
+    say(`Exported ${done} of ${set.length} photos (${expColor}${expColor !== "sRGB" ? " matrix approximation, no ICC tag" : ""}${expUpscale > 1 ? `, ${expUpscale}× upscale (interpolated, not AI detail)` : ""}).`);
+  };
+
+  const toggleSelect = (id: string) =>
+    setSelected((s) => { const n = new Set(s); n.has(id) ? n.delete(id) : n.add(id); return n; });
+  const goModule = (m: Module) => {
+    if (m === "develop" && !activePhoto) { say("Add a photo first, then open Develop."); return; }
+    setModule(m); setLeftOpen(false); setRightOpen(false);
+  };
+
+  /* ---------- presets ---------- */
+  const savePreset = (name: string, edits: Edits) => {
+    const preset: Preset = { id: uid(), name: name.trim() || "Untitled preset", createdAt: Date.now(), settings: presetFromEdits(edits) };
+    setLib((l) => ({ ...l, presets: [...l.presets, preset] }));
+    say(`Preset “${preset.name}” saved. It keeps light, colour, crop, lens and grading settings; masks and healing stay with their photo.`);
+  };
+  const deletePreset = (id: string) => setLib((l) => ({ ...l, presets: l.presets.filter((x) => x.id !== id) }));
+  const importPresets = (raw: any) => {
+    const list = Array.isArray(raw) ? raw : Array.isArray(raw?.presets) ? raw.presets : [raw];
+    const incoming = list.map((r: any, i: number) => normalizePreset(r, i)).filter(Boolean) as Preset[];
+    if (!incoming.length) { say("That file did not contain any presets I could read."); return; }
+    setLib((l) => ({ ...l, presets: [...l.presets, ...incoming.map((x) => ({ ...x, id: uid() }))] }));
+    say(`${incoming.length} preset${incoming.length === 1 ? "" : "s"} imported.`);
+  };
+  const applyPresetTo = (ids: string[], preset: Preset) => {
+    setLib((l) => ({ ...l, photos: l.photos.map((ph) => ids.includes(ph.id)
+      ? { ...ph, edits: applyPreset(ph.edits, preset) } : ph) }));
+    say(`Preset “${preset.name}” applied to ${ids.length} photo${ids.length === 1 ? "" : "s"}.`);
+  };
+
+  /* ---------- smart previews / catalog backup ---------- */
+  const makeSmartPreviews = async (photos: Photo[]) => {
+    if (!photos.length) return;
+    setBusy("Building smart previews…"); let done = 0;
+    for (const photo of photos) {
+      try {
+        const viaAudit = await auditCall(["createSmartPreview"], photo.src, 512, 0.8);
+        let dataUrl = typeof viaAudit === "string" ? viaAudit : "";
+        if (!dataUrl) {
+          const img = await loadImage(photo.src);
+          const scale = Math.min(1, 512 / Math.max(img.naturalWidth, img.naturalHeight));
+          const c = document.createElement("canvas");
+          c.width = Math.max(1, Math.round(img.naturalWidth * scale));
+          c.height = Math.max(1, Math.round(img.naturalHeight * scale));
+          c.getContext("2d")!.drawImage(img, 0, 0, c.width, c.height);
+          dataUrl = c.toDataURL("image/jpeg", 0.8);
+        }
+        patchPhoto(photo.id, { smartPreview: dataUrl });
+        done++;
+      } catch { /* skip unreadable */ }
+    }
+    setBusy("");
+    say(`Smart previews built for ${done} photo${done === 1 ? "" : "s"} (small 512px copies stored with the catalog, so the grid still shows offline).`);
+  };
+  const exportCatalog = async () => {
+    const serialized = await auditCall(["serializeCatalog"], lib);
+    const text = typeof serialized === "string" ? serialized : JSON.stringify(
+      { app: "sabrina-lightroom", kind: "catalog-backup", version: 2,
+        exportedAt: new Date().toISOString(), library: lib }, null, 2);
+    downloadBlob(new Blob([text], { type: "application/json" }),
+      `catalog-backup-${new Date().toISOString().slice(0, 10)}.json`);
+    const meta = await auditCall(["makeBackupMeta"], lib, "Catalog backup", text.length);
+    if (meta) setLib((l) => ({ ...l, backups: [...((l as any).backups || []), meta] }));
+    say("Catalog backup downloaded (versioned JSON: collections, edits, presets, keywords, snapshots, history). Cloud-stored photo files are referenced, not embedded.");
+  };
+  const importCatalog = async (file: File) => {
+    try {
+      const text = await file.text();
+      const parsed = await auditCall(["parseCatalog"], text);
+      if (parsed?.library) {
+        setLib(normalizeLibrary(parsed.library)); setSelected(new Set()); setActiveId(null); setView("all");
+        say(`Catalog restored (version ${parsed.version}${parsed.warnings?.length ? `; ${parsed.warnings.join(" ")}` : ""}). It replaces the catalog in this ${mode === "cloud" ? "library" : "browser"}.`);
+        return;
+      }
+      const raw = JSON.parse(text);
+      const incoming = raw?.library || raw;
+      if (!incoming || !Array.isArray(incoming.photos)) throw new Error("shape");
+      setLib(normalizeLibrary(incoming)); setSelected(new Set()); setActiveId(null); setView("all");
+      say("Catalog restored from backup. It replaces the current catalog.");
+    } catch (err: any) {
+      say(err?.message && err.message !== "shape" ? err.message
+        : "That file could not be read as a catalog backup. Nothing was changed.");
+    }
+  };
+
+  /* ---------- publish queue + cover crops (existing behaviour) ---------- */
+  const coverFor = (targetType: "collection" | "section", targetId: string, targetName: string) =>
+    lib.coverCrops.find((c) => c.targetType === targetType &&
+      (targetId ? c.targetId === targetId : c.targetName.toLowerCase() === targetName.toLowerCase())) || null;
+  const saveCoverCrop = (crop: CoverCrop) =>
+    setLib((l) => ({ ...l, coverCrops: [...l.coverCrops.filter((c) =>
+      !(c.targetType === crop.targetType && (crop.targetId ? c.targetId === crop.targetId
+        : c.targetName.toLowerCase() === crop.targetName.toLowerCase()))), crop] }));
+  const queuePhotos = (photos: Photo[], sectionId: string, sectionTitle: string) => {
+    if (!photos.length || !sectionTitle.trim()) return;
+    const ready = Boolean(publishInfo?.configured && sectionId);
+    const items: QueueItem[] = photos.map((ph) => ({
+      id: uid(), photoId: ph.id, photoName: ph.name, sectionId, sectionTitle: sectionTitle.trim(),
+      status: ready ? "queued" : "waiting-setup",
+      message: ready ? "Ready. Tap Process queue to publish."
+        : "Waiting for portfolio setup. Stored here until publishing is connected.",
+      createdAt: Date.now(), updatedAt: Date.now(),
+    }));
+    setLib((l) => ({ ...l, publishQueue: [...l.publishQueue, ...items] }));
+    say(ready ? `${items.length} photo${items.length === 1 ? "" : "s"} queued for ${sectionTitle}.`
+      : `${items.length} photo${items.length === 1 ? "" : "s"} queued for ${sectionTitle}. Publishing is not connected yet, so they will wait here — nothing goes public.`);
+  };
+  const setQueueItem = (id: string, patch: Partial<QueueItem>) =>
+    setLib((l) => ({ ...l, publishQueue: l.publishQueue.map((q) => q.id === id ? { ...q, ...patch, updatedAt: Date.now() } : q) }));
+  const processQueue = async () => {
+    if (!publishInfo?.configured) { say("Publishing is not connected yet. Your queue is stored here and nothing has gone public."); return; }
+    const pending = lib.publishQueue.filter((q) => q.status === "queued" || q.status === "waiting-setup" || q.status === "failed");
+    if (!pending.length) { say("Nothing waiting in the publish queue."); return; }
+    setBusy("Publishing queue…");
+    let done = 0, failed = 0;
+    for (const item of pending) {
+      const photo = lib.photos.find((ph) => ph.id === item.photoId);
+      const section = publishInfo.sections.find((sec) => sec.id === item.sectionId)
+        || publishInfo.sections.find((sec) => sec.title.toLowerCase() === item.sectionTitle.toLowerCase());
+      if (!photo) { setQueueItem(item.id, { status: "failed", message: "This photo is no longer in your library." }); failed++; continue; }
+      if (!section) { setQueueItem(item.id, { status: "waiting-setup", message: `No portfolio section called “${item.sectionTitle}” yet.` }); failed++; continue; }
+      setQueueItem(item.id, { status: "publishing", sectionId: section.id, sectionTitle: section.title, message: "Publishing…" });
+      try {
+        const { dataUrl } = await renderEdited(photo, 2400);
+        const cover = coverFor("section", section.id, section.title);
+        const r = await fetch("/api/publish", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sectionId: section.id,
+            photos: [{ name: photo.name, caption: photo.caption || photo.name, dataUrl }],
+            coverCrop: cover ? { focalX: cover.focalX, focalY: cover.focalY, zoom: cover.zoom } : undefined }) });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d.error || "Publishing failed.");
+        setQueueItem(item.id, { status: "published", sectionId: section.id, sectionTitle: section.title,
+          message: cover ? (d.coverSynced ? "Published, and the section cover crop synced." : "Published. The cover crop could not sync this time.")
+            : "Published to your portfolio." });
+        if (cover && d.coverSynced) saveCoverCrop({ ...cover, targetId: section.id, targetName: section.title, syncState: "synced", updatedAt: Date.now() });
+        done++;
+      } catch (err: any) {
+        setQueueItem(item.id, { status: "failed", message: err?.message || "Publishing failed. Tap Process queue to retry." }); failed++;
+      }
+    }
+    setBusy("");
+    say(done ? `${done} published${failed ? `, ${failed} still waiting or failed — see the queue` : ""}. Your private originals stay here.`
+      : "Nothing published. See the queue for what each photo is waiting on.");
+  };
+  const syncSectionCover = async (cover: CoverCrop) => {
+    const section = publishInfo?.sections.find((sec) => sec.id === cover.targetId)
+      || publishInfo?.sections.find((sec) => sec.title.toLowerCase() === cover.targetName.toLowerCase());
+    if (!publishInfo?.configured || !section) {
+      saveCoverCrop({ ...cover, syncState: "waiting-setup", updatedAt: Date.now() });
+      say("Cover crop stored here. It will sync when publishing is connected and you publish or sync it.");
+      return;
+    }
+    try {
+      const r = await fetch("/api/publish", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sectionId: section.id, photos: [], coverCrop: { focalX: cover.focalX, focalY: cover.focalY, zoom: cover.zoom } }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.coverSynced) throw new Error(d.error || "Cover crop did not sync.");
+      saveCoverCrop({ ...cover, targetId: section.id, targetName: section.title, syncState: "synced", updatedAt: Date.now() });
+      say(`Cover crop synced to ${section.title} on your portfolio.`);
+    } catch (err: any) { say(err?.message || "Cover crop did not sync. It is still stored here."); }
+  };
+  const publishPanelFor = (candidates: Photo[], label: string, compact = false) => (
+    <PublishQueuePanel candidates={candidates} candidateLabel={label}
+      queue={compact && candidates[0] ? lib.publishQueue.filter((q) => q.photoId === candidates[0].id) : lib.publishQueue}
+      publishInfo={publishInfo} mode={mode} busy={busy} photos={lib.photos}
+      coverFor={coverFor} onSaveCover={saveCoverCrop} onQueue={queuePhotos}
+      onProcess={processQueue} onSyncCover={syncSectionCover}
+      onRemove={(id) => setLib((l) => ({ ...l, publishQueue: l.publishQueue.filter((q) => q.id !== id) }))}
+      onClearPublished={() => setLib((l) => ({ ...l, publishQueue: l.publishQueue.filter((q) => q.status !== "published") }))}
+      say={say} compact={compact} />
+  );
+
+  /* ---------- snapshots / history / enhance (shared by panels) ---------- */
+  const restoreEdits = (photo: Photo, edits: any, label: string) => {
+    historySuppress.current = Date.now() + 2500;
+    historySeen.current[photo.id] = JSON.stringify(normalizeEdits(edits));
+    patchPhoto(photo.id, { edits: normalizeEdits(JSON.parse(JSON.stringify(edits))) });
+    say(label);
+  };
+  const snapshotsHistory = (photo: Photo) => {
+    const snaps: any[] = Array.isArray(px(photo).snapshots) ? px(photo).snapshots : [];
+    const hist: any[] = Array.isArray(px(photo).history) ? px(photo).history : [];
+    return (
+      <>
+        <div className="side-label"><span>Snapshots</span></div>
+        <div className="new-collection">
+          <input value={snapshotName} onChange={(e) => setSnapshotName(e.target.value)}
+            placeholder="Snapshot name" aria-label="Snapshot name"
+            onKeyDown={(e) => e.key === "Enter" && createSnapshot(photo)} />
+          <button className="btn small" onClick={() => createSnapshot(photo)}><I d={icon.plus} size={14} /> Save</button>
+        </div>
+        {snaps.length === 0
+          ? <p className="side-note">No snapshots yet. Save the current edit stack under a name, then restore it any time.</p>
+          : [...snaps].reverse().map((s) => (
+            <div key={s.id} className="side-item" style={{ cursor: "default" }}>
+              <I d={icon.camera} size={15} />
+              <span className="grow" title={new Date(s.createdAt || s.time).toLocaleString()}>{s.name}</span>
+              <button className="mini-link" onClick={() => restoreEdits(photo, s.edits, `Snapshot “${s.name}” restored.`)}>Restore</button>
+              <button className="mini-btn" aria-label={`Delete snapshot ${s.name}`}
+                onClick={() => patchPhoto(photo.id, { snapshots: snaps.filter((x) => x.id !== s.id) })}>
+                <I d={icon.trash} size={13} /></button>
+            </div>
+          ))}
+        <div className="side-label"><span>History</span></div>
+        {hist.length === 0
+          ? <p className="side-note">Edit steps appear here as you work. Tap a step to go back to it.</p>
+          : [...hist].reverse().slice(0, 20).map((h, i) => (
+            <button key={h.id} className="side-item"
+              onClick={() => restoreEdits(photo, h.edits, `Back to the edit from ${new Date(h.at || h.time).toLocaleTimeString()}.`)}>
+              <I d={icon.history} size={15} />
+              <span className="grow">{i === 0 ? "Latest edit" : h.label || "Edit"}</span>
+              <span className="count">{new Date(h.at || h.time).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</span>
+            </button>
+          ))}
+        {hist.length > 0 && (
+          <button className="side-item" onClick={() => {
+            const prev = hist.length > 1 ? hist[hist.length - 2] : null;
+            if (prev) restoreEdits(photo, prev.edits, "Undid the last recorded edit step.");
+            else restoreEdits(photo, defaultEdits(), "Back to the unedited original.");
+          }}><I d={icon.undo} size={15} /><span className="grow">Undo last step</span></button>
+        )}
+      </>
+    );
+  };
+  const createSnapshot = (photo: Photo) => {
+    const snaps: any[] = Array.isArray(px(photo).snapshots) ? px(photo).snapshots : [];
+    const name = snapshotName.trim() || `Snapshot ${snaps.length + 1}`;
+    patchPhoto(photo.id, { snapshots: [...snaps,
+      { id: uid(), name, createdAt: Date.now(), time: Date.now(), edits: JSON.parse(JSON.stringify(normalizeEdits(photo.edits))) }] });
+    setSnapshotName(""); say(`Snapshot “${name}” saved with this photo.`);
+  };
+
+  /* Enhance + AI-style masks + profile selects, shown in Develop's right panel.
+     Values are stored on the photo (defensively) and mirrored into the real
+     edit stack (detail/masks/heal) so preview and export actually change. */
+  const enhancePanel = (photo: Photo) => {
+    const e = normalizeEdits(photo.edits);
+    const enh = e.enhance;
+    const setEnh = (patch: Partial<typeof enh>) =>
+      patchPhoto(photo.id, { edits: { ...e, enhance: { ...enh, ...patch } } });
+    const aiMask = (kind: "subject" | "sky" | "background" | "people", label: string) => {
+      const mask: Mask = { ...newMask(kind, uid(), e.masks.length + 1),
+        exposure: kind === "background" ? -18 : 22 };
+      patchPhoto(photo.id, { edits: { ...e, masks: [...e.masks, mask] } });
+      say(`${label} mask added. It is a colour/position approximation, not AI segmentation — tune its threshold and sliders in Masking.`);
+    };
+    return (
+      <>
+        <Section title="Enhance" defaultOpen={false}>
+          <p className="hint-text" style={{ marginTop: 0 }}>Approximations, not AI models: denoise blur-blends, sharpen overlays, upscale interpolates at export (no invented detail).</p>
+          <Range label="Denoise" value={enh.denoise} min={0} max={100} fmt={(v) => String(v)}
+            onChange={(v) => setEnh({ denoise: v })} />
+          <Range label="Sharpen" value={enh.enhanceSharpen} min={0} max={100} fmt={(v) => String(v)}
+            onChange={(v) => setEnh({ enhanceSharpen: v })} />
+          <div className="chip-row" style={{ margin: "8px 0" }}>
+            {([1, 2] as const).map((f) => (
+              <button key={f} className={`aspect-btn ${enh.upscale === f ? "on" : ""}`}
+                onClick={() => { setEnh({ upscale: f }); setExpUpscale(f); }}>Upscale {f}×</button>
+            ))}
+            <button className="aspect-btn" onClick={() => setExportOpen(true)}>
+              <I d={icon.download} size={13} /> Batch export…</button>
+          </div>
+          <button className={`check-row ${enh.contentAware ? "on" : ""}`} aria-pressed={enh.contentAware}
+            onClick={() => setEnh({ contentAware: !enh.contentAware })}>
+            <span className="box">{enh.contentAware && <I d={icon.check} size={13} />}</span>
+            Content-aware heal
+            <span className="hint">{enh.contentAware ? "Heal spots inpaint from surroundings" : "Off"}</span>
+          </button>
+          {enh.contentAware && <Range label="Fill strength" value={enh.contentAwareStrength} min={0} max={100}
+            fmt={(v) => String(v)} onChange={(v) => setEnh({ contentAwareStrength: v })} />}
+          <p className="hint-text">Or pick Content-aware in the Heal tool and tap a spot. The fill is inpainted from the ring of pixels around it — an approximation, not generative fill.</p>
+        </Section>
+        <Section title="AI Masks (approx.)" defaultOpen={false}>
+          <div className="chip-row">
+            {([["subject", "Subject"], ["sky", "Sky"], ["background", "Background"], ["people", "People"]] as const).map(([kind, label]) => (
+              <button key={kind} className="aspect-btn" onClick={() => aiMask(kind, label)}>
+                <I d={icon.sparkle} size={13} /> {label}</button>
+            ))}
+          </div>
+          <p className="hint-text" style={{ marginTop: 10 }}>Colour, brightness and position heuristics (sky = blue + bright + high in frame; subject = centre-weighted; people = placed zones + skin-tone hues). No machine-learning model — refine threshold, position and feather in Masking below.</p>
+        </Section>
+        <Section title="Profiles" defaultOpen={false}>
+          <div className="field"><label>Lens profile</label>
+            <select value={px(photo).lensProfileId || "none"} aria-label="Lens profile"
+              onChange={(ev) => {
+                const prof = LENS_PROFILES.find((x) => x.id === ev.target.value);
+                patchPhoto(photo.id, { lensProfileId: ev.target.value,
+                  edits: applyLensProfile(e, ev.target.value) });
+                say(prof ? `${prof.name}: ${prof.note}` : "Lens profile applied.");
+              }}>
+              {LENS_PROFILES.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+            </select></div>
+          <div className="field"><label>Camera profile</label>
+            <select defaultValue="" aria-label="Camera profile"
+              onChange={(ev) => {
+                const prof = CAMERA_PROFILES.find((x) => x.id === ev.target.value);
+                if (!prof) return;
+                patchPhoto(photo.id, { cameraProfileId: prof.id,
+                  edits: applyCameraProfile(e, prof.id) });
+                say(`${prof.name}: ${prof.note} Masks, healing and crop stayed with this photo.`);
+                ev.target.value = "";
+              }}>
+              <option value="">Apply camera profile…</option>
+              {CAMERA_PROFILES.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+            </select></div>
+          <div className="field"><label>Calibration preset</label>
+            <select defaultValue="" aria-label="Calibration preset"
+              onChange={(ev) => {
+                const prof = CALIBRATION_PRESETS.find((x) => x.id === ev.target.value);
+                if (!prof) return;
+                patchPhoto(photo.id, { calibrationPresetId: prof.id,
+                  edits: applyCalibrationPreset(e, prof.id) });
+                say(`${prof.name}: ${prof.note}`);
+                ev.target.value = "";
+              }}>
+              <option value="">Apply calibration preset…</option>
+              {CALIBRATION_PRESETS.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+            </select></div>
+          <p className="hint-text">Generic starting points that set the manual sliders — not measured per-lens or per-camera profiles.</p>
+        </Section>
+      </>
+    );
+  };
+
+  /* ---------- login / setup screens ---------- */
+  if (phase === "loading") return <div className="login-wrap"><div className="login-card"><div className="login-mark"><span /></div><h1>Photo Editor</h1><p>Opening your private library…</p></div></div>;
+  if (phase === "setup") return (
+    <div className="login-wrap"><div className="login-card">
+      <div className="login-mark"><span /></div><h1>Photo Editor</h1>
+      <p>Your private photo library.</p>
+      <div className="setup-note">This library is not set up yet, so it stays locked. Add your password in your site settings, then redeploy — after that, this page will ask for that password.</div>
+    </div></div>
+  );
+  if (phase === "locked") return (
+    <div className="login-wrap"><form className="login-card" onSubmit={login}>
+      <div className="login-mark"><span /></div><h1>Photo Editor</h1>
+      <p>Your private photo library. Nothing here is public until you publish it.</p>
+      {localPreview && <div className="setup-note">Local preview: no password is set on this computer yet, so you can open the library to try it. The live site stays locked until a password is added.</div>}
+      {loginError && <div className="error-note">{loginError}</div>}
+      {!localPreview && (
+        <div className="field"><label htmlFor="pw">Password</label>
+          <input id="pw" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Your private password" autoFocus /></div>
+      )}
+      <button className="btn block" type="submit"><I d={icon.lock} /> {localPreview ? "Open local preview" : "Open my library"}</button>
+    </form></div>
+  );
+
+  const sideItem = (v: View, label: string, ic: string) => (
+    <button key={v} className={`side-item ${view === v && !folderFilter ? "active" : ""} ${dropTarget === v ? "drop-over" : ""}`}
+      onClick={() => { setView(v); setFolderFilter(null); setSelected(new Set()); }}
+      onDragOver={(e) => { if (dragId) { e.preventDefault(); setDropTarget(v); } }}
+      onDragLeave={() => setDropTarget(null)}
+      onDrop={(e) => {
+        e.preventDefault(); setDropTarget(null); if (!dragId) return;
+        const ids = selected.has(dragId) && selected.size > 1 ? selectedIds : [dragId];
+        if (v === "pool") unassign(ids);
+        else if (v !== "all" && v !== "picks" && v !== "rejects") addToCollection(ids, v);
+        setDragId(null);
+      }}>
+      <I d={ic} size={16} /><span className="grow">{label}</span><span className="count">{countFor(v)}</span>
+    </button>
+  );
+
+  const collectionsBlock = (withManage: boolean) => (
+    <>
+      <div className="side-label"><span>Collections</span>
+        {activeCollection && <span className="count">{countFor(activeCollection.id)}</span>}</div>
+      {collections.length === 0 && <p className="side-note">No collections yet. Make one below, then drag photos onto it.</p>}
+      {collections.map((c) => renaming === c.id && withManage ? (
+        <div key={c.id} className="side-item active">
+          <input className="rename-input" value={renameText} autoFocus aria-label="Collection name"
+            onChange={(e) => setRenameText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && renameText.trim()) {
+                patchCollection(c.id, { name: renameText.trim() }); setRenaming(null);
+              } if (e.key === "Escape") setRenaming(null);
+            }} />
+          <button className="mini-btn" aria-label="Save name" onClick={() => {
+            if (renameText.trim()) patchCollection(c.id, { name: renameText.trim() });
+            setRenaming(null);
+          }}><I d={icon.check} size={15} /></button>
+        </div>
+      ) : (
+        <button key={c.id} className={`side-item ${view === c.id && !folderFilter ? "active" : ""} ${dropTarget === c.id ? "drop-over" : ""}`}
+          onClick={() => { setView(c.id); setFolderFilter(null); setSelected(new Set()); }}
+          onDragOver={(e) => { if (dragId) { e.preventDefault(); setDropTarget(c.id); } }}
+          onDragLeave={() => setDropTarget(null)}
+          onDrop={(e) => {
+            e.preventDefault(); setDropTarget(null); if (!dragId) return;
+            addToCollection(selected.has(dragId) && selected.size > 1 ? selectedIds : [dragId], c.id);
+            setDragId(null);
+          }}>
+          <I d={icon.layers} size={16} /><span className="grow">{c.name}</span>
+          {((lib as any).sharedAlbums || []).some((a: any) => a.collectionId === c.id) && <I d={icon.share} size={13} />}
+          <span className="count">{countFor(c.id)}</span>
+          {withManage && <>
+            <span className="mini-btn" role="button" aria-label={`Rename ${c.name}`} title="Rename"
+              onClick={(e) => { e.stopPropagation(); setRenaming(c.id); setRenameText(c.name); }}><I d={icon.pencil} size={13} /></span>
+            <span className="mini-btn" role="button" aria-label={`Delete ${c.name}`} title="Delete collection"
+              onClick={(e) => { e.stopPropagation(); if (confirmDelete === c.id) deleteCollection(c.id); else { setConfirmDelete(c.id); say(`Tap the bin again to delete “${c.name}”. Photos are not deleted.`); } }}>
+              <I d={icon.trash} size={13} /></span>
+          </>}
+        </button>
+      ))}
+      {withManage && (
+        <div className="new-collection">
+          <input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="New collection"
+            aria-label="New collection name" onKeyDown={(e) => e.key === "Enter" && createCollection()} />
+          <button className="btn small" onClick={createCollection} disabled={!newName.trim()}><I d={icon.plus} size={14} /> Add</button>
+        </div>
+      )}
+    </>
+  );
+
+  const importBlock = (
+    <>
+      <div className="side-label"><span>Import</span></div>
+      <button className="side-item" onClick={() => fileRef.current?.click()} disabled={Boolean(busy)}>
+        <I d={icon.upload} size={15} /><span className="grow">{busy || "Import photos / RAW"}</span></button>
+      <button className="side-item" onClick={() => cameraRef.current?.click()}>
+        <I d={icon.camera} size={15} /><span className="grow">Camera capture</span></button>
+      <button className="side-item" onClick={watchFolder}>
+        <I d={icon.folder} size={15} /><span className="grow">{watchName ? `Watching: ${watchName}` : "Watch a folder…"}</span></button>
+      {watchName && <button className="side-item" onClick={() => { watchHandle.current = null; setWatchName(""); say("Stopped watching that folder."); }}>
+        <I d={icon.x} size={15} /><span className="grow">Stop watching</span></button>}
+      <p className="side-note">RAW (.dng .cr3 .nef .arw) imports use the embedded preview when the browser can read one; the RAW data itself is not developed here. Tethered capture is not available in a browser — shoot to a watched folder instead and new frames import automatically.</p>
+      <div className="side-label"><span>Catalog</span></div>
+      <button className="side-item" onClick={exportCatalog}>
+        <I d={icon.download} size={15} /><span className="grow">Back up catalog (JSON)</span></button>
+      <button className="side-item" onClick={() => catalogRef.current?.click()}>
+        <I d={icon.upload} size={15} /><span className="grow">Restore catalog…</span></button>
+      <button className="side-item" onClick={() => makeSmartPreviews(workingSet)}>
+        <I d={icon.sparkle} size={15} /><span className="grow">Build smart previews{selectedIds.length ? ` (${selectedIds.length})` : ""}</span></button>
+      <p className="side-note">{online
+        ? "Smart previews are small copies stored with the catalog so the grid still works offline."
+        : "You are offline — showing smart previews where they exist. Edits keep saving locally and sync when you reconnect."}</p>
+    </>
+  );
+
+  const leftPanel = () => {
+    if (module === "library") return (
+      <>
+        <div className="side-label"><span>Catalog</span></div>
+        {sideItem("all", "All Photographs", icon.image)}
+        {sideItem("pool", "Unassigned", icon.inbox)}
+        {sideItem("picks", "Picks", icon.flag)}
+        {sideItem("rejects", "Rejected", icon.x)}
+        <div className="side-label"><span>Folders</span></div>
+        {folders.length === 0
+          ? <p className="side-note">Folders appear when you import from a watched folder or a folder upload.</p>
+          : folders.map(([name, count]) => (
+            <button key={name} className={`side-item ${folderFilter === name ? "active" : ""}`}
+              onClick={() => { setFolderFilter(folderFilter === name ? null : name); setView("all"); }}>
+              <I d={icon.folder} size={15} /><span className="grow">{name}</span>
+              <span className="count">{count}</span></button>
+          ))}
+        {collectionsBlock(true)}
+        {importBlock}
+        <div className="side-label"><span>Presets</span></div>
+        {lib.presets.length === 0
+          ? <p className="side-note">No presets yet. Save one in Develop.</p>
+          : lib.presets.map((preset) => (
+            <button key={preset.id} className="side-item"
+              onClick={() => {
+                const ids = selectedIds.length ? selectedIds : activePhoto ? [activePhoto.id] : [];
+                if (!ids.length) { say("Select photos first, then tap a preset."); return; }
+                applyPresetTo(ids, preset);
+              }}>
+              <I d={icon.bookmark} size={15} /><span className="grow">{preset.name}</span>
+            </button>
+          ))}
+        {mode === "device" && <p className="side-note" style={{ marginTop: 14 }}>
+          Photos live only in this browser right now. Once private storage is connected, they sync to your library instead.</p>}
+      </>
+    );
+    if (module === "map") {
+      const withGps = lib.photos.filter((p) => gpsOf(p)).length;
+      return (
+        <>
+          <div className="side-label"><span>Map</span></div>
+          <div className="side-item" style={{ cursor: "default" }}><I d={icon.pin} size={15} />
+            <span className="grow">With GPS</span><span className="count">{withGps}</span></div>
+          <div className="side-item" style={{ cursor: "default" }}><I d={icon.image} size={15} />
+            <span className="grow">No location yet</span><span className="count">{lib.photos.length - withGps}</span></div>
+          <p className="side-note">A coordinate plot, not a street map — no map tiles are loaded, so nothing about your locations leaves this page. Set GPS manually on the right, or import photos whose EXIF carries it.</p>
+          {collectionsBlock(false)}
+        </>
+      );
+    }
+    if (module === "book") return (
+      <>
+        <div className="side-label"><span>Book Settings</span></div>
+        <div className="field"><label>Book title</label>
+          <input value={bookTitle} onChange={(e) => setBookTitle(e.target.value)} /></div>
+        <div className="field"><label>Size</label>
+          <select value={bookPaper} onChange={(e) => setBookPaper(e.target.value)}>
+            {Object.entries(PAPER).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
+          </select></div>
+        <div className="side-label"><span>Layout</span></div>
+        {[1, 2, 4].map((n) => (
+          <button key={n} className={`side-item ${bookPerPage === n ? "active" : ""}`} onClick={() => setBookPerPage(n)}>
+            <I d={icon.book} size={15} /><span className="grow">{n} photo{n === 1 ? "" : "s"} per page</span></button>
+        ))}
+        <button className={`side-item ${bookCaptions ? "active" : ""}`} onClick={() => setBookCaptions(!bookCaptions)}>
+          <I d={icon.comment} size={15} /><span className="grow">Captions {bookCaptions ? "on" : "off"}</span></button>
+        <p className="side-note">Pages use {selectedIds.length ? `the ${selectedIds.length} selected photos` : "the photos shown in the filmstrip"}, in filmstrip order.</p>
+        {collectionsBlock(false)}
+      </>
+    );
+    if (module === "slideshow") return (
+      <>
+        <div className="side-label"><span>Playback</span></div>
+        <Range label="Interval" value={showInterval} min={1} max={30} fmt={(v) => v + "s"} onChange={setShowInterval} />
+        <button className={`side-item ${showCaptions ? "active" : ""}`} onClick={() => setShowCaptions(!showCaptions)}>
+          <I d={icon.comment} size={15} /><span className="grow">Captions {showCaptions ? "on" : "off"}</span></button>
+        <button className="side-item" onClick={() => setShowPlaying(!showPlaying)}>
+          <I d={showPlaying ? icon.pause : icon.play} size={15} />
+          <span className="grow">{showPlaying ? "Pause" : "Play"} slideshow</span></button>
+        <button className="side-item" onClick={() => stageRef.current?.requestFullscreen?.().catch(() => say("Fullscreen was blocked by the browser."))}>
+          <I d={icon.expand} size={15} /><span className="grow">Fullscreen</span></button>
+        <p className="side-note">Source: {selectedIds.length ? `${selectedIds.length} selected photos` : `${visible.length} photos shown`}. Arrow keys move, space plays/pauses.</p>
+        {collectionsBlock(false)}
+      </>
+    );
+    if (module === "print") return (
+      <>
+        <div className="side-label"><span>Layout Style</span></div>
+        {([["single", "Single image"], ["two", "Two per page"], ["contact", "Contact sheet"]] as const).map(([id, label]) => (
+          <button key={id} className={`side-item ${printTemplate === id ? "active" : ""}`} onClick={() => setPrintTemplate(id)}>
+            <I d={icon.printer} size={15} /><span className="grow">{label}</span></button>
+        ))}
+        <div className="side-label"><span>Paper</span></div>
+        {Object.entries(PAPER).map(([k, v]) => (
+          <button key={k} className={`side-item ${printPaper === k ? "active" : ""}`} onClick={() => setPrintPaper(k)}>
+            <I d={icon.book} size={15} /><span className="grow">{v.label}</span></button>
+        ))}
+        {collectionsBlock(false)}
+      </>
+    );
+    return null; // develop has its own left panel inside Editor
+  };
+
+  /* right panel for Library: Quick Develop / Keywording / Metadata */
+  const libraryRight = () => {
+    if (!activePhoto) return <p className="side-note">Add a photo to see Quick Develop, keywords and metadata here.</p>;
+    const photo = activePhoto;
+    const e = normalizeEdits(photo.edits);
+    const targets = selectedIds.length ? selectedIds : [photo.id];
+    const setQuick = (patch: Partial<Edits>) =>
+      setLib((l) => ({ ...l, photos: l.photos.map((p) => targets.includes(p.id)
+        ? { ...p, edits: { ...normalizeEdits(p.edits), ...patch } } : p) }));
+    const exif = px(photo).exif || {};
+    const gps = gpsOf(photo);
+    const comments: any[] = Array.isArray(px(photo).comments) ? px(photo).comments : [];
+    const metaRow = (label: string, value: any) => value === undefined || value === null || value === "" ? null : (
+      <div key={label} style={{ display: "flex", justifyContent: "space-between", gap: 12, padding: "5px 0", borderBottom: "1px solid var(--line)", fontSize: 13 }}>
+        <span style={{ color: "var(--muted)" }}>{label}</span>
+        <span style={{ textAlign: "right", wordBreak: "break-word" }}>{String(value)}</span>
+      </div>
+    );
+    return (
+      <>
+        {photo.src && <img src={photo.src} alt={photo.name}
+          style={{ width: "100%", aspectRatio: "4/3", objectFit: "cover", borderRadius: 12, border: "1px solid var(--line)", filter: filterCss(e) }} />}
+        <Section title="Quick Develop" defaultOpen={true}>
+          <p className="hint-text" style={{ marginTop: 0 }}>
+            {targets.length > 1 ? `Applies to ${targets.length} selected photos.` : "Applies to the active photo."}</p>
+          <div className="chip-row" style={{ marginBottom: 10 }}>
+            {([["As shot", 0, 0], ["Daylight", 8, 0], ["Cloudy", 22, 4], ["Shade", 34, 8], ["Tungsten", -38, -6]] as const).map(([label, temp, tint]) => (
+              <button key={label} className="aspect-btn"
+                onClick={() => setQuick({ basic: { ...e.basic, temp, tint } })}>{label}</button>
+            ))}
+          </div>
+          <Range label="Exposure" value={e.exposure} min={-100} max={100} fmt={(v) => (v > 0 ? "+" : "") + v}
+            onChange={(v) => setQuick({ exposure: v })} />
+          <Range label="Contrast" value={e.contrast} min={-100} max={100} fmt={(v) => (v > 0 ? "+" : "") + v}
+            onChange={(v) => setQuick({ contrast: v })} />
+          <Range label="Saturation" value={e.saturation} min={-100} max={100} fmt={(v) => (v > 0 ? "+" : "") + v}
+            onChange={(v) => setQuick({ saturation: v })} />
+          <Range label="Clarity" value={e.basic.clarity} min={-100} max={100} fmt={(v) => (v > 0 ? "+" : "") + v}
+            onChange={(v) => setQuick({ basic: { ...e.basic, clarity: v } })} />
+          {lib.presets.length > 0 && (
+            <div className="field"><label>Saved preset</label>
+              <select defaultValue="" aria-label="Apply preset"
+                onChange={(ev) => { const preset = lib.presets.find((x) => x.id === ev.target.value);
+                  ev.target.value = ""; if (preset) applyPresetTo(targets, preset); }}>
+                <option value="">Apply preset…</option>
+                {lib.presets.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+              </select></div>
+          )}
+          <div className="chip-row">
+            <button className="aspect-btn" onClick={() => goModule("develop")}><I d={icon.sliders} size={13} /> Open in Develop</button>
+            <button className="aspect-btn" onClick={() => setQuick(defaultEdits())}><I d={icon.undo} size={13} /> Reset</button>
+            <button className="aspect-btn" onClick={() => duplicateInto(targets, activeCollection?.id || null, true)}>
+              <I d={icon.copy} size={13} /> Virtual copy</button>
+            <button className="aspect-btn" onClick={() => setExportOpen(true)}>
+              <I d={icon.download} size={13} /> Export…</button>
+          </div>
+        </Section>
+        <Section title="Rating and Flag" defaultOpen={true}>
+          <div className="flag-row">
+            <span className="big-stars">{[1, 2, 3, 4, 5].map((n) => (
+              <button key={n} className={photo.rating >= n ? "filled" : ""} aria-label={`${n} stars`}
+                onClick={() => patchMany(targets, { rating: photo.rating === n ? 0 : n })}>
+                <I d={icon.star} size={22} fill={photo.rating >= n} /></button>))}
+            </span>
+            <button className={`flag-btn pick ${photo.flag === "pick" ? "on" : ""}`}
+              onClick={() => patchMany(targets, { flag: photo.flag === "pick" ? "none" : "pick" })}><I d={icon.flag} size={14} /> Pick</button>
+            <button className={`flag-btn reject ${photo.flag === "reject" ? "on" : ""}`}
+              onClick={() => patchMany(targets, { flag: photo.flag === "reject" ? "none" : "reject" })}><I d={icon.x} size={14} /> Reject</button>
+          </div>
+        </Section>
+        <Section title="Keywording" defaultOpen={true}>
+          <div className="chip-row" style={{ marginBottom: 10 }}>
+            {keywordsOf(photo).length === 0 && <span className="hint-text">No keywords yet.</span>}
+            {keywordsOf(photo).map((k) => (
+              <span key={k} className="aspect-btn" style={{ cursor: "default" }}>
+                <I d={icon.tag} size={12} /> {k}
+                <button className="mini-btn" aria-label={`Remove keyword ${k}`}
+                  onClick={() => setLib((l) => ({ ...l, photos: l.photos.map((p) =>
+                    targets.includes(p.id) ? { ...p, keywords: keywordsOf(p).filter((x) => x !== k) } as Photo : p) }))}>
+                  <I d={icon.x} size={12} /></button>
+              </span>
+            ))}
+          </div>
+          <div className="new-collection">
+            <input value={keywordText} onChange={(ev) => setKeywordText(ev.target.value)}
+              placeholder="Add keyword (comma separated)" aria-label="Add keyword"
+              onKeyDown={(ev) => ev.key === "Enter" && addKeywords(targets)} />
+            <button className="btn small" onClick={() => addKeywords(targets)}>Add</button>
+          </div>
+          {(() => {
+            const counts = new Map<string, number>();
+            lib.photos.forEach((p) => keywordsOf(p).forEach((k) => counts.set(k, (counts.get(k) || 0) + 1)));
+            const suggestions = [...counts.entries()]
+              .filter(([k]) => !keywordsOf(photo).includes(k))
+              .sort((a, b) => b[1] - a[1]).slice(0, 8);
+            return suggestions.length ? (
+              <div className="chip-row" style={{ marginTop: 10 }}>
+                <span className="hint-text" style={{ width: "100%" }}>Suggested from your catalog:</span>
+                {suggestions.map(([k, n]) => (
+                  <button key={k} className="aspect-btn" onClick={() => {
+                    setLib((l) => ({ ...l, photos: l.photos.map((p) => targets.includes(p.id)
+                      ? { ...p, keywords: [...new Set([...keywordsOf(p), k])] } as Photo : p) }));
+                  }}><I d={icon.plus} size={12} /> {k} ({n})</button>
+                ))}
+              </div>) : null;
+          })()}
+          <p className="hint-text" style={{ marginTop: 8 }}>Keywords are searchable from the filter bar{targets.length > 1 ? ` and apply to all ${targets.length} selected` : ""}.</p>
+        </Section>
+        <Section title="Faces (manual)" defaultOpen={false}>
+          <p className="hint-text" style={{ marginTop: 0 }}>Name the people in this photo by hand — there is no automatic face recognition here.</p>
+          {facesOf(photo).map((f: any) => (
+            <div key={f.id} className="preset-row">
+              <I d={icon.face} size={15} /><span className="grow">{f.name}</span>
+              <button className="mini-btn" aria-label={`Remove face tag ${f.name}`}
+                onClick={() => patchPhoto(photo.id, { faceTags: facesOf(photo).filter((x: any) => x.id !== f.id) })}>
+                <I d={icon.trash} size={14} /></button>
+            </div>
+          ))}
+          <div className="new-collection">
+            <input value={faceText} onChange={(ev) => setFaceText(ev.target.value)}
+              placeholder="Person's name" aria-label="Face tag name"
+              onKeyDown={(ev) => ev.key === "Enter" && addFace(photo)} />
+            <button className="btn small" onClick={() => addFace(photo)}>Tag</button>
+          </div>
+        </Section>
+        <Section title="Metadata" defaultOpen={true}>
+          <div className="field"><label>Name</label>
+            <input value={photo.name} onChange={(ev) => patchPhoto(photo.id, { name: ev.target.value })} /></div>
+          <div className="field"><label>Caption</label>
+            <input value={photo.caption} placeholder="A short caption"
+              onChange={(ev) => patchPhoto(photo.id, { caption: ev.target.value })} /></div>
+          {metaRow("File", px(photo).fileName)}
+          {metaRow("Folder", px(photo).folder)}
+          {metaRow("Dimensions", px(photo).width ? `${px(photo).width} × ${px(photo).height}` : undefined)}
+          {metaRow("Imported", new Date(photo.createdAt).toLocaleString())}
+          {metaRow("Camera", [exif.make, exif.model].filter(Boolean).join(" ") || undefined)}
+          {metaRow("Lens", exif.lensModel || exif.lens)}
+          {metaRow("Taken", exif.dateTimeOriginal || exif.dateTime)}
+          {metaRow("Exposure", exif.exposureTime ? `1/${Math.max(1, Math.round(1 / exif.exposureTime))}s` : undefined)}
+          {metaRow("Aperture", exif.fNumber ? `f/${exif.fNumber}` : undefined)}
+          {metaRow("ISO", exif.iso)}
+          {metaRow("Focal length", exif.focalLength ? `${exif.focalLength}mm` : undefined)}
+          {metaRow("GPS", gps ? `${gps.lat.toFixed(5)}, ${gps.lon.toFixed(5)}` : "Not set — add it in Map")}
+          {metaRow("Virtual copy of", px(photo).virtualCopyOf
+            ? (lib.photos.find((p) => p.id === px(photo).virtualCopyOf)?.name || "another photo") : undefined)}
+          {metaRow("Smart preview", px(photo).smartPreview ? "Built (offline-ready)" : "Not built")}
+          {metaRow("RAW", px(photo).raw ? `${px(photo).raw.format} — ${px(photo).raw.preview ? "embedded preview" : "no preview found"}` : undefined)}
+          {!exif.make && !exif.dateTime && <p className="hint-text" style={{ marginTop: 8 }}>
+            No EXIF found in this file (screenshots and exports often strip it). Keywords, caption and manual GPS still work.</p>}
+          <div className="chip-row" style={{ marginTop: 10 }}>
+            <button className="aspect-btn" onClick={() => makeSmartPreviews([photo])}>
+              <I d={icon.sparkle} size={13} /> Smart preview</button>
+            <button className="aspect-btn" onClick={() => exportPhoto(photo)}>
+              <I d={icon.download} size={13} /> Export JPEG</button>
+          </div>
+        </Section>
+        <Section title="Comments" defaultOpen={false}>
+          {comments.length === 0
+            ? <p className="hint-text" style={{ marginTop: 0 }}>No comments on this photo yet.</p>
+            : comments.map((c: any) => (
+              <div key={c.id} style={{ marginBottom: 10 }}>
+                <div style={{ fontSize: 13.5 }}>{c.text}</div>
+                <div className="hint-text">{c.author || "Sabrina"} · {new Date(c.at || c.time).toLocaleString()}</div>
+              </div>
+            ))}
+          <div className="new-collection">
+            <input value={commentText} onChange={(ev) => setCommentText(ev.target.value)}
+              placeholder="Add a comment" aria-label="Add a comment"
+              onKeyDown={(ev) => ev.key === "Enter" && addComment(photo)} />
+            <button className="btn small" onClick={() => addComment(photo)}>Post</button>
+          </div>
+          <p className="hint-text" style={{ marginTop: 8 }}>{syncLabel}</p>
+        </Section>
+        {activeCollection && albumSharing(activeCollection)}
+      </>
+    );
+  };
+  const addKeywords = (targets: string[]) => {
+    const words = keywordText.split(",").map((w) => w.trim()).filter(Boolean);
+    if (!words.length) return;
+    setLib((l) => ({ ...l, photos: l.photos.map((p) => targets.includes(p.id)
+      ? { ...p, keywords: [...new Set([...keywordsOf(p), ...words])] } as Photo : p) }));
+    setKeywordText("");
+    say(`Keyword${words.length === 1 ? "" : "s"} added to ${targets.length} photo${targets.length === 1 ? "" : "s"}.`);
+  };
+  const addFace = (photo: Photo) => {
+    const name = faceText.trim(); if (!name) return;
+    patchPhoto(photo.id, { faceTags: [...facesOf(photo), { id: uid(), name, x: 50, y: 40, r: 8 }] });
+    setFaceText(""); say(`${name} tagged in this photo (manual tag, searchable).`);
+  };
+  const addComment = (photo: Photo) => {
+    const text = commentText.trim(); if (!text) return;
+    const comments: any[] = Array.isArray(px(photo).comments) ? px(photo).comments : [];
+    patchPhoto(photo.id, { comments: [...comments, { id: uid(), author: "Sabrina", text, at: Date.now(), time: Date.now() }] });
+    setCommentText("");
+  };
+  const albumFor = (collection: Collection): any =>
+    ((lib as any).sharedAlbums || []).find((a: any) => a.collectionId === collection.id) || null;
+  const albumSharing = (collection: Collection) => {
+    const album = albumFor(collection);
+    const shared = Boolean(album);
+    const comments: any[] = Array.isArray(album?.comments) ? album.comments : [];
+    return (
+      <Section title="Shared Album" defaultOpen={false}>
+        <button className={`check-row ${shared ? "on" : ""}`} aria-pressed={shared}
+          onClick={() => {
+            if (shared) {
+              setLib((l) => ({ ...l, sharedAlbums: ((l as any).sharedAlbums || [])
+                .filter((a: any) => a.collectionId !== collection.id) } as Library));
+              say(`“${collection.name}” is private again. Album comments were removed with the shared album.`);
+            } else {
+              setLib((l) => ({ ...l, sharedAlbums: [...((l as any).sharedAlbums || []),
+                { id: uid(), name: collection.name, collectionId: collection.id,
+                  createdAt: Date.now(), updatedAt: Date.now(), comments: [] }] } as Library));
+              say(`“${collection.name}” is now a shared album. ${syncLabel}`);
+            }
+          }}>
+          <span className="box">{shared && <I d={icon.check} size={13} />}</span>
+          Shared album
+          <span className="hint">{shared ? (mode === "cloud" ? "Synced" : "This device") : "Private"}</span>
+        </button>
+        <p className="hint-text">{syncLabel}</p>
+        {comments.map((c: any) => (
+          <div key={c.id} style={{ marginBottom: 10 }}>
+            <div style={{ fontSize: 13.5 }}>{c.text}</div>
+            <div className="hint-text">{c.author || "Sabrina"} · {new Date(c.at || c.time).toLocaleString()}</div>
+          </div>
+        ))}
+        <div className="new-collection">
+          <input value={albumCommentText} onChange={(ev) => setAlbumCommentText(ev.target.value)}
+            placeholder="Comment on this album" aria-label="Comment on this album"
+            onKeyDown={(ev) => ev.key === "Enter" && addAlbumComment(collection)} />
+          <button className="btn small" onClick={() => addAlbumComment(collection)}>Post</button>
+        </div>
+      </Section>
+    );
+  };
+  const addAlbumComment = (collection: Collection) => {
+    const text = albumCommentText.trim(); if (!text) return;
+    setLib((l) => {
+      const albums: any[] = [...((l as any).sharedAlbums || [])];
+      const idx = albums.findIndex((a) => a.collectionId === collection.id);
+      const comment = { id: uid(), author: "Sabrina", text, at: Date.now(), time: Date.now() };
+      if (idx >= 0) albums[idx] = { ...albums[idx], updatedAt: Date.now(),
+        comments: [...(albums[idx].comments || []), comment] };
+      else albums.push({ id: uid(), name: collection.name, collectionId: collection.id,
+        createdAt: Date.now(), updatedAt: Date.now(), comments: [comment] });
+      return { ...l, sharedAlbums: albums } as Library;
+    });
+    setAlbumCommentText("");
+  };
+
+  /* ---------- Book / Print PDF ---------- */
+  const layoutPages = async (photos: Photo[], paper: { w: number; h: number },
+    perPage: number, margin: number, captions: boolean, title?: string) => {
+    const pages: { w: number; h: number; items: PdfItem[] }[] = [];
+    const cols = perPage === 1 ? 1 : perPage === 2 ? 1 : perPage <= 4 ? 2 : 3;
+    const rows = Math.ceil(perPage / cols);
+    const gap = 14;
+    const cellW = (paper.w - margin * 2 - gap * (cols - 1)) / cols;
+    const cellH = (paper.h - margin * 2 - gap * (rows - 1)) / rows;
+    if (title && photos[0]) {
+      const { dataUrl } = await renderEdited(photos[0], 1800);
+      pages.push({ w: paper.w, h: paper.h, items: [{
+        dataUrl, x: margin, y: margin + 40, w: paper.w - margin * 2,
+        h: paper.h - margin * 2 - 90, caption: title }] });
+    }
+    for (let i = 0; i < photos.length; i += perPage) {
+      const items: PdfItem[] = [];
+      for (let j = 0; j < perPage && i + j < photos.length; j++) {
+        const photo = photos[i + j];
+        const { dataUrl } = await renderEdited(photo, 1800);
+        const col = j % cols, row = Math.floor(j / cols);
+        items.push({ dataUrl,
+          x: margin + col * (cellW + gap), y: margin + row * (cellH + gap),
+          w: cellW, h: cellH - (captions ? 18 : 0),
+          caption: captions ? (photo.caption || photo.name) : undefined });
+      }
+      pages.push({ w: paper.w, h: paper.h, items });
+    }
+    return pages;
+  };
+  const auditPdf = async (photos: Photo[], layout: string, paper: { w: number; h: number },
+    margin: number, captions: boolean, title?: string): Promise<Blob | null> => {
+    const inputs = [];
+    for (const photo of photos) {
+      const { dataUrl } = await renderEdited(photo, 1800, { upscale: 1 } as any);
+      inputs.push({ jpegDataUrl: dataUrl, caption: captions ? (photo.caption || photo.name) : undefined });
+    }
+    const bytes = await auditCall(["buildPdf"], inputs, {
+      layout, pageSize: { widthPt: paper.w, heightPt: paper.h },
+      marginPt: margin, title, showCaptions: captions,
+    });
+    if (!bytes) return null;
+    const blob = await auditCall(["pdfBlob"], bytes);
+    return blob instanceof Blob ? blob : new Blob([bytes], { type: "application/pdf" });
+  };
+  const exportBookPdf = async () => {
+    if (!workingSet.length) { say("No photos to put in the book yet."); return; }
+    setBusy("Building book PDF…");
+    try {
+      const layout = bookPerPage === 1 ? "book" : bookPerPage === 2 ? "grid-2" : "grid-4";
+      const blob = await auditPdf(workingSet, layout, PAPER[bookPaper], 42, bookCaptions, bookTitle)
+        || await buildPdf(await layoutPages(workingSet, PAPER[bookPaper], bookPerPage, 42, bookCaptions, bookTitle));
+      downloadBlob(blob, `${bookTitle.replace(/[^\w-]+/g, "-") || "photo-book"}.pdf`);
+      say("Book PDF downloaded with your edits and captions.");
+    } catch { say("The book PDF could not be built. Try fewer photos."); }
+    setBusy("");
+  };
+  const exportPrintPdf = async (openForPrint: boolean) => {
+    if (!workingSet.length) { say("No photos to print yet."); return; }
+    setBusy("Building print PDF…");
+    try {
+      const perPage = printTemplate === "single" ? 1 : printTemplate === "two" ? 2 : 12;
+      const blob = (printTemplate !== "contact"
+        ? await auditPdf(workingSet, printTemplate === "single" ? "single" : "grid-2",
+            PAPER[printPaper], printMargin, printCaptions) : null)
+        || await buildPdf(await layoutPages(workingSet, PAPER[printPaper], perPage, printMargin, printCaptions));
+      if (openForPrint) {
+        const url = URL.createObjectURL(blob);
+        const win = window.open(url, "_blank");
+        if (!win) { downloadBlob(blob, "print.pdf"); say("Pop-up blocked, so the print PDF downloaded instead — open it and print from there."); }
+        else say("Print PDF opened in a new tab — use its print button for paper size and printer choices.");
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+      } else {
+        downloadBlob(blob, "print.pdf");
+        say(`Print PDF downloaded — ${PAPER[printPaper].label}, ${printTemplate === "contact" ? "contact sheet" : printTemplate}.`);
+      }
+    } catch { say("The print PDF could not be built. Try fewer photos."); }
+    setBusy("");
+  };
+
+  /* ---------- centres ---------- */
+  const libraryCenter = (
+    <main className="main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 24 }}>
+      <div className="main-head"><h2>{viewTitle}</h2>
+        <span className="sub">{folderFilter ? `Folder: ${folderFilter} · ` : ""}{visible.length} photo{visible.length === 1 ? "" : "s"}
+          {view === "pool" ? " · your private pool, not in any collection yet" : ""}
+          {" "}· click to select, double-click to develop</span></div>
+      <div className={`dropzone ${fileOver ? "over" : ""}`}
+        onDragOver={(e) => { e.preventDefault(); setFileOver(true); }}
+        onDragLeave={() => setFileOver(false)}
+        onDrop={(e) => { e.preventDefault(); setFileOver(false); if (e.dataTransfer.files.length) addFiles(e.dataTransfer.files); }}>
+        <strong>Drop photos or RAW files here</strong> or use Import. {activeCollection ? `They will land in ${activeCollection.name}.` : "They land in Unassigned until you sort them."}
+      </div>
+      {activeCollection && (
+        <CollectionCoverPanel collection={activeCollection}
+          photos={lib.photos.filter((ph) => ph.memberships.some((m) => m.collectionId === activeCollection.id))}
+          cover={coverFor("collection", activeCollection.id, activeCollection.name)}
+          mode={mode} onSave={saveCoverCrop}
+          onOpenPhoto={(id) => { setActiveId(id); goModule("develop"); }} />
+      )}
+      {publishPanelFor(selectedIds.length ? lib.photos.filter((ph) => selectedIds.includes(ph.id)) : visible,
+        selectedIds.length ? `${selectedIds.length} selected` : `all ${visible.length} shown`)}
+      {visible.length === 0 ? (
+        <div className="empty">
+          <I d={icon.image} size={34} />
+          <h3>{lib.photos.length === 0 ? "Your private pool is empty" : "Nothing here yet"}</h3>
+          <p>{lib.photos.length === 0
+            ? "Import photos and they stay private here — rate them, flag picks, gather collections, and edit without touching the originals. Publish only what you choose."
+            : activeCollection ? "Drag photos onto this collection in the list, or open a photo and tick this collection."
+            : "Try a different search or filter, or import more photos."}</p>
+          <div className="row">
+            <button className="btn" onClick={() => fileRef.current?.click()}><I d={icon.upload} size={15} /> Import photos</button>
+            {lib.photos.length === 0 && <button className="btn ghost" onClick={addSamples}>Try sample photos</button>}
+            {clipboard.length > 0 && <button className="btn soft" onClick={() => duplicateInto(clipboard, activeCollection?.id || null)}>
+              <I d={icon.paste} size={15} /> Paste {clipboard.length} copied here</button>}
+          </div>
+        </div>
+      ) : (
+        <div className="grid">
+          {visible.map((p) => (
+            <article key={p.id}
+              className={`card ${selected.has(p.id) ? "selected" : ""} ${dropTarget === "card-" + p.id ? "drag-over" : ""}`}
+              style={activePhoto?.id === p.id ? { outline: "2px solid var(--cream)", outlineOffset: 1 } : undefined}
+              draggable
+              onDragStart={(e) => { setDragId(p.id); e.dataTransfer.effectAllowed = "move"; }}
+              onDragEnd={() => { setDragId(null); setDropTarget(null); }}
+              onDragOver={(e) => { if (dragId && dragId !== p.id) { e.preventDefault(); setDropTarget("card-" + p.id); } }}
+              onDrop={(e) => { e.preventDefault(); if (dragId) reorder(dragId, p.id); setDragId(null); setDropTarget(null); }}
+              onClick={(e) => {
+                setActiveId(p.id);
+                if (e.metaKey || e.ctrlKey) toggleSelect(p.id);
+                else setSelected(new Set([p.id]));
+              }}
+              onDoubleClick={() => { setActiveId(p.id); goModule("develop"); }}>
+              <div className="thumb">
+                <img src={!online && px(p).smartPreview ? px(p).smartPreview : p.src} alt={p.name} loading="lazy" draggable={false}
+                  style={{ filter: filterCss(p.edits), objectPosition: `${p.edits.focalX}% ${p.edits.focalY}%`, transform: `scale(${p.edits.zoom})`, transformOrigin: `${p.edits.focalX}% ${p.edits.focalY}%` }} />
+                {p.flag !== "none" && <span className={`pick-badge ${p.flag}`}><I d={icon.flag} size={11} />{p.flag === "pick" ? "Pick" : "Reject"}</span>}
+                {edited(p.edits) && <span className="edited-badge">EDITED</span>}
+                {Boolean(px(p).virtualCopyOf) && <span className="edited-badge" style={{ right: "auto", left: 8 }}>VIRTUAL COPY</span>}
+                <button className={`select-dot ${selected.has(p.id) ? "on" : ""}`} aria-label={selected.has(p.id) ? "Deselect photo" : "Select photo"}
+                  onClick={(e) => { e.stopPropagation(); setActiveId(p.id); toggleSelect(p.id); }}>
+                  {selected.has(p.id) && <I d={icon.check} size={13} />}</button>
+              </div>
+              <div className="card-meta">
+                <div className="card-name">{p.name}{p.sample ? " · sample" : ""}</div>
+                <div className="card-sub">
+                  <span className="stars readonly">{[1, 2, 3, 4, 5].map((n) => (
+                    <button key={n} className={p.rating >= n ? "filled" : ""} tabIndex={-1} aria-hidden="true"><I d={icon.star} size={13} fill={p.rating >= n} /></button>))}
+                  </span>
+                  <span>{keywordsOf(p).length ? keywordsOf(p).slice(0, 2).join(", ") :
+                    p.memberships.length ? `${p.memberships.length} collection${p.memberships.length === 1 ? "" : "s"}` : "Unassigned"}</span>
+                  {gpsOf(p) && <I d={icon.pin} size={12} />}
+                </div>
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+    </main>
+  );
+
+  const mapCenter = () => {
+    const located = visible.filter((p) => gpsOf(p));
+    const unlocated = visible.filter((p) => !gpsOf(p));
+    return (
+      <main className="main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 24 }}>
+        <div className="main-head"><h2>Map</h2>
+          <span className="sub">{located.length} located · {unlocated.length} without GPS (of {visible.length} shown)</span></div>
+        <div style={{ border: "1px solid var(--line)", borderRadius: 16, background: "#20261F", padding: 10 }}>
+          <svg viewBox="0 0 720 360" style={{ width: "100%", height: "auto", display: "block" }} role="img" aria-label="GPS coordinate plot">
+            {[-150, -120, -90, -60, -30, 0, 30, 60, 90, 120, 150].map((lon) => (
+              <g key={lon}><line x1={(lon + 180) * 2} y1="0" x2={(lon + 180) * 2} y2="360" stroke="#33402F" strokeWidth="1" />
+                <text x={(lon + 180) * 2 + 3} y="14" fill="#8FA383" fontSize="10">{lon}°</text></g>
+            ))}
+            {[-60, -30, 0, 30, 60].map((lat) => (
+              <g key={lat}><line x1="0" y1={(90 - lat) * 2} x2="720" y2={(90 - lat) * 2} stroke="#33402F" strokeWidth="1" />
+                <text x="4" y={(90 - lat) * 2 - 4} fill="#8FA383" fontSize="10">{lat}°</text></g>
+            ))}
+            {located.map((p) => { const g = gpsOf(p)!; return (
+              <g key={p.id} onClick={() => setActiveId(p.id)} style={{ cursor: "pointer" }}>
+                <circle cx={(g.lon + 180) * 2} cy={(90 - g.lat) * 2}
+                  r={activePhoto?.id === p.id ? 9 : 6}
+                  fill={activePhoto?.id === p.id ? "#F1E8D8" : "#D9A05B"} stroke="#1B1B1B" strokeWidth="1.5" />
+                <title>{p.name} — {g.lat.toFixed(4)}, {g.lon.toFixed(4)}</title>
+              </g> ); })}
+          </svg>
+          {located.length === 0 && <p className="hint-text" style={{ margin: "8px 4px 2px" }}>
+            No GPS in the photos shown. Import camera files with location EXIF, or set coordinates manually for the active photo on the right.</p>}
+        </div>
+        <div className="side-label"><span>Located photos</span></div>
+        {located.map((p) => { const g = gpsOf(p)!; return (
+          <button key={p.id} className={`side-item ${activePhoto?.id === p.id ? "active" : ""}`}
+            onClick={() => setActiveId(p.id)} onDoubleClick={() => { setActiveId(p.id); goModule("develop"); }}>
+            <img src={p.src} alt="" style={{ width: 52, height: 38, objectFit: "cover", borderRadius: 7 }} />
+            <span className="grow">{p.name}</span>
+            <span className="count">{g.lat.toFixed(4)}, {g.lon.toFixed(4)}</span>
+          </button> ); })}
+        {unlocated.length > 0 && <>
+          <div className="side-label"><span>No location yet</span></div>
+          {unlocated.slice(0, 30).map((p) => (
+            <button key={p.id} className={`side-item ${activePhoto?.id === p.id ? "active" : ""}`}
+              onClick={() => { setActiveId(p.id); setGpsLat(""); setGpsLon(""); }}>
+              <img src={p.src} alt="" style={{ width: 52, height: 38, objectFit: "cover", borderRadius: 7 }} />
+              <span className="grow">{p.name}</span><span className="count">set GPS →</span>
+            </button>
+          ))}
+        </>}
+      </main>
+    );
+  };
+
+  const pagePreview = (photos: Photo[], perPage: number, paper: { w: number; h: number },
+    captions: boolean, dark: boolean) => {
+    const cols = perPage === 1 ? 1 : perPage === 2 ? 1 : perPage <= 4 ? 2 : 3;
+    const pages: Photo[][] = [];
+    for (let i = 0; i < photos.length; i += perPage) pages.push(photos.slice(i, i + perPage));
+    if (!pages.length) return <div className="empty"><I d={icon.image} size={32} />
+      <h3>No photos yet</h3><p>Select photos in Library, or widen the filmstrip filter.</p></div>;
+    return (
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(240px,1fr))", gap: 18 }}>
+        {pages.map((page, pi) => (
+          <div key={pi}>
+            <div style={{ background: dark ? "#2B2B2B" : "#FFFDF8", border: "1px solid var(--line)",
+              borderRadius: 6, aspectRatio: `${paper.w}/${paper.h}`, padding: "7%",
+              display: "grid", gridTemplateColumns: `repeat(${cols},1fr)`, gap: 8, alignContent: "start" }}>
+              {page.map((p) => (
+                <figure key={p.id} style={{ margin: 0, minWidth: 0, cursor: "pointer" }}
+                  onClick={() => setActiveId(p.id)}>
+                  <img src={p.src} alt={p.name} loading="lazy"
+                    style={{ width: "100%", aspectRatio: perPage === 1 ? "4/3" : "1/1", objectFit: "cover",
+                      filter: filterCss(p.edits), outline: activePhoto?.id === p.id ? "2px solid var(--accent)" : "none" }} />
+                  {captions && <figcaption style={{ fontSize: 11, color: dark ? "var(--muted)" : "#5C5346",
+                    marginTop: 4, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                    {p.caption || p.name}</figcaption>}
+                </figure>
+              ))}
+            </div>
+            <div className="hint-text" style={{ textAlign: "center", marginTop: 6 }}>Page {pi + 1}</div>
+          </div>
+        ))}
+      </div>
+    );
+  };
+
+  const bookCenter = (
+    <main className="main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 24 }}>
+      <div className="main-head"><h2>Book</h2>
+        <span className="sub">{bookTitle} · {workingSet.length} photos · {PAPER[bookPaper].label}</span></div>
+      <div style={{ maxWidth: 340, margin: "0 auto 20px", textAlign: "center" }}>
+        <div style={{ background: "#FFFDF8", border: "1px solid var(--line)", borderRadius: 6,
+          aspectRatio: `${PAPER[bookPaper].w}/${PAPER[bookPaper].h}`, padding: "8%", color: "#2B2620" }}>
+          {workingSet[0] && <img src={workingSet[0].src} alt="" style={{ width: "100%", height: "78%", objectFit: "cover" }} />}
+          <div style={{ fontFamily: "Georgia, serif", fontSize: 20, marginTop: 12 }}>{bookTitle}</div>
+          <div style={{ fontSize: 11, letterSpacing: ".14em", textTransform: "uppercase", color: "#7A6F61" }}>Cover</div>
+        </div>
+      </div>
+      {pagePreview(workingSet, bookPerPage, PAPER[bookPaper], bookCaptions, false)}
+    </main>
+  );
+
+  const slideshowCenter = () => {
+    const set = workingSet;
+    const idx = set.length ? ((showIndex % set.length) + set.length) % set.length : 0;
+    const photo = set[idx];
+    return (
+      <main className="main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 24 }}>
+        <div className="main-head"><h2>Slideshow</h2>
+          <span className="sub">{set.length ? `${idx + 1} of ${set.length}` : "No photos"} · {showInterval}s interval</span></div>
+        <div ref={stageRef} style={{ background: "#0E0E0E", border: "1px solid var(--line)", borderRadius: 16,
+          minHeight: "min(62dvh, 640px)", display: "flex", flexDirection: "column", alignItems: "center",
+          justifyContent: "center", padding: 18, position: "relative" }}>
+          {photo ? <>
+            <img key={photo.id} src={photo.src} alt={photo.name}
+              style={{ maxWidth: "100%", maxHeight: "54dvh", objectFit: "contain", filter: filterCss(photo.edits) }} />
+            {showCaptions && (photo.caption || photo.name) && (
+              <div style={{ marginTop: 14, fontFamily: "Georgia, serif", fontSize: 19, color: "#F1E8D8", textAlign: "center" }}>
+                {photo.caption || photo.name}</div>
+            )}
+          </> : <p className="hint-text">Select photos in Library to build a slideshow.</p>}
+        </div>
+        <div className="row wrap" style={{ justifyContent: "center", marginTop: 14 }}>
+          <button className="icon-btn" aria-label="Previous" onClick={() => setShowIndex(idx - 1)}><I d={icon.prev} size={15} /></button>
+          <button className="btn small" onClick={() => setShowPlaying(!showPlaying)}>
+            <I d={showPlaying ? icon.pause : icon.play} size={15} /> {showPlaying ? "Pause" : "Play"}</button>
+          <button className="icon-btn" aria-label="Next" onClick={() => setShowIndex(idx + 1)}><I d={icon.next} size={15} /></button>
+          <button className="icon-btn" onClick={() => stageRef.current?.requestFullscreen?.().catch(() => say("Fullscreen was blocked by the browser."))}>
+            <I d={icon.expand} size={15} /> Fullscreen</button>
+        </div>
+        {set.length > 1 && (
+          <div style={{ height: 4, background: "var(--line)", borderRadius: 99, marginTop: 14, overflow: "hidden" }}>
+            <div style={{ height: "100%", width: `${((idx + 1) / set.length) * 100}%`, background: "var(--accent)" }} />
+          </div>
+        )}
+      </main>
+    );
+  };
+
+  const printCenter = (
+    <main className="main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 24 }}>
+      <div className="main-head"><h2>Print</h2>
+        <span className="sub">{PAPER[printPaper].label} · {printTemplate === "contact" ? "contact sheet" : printTemplate} · {workingSet.length} photos</span></div>
+      {pagePreview(workingSet, printTemplate === "single" ? 1 : printTemplate === "two" ? 2 : 12,
+        PAPER[printPaper], printCaptions, false)}
+    </main>
+  );
+
+  /* right panels for Map / Book / Slideshow / Print */
+  const moduleRight = () => {
+    if (module === "library") return libraryRight();
+    if (!activePhoto && module !== "book" && module !== "print")
+      return <p className="side-note">Add a photo first.</p>;
+    if (module === "map" && activePhoto) {
+      const photo = activePhoto; const gps = gpsOf(photo);
+      return (
+        <>
+          <img src={photo.src} alt={photo.name} style={{ width: "100%", aspectRatio: "4/3", objectFit: "cover", borderRadius: 12, border: "1px solid var(--line)" }} />
+          <Section title="Location" defaultOpen={true}>
+            <p className="hint-text" style={{ marginTop: 0 }}>
+              {gps ? `Current: ${gps.lat.toFixed(5)}, ${gps.lon.toFixed(5)}` : "No GPS on this photo yet."}</p>
+            <div className="field"><label>Latitude (-90 to 90)</label>
+              <input inputMode="decimal" value={gpsLat} placeholder={gps ? String(gps.lat) : "e.g. 40.7128"}
+                onChange={(e) => setGpsLat(e.target.value)} /></div>
+            <div className="field"><label>Longitude (-180 to 180)</label>
+              <input inputMode="decimal" value={gpsLon} placeholder={gps ? String(gps.lon) : "e.g. -74.0060"}
+                onChange={(e) => setGpsLon(e.target.value)} /></div>
+            <div className="chip-row">
+              <button className="btn small" onClick={() => {
+                const lat = Number(gpsLat), lon = Number(gpsLon);
+                if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+                  say("Enter a latitude between -90 and 90 and a longitude between -180 and 180."); return;
+                }
+                patchPhoto(photo.id, { gps: { lat, lng: lon } });
+                say(`Location set for “${photo.name}”.`);
+              }}><I d={icon.pin} size={14} /> Set GPS</button>
+              <button className="aspect-btn" onClick={() => {
+                if (!navigator.geolocation) { say("This browser has no geolocation."); return; }
+                navigator.geolocation.getCurrentPosition(
+                  (pos) => { setGpsLat(pos.coords.latitude.toFixed(6)); setGpsLon(pos.coords.longitude.toFixed(6));
+                    say("Your current location filled in — tap Set GPS to save it on this photo."); },
+                  () => say("Location permission was denied, so nothing was filled in."));
+              }}>Use my location</button>
+              {gps && <button className="aspect-btn" onClick={() => { patchPhoto(photo.id, { gps: null }); say("GPS removed from this photo."); }}>
+                Remove GPS</button>}
+            </div>
+          </Section>
+          <Section title="Metadata" defaultOpen={false}>
+            <p className="hint-text" style={{ marginTop: 0 }}>{photo.name}
+              {px(photo).exif?.model ? ` · ${px(photo).exif.model}` : ""}
+              {px(photo).exif?.dateTime ? ` · ${px(photo).exif.dateTime}` : ""}</p>
+            <button className="aspect-btn" onClick={() => goModule("develop")}>
+              <I d={icon.sliders} size={13} /> Open in Develop</button>
+          </Section>
+        </>
+      );
+    }
+    if (module === "book") return (
+      <>
+        <Section title="Book" defaultOpen={true}>
+          <p className="hint-text" style={{ marginTop: 0 }}>
+            {workingSet.length} photos, {bookPerPage} per page, plus a cover.
+            {" "}{Math.ceil(workingSet.length / bookPerPage) + (workingSet.length ? 1 : 0)} pages total.</p>
+          <button className="btn block" onClick={exportBookPdf} disabled={Boolean(busy) || !workingSet.length}>
+            <I d={icon.download} size={15} /> {busy || "Export book PDF"}</button>
+          <p className="hint-text" style={{ marginTop: 10 }}>The PDF carries your edits and captions, ready to send to a printer or share as a file.</p>
+        </Section>
+        {activePhoto && <Section title="Active Photo Caption" defaultOpen={true}>
+          <div className="field"><label>{activePhoto.name}</label>
+            <input value={activePhoto.caption} placeholder="Caption for the book page"
+              onChange={(e) => patchPhoto(activePhoto.id, { caption: e.target.value })} /></div>
+        </Section>}
+      </>
+    );
+    if (module === "slideshow") {
+      const set = workingSet;
+      const idx = set.length ? ((showIndex % set.length) + set.length) % set.length : 0;
+      const photo = set[idx];
+      return (
+        <>
+          <Section title="Slideshow" defaultOpen={true}>
+            <Range label="Interval" value={showInterval} min={1} max={30} fmt={(v) => v + "s"} onChange={setShowInterval} />
+            <button className={`check-row ${showCaptions ? "on" : ""}`} onClick={() => setShowCaptions(!showCaptions)}>
+              <span className="box">{showCaptions && <I d={icon.check} size={13} />}</span>Show captions</button>
+            <button className={`check-row ${showPlaying ? "on" : ""}`} onClick={() => setShowPlaying(!showPlaying)}>
+              <span className="box">{showPlaying && <I d={icon.check} size={13} />}</span>Auto-play</button>
+          </Section>
+          {photo && <Section title="Current Caption" defaultOpen={true}>
+            <div className="field"><label>{photo.name}</label>
+              <input value={photo.caption} placeholder="Caption shown under this photo"
+                onChange={(e) => patchPhoto(photo.id, { caption: e.target.value })} /></div>
+            <button className="aspect-btn" onClick={() => { setActiveId(photo.id); goModule("develop"); }}>
+              <I d={icon.sliders} size={13} /> Develop this photo</button>
+          </Section>}
+        </>
+      );
+    }
+    if (module === "print") return (
+      <>
+        <Section title="Print Job" defaultOpen={true}>
+          <div className="field"><label>Paper size</label>
+            <select value={printPaper} onChange={(e) => setPrintPaper(e.target.value)}>
+              {Object.entries(PAPER).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
+            </select></div>
+          <div className="field"><label>Template</label>
+            <select value={printTemplate} onChange={(e) => setPrintTemplate(e.target.value as any)}>
+              <option value="single">Single image per page</option>
+              <option value="two">Two per page</option>
+              <option value="contact">Contact sheet (12 per page)</option>
+            </select></div>
+          <Range label="Margins" value={printMargin} min={12} max={96} fmt={(v) => `${(v / 72).toFixed(2)} in`}
+            onChange={setPrintMargin} />
+          <button className={`check-row ${printCaptions ? "on" : ""}`} onClick={() => setPrintCaptions(!printCaptions)}>
+            <span className="box">{printCaptions && <I d={icon.check} size={13} />}</span>Captions under photos</button>
+          <div className="action-grid" style={{ marginTop: 10 }}>
+            <button className="btn" onClick={() => exportPrintPdf(true)} disabled={Boolean(busy) || !workingSet.length}>
+              <I d={icon.printer} size={15} /> Print…</button>
+            <button className="btn ghost" onClick={() => exportPrintPdf(false)} disabled={Boolean(busy) || !workingSet.length}>
+              <I d={icon.download} size={15} /> PDF</button>
+          </div>
+          <p className="hint-text" style={{ marginTop: 10 }}>Print opens a print-ready PDF; your printer dialog handles paper tray, quality and colour management.</p>
+        </Section>
+      </>
+    );
+    return null;
+  };
+
+  const panelStyle = (side: "left" | "right"): React.CSSProperties => isMobile ? {
+    position: "fixed", top: 0, bottom: 0, [side]: 0, width: "min(320px, 88vw)", zIndex: 55,
+    overflow: "auto", padding: "16px 14px 30px",
+    background: side === "left" ? "#212121" : "#232323",
+    boxShadow: "0 0 60px rgba(0,0,0,.55)",
+  } as React.CSSProperties : {
+    overflow: "auto", minHeight: 0, padding: "16px 14px 30px",
+    background: side === "left" ? "#212121" : "#232323",
+    borderRight: side === "left" ? "1px solid var(--line)" : undefined,
+    borderLeft: side === "right" ? "1px solid var(--line)" : undefined,
+  };
+
+  return (
+    <div className="shell" style={{ height: "100dvh", overflow: "hidden" }}>
+      {/* module bar: identity plate left, modules right (Classic arrangement) */}
+      <header className="topbar" style={{ flex: "none", padding: "10px 16px" }}>
+        <div className="brand"><div className="brand-mark"><span /></div>
+          <div><h1 style={{ fontSize: 19 }}>Sabrina</h1><small>Private library</small></div></div>
+        {isMobile && <>
+          <button className="icon-btn" onClick={() => { setLeftOpen(!leftOpen); setRightOpen(false); }}>
+            <I d={icon.panel} size={14} /> Panels</button>
+          {module !== "develop" && <button className="icon-btn" onClick={() => { setRightOpen(!rightOpen); setLeftOpen(false); }}>
+            <I d={icon.sliders} size={14} /> Adjust</button>}
+        </>}
+        <div className="top-actions" style={{ marginLeft: "auto" }}>
+          <span className={`chip ${mode === "cloud" ? "cloud" : ""}`}
+            title={mode === "cloud" ? "Photos are stored privately and sync to your library." : "Photos are saved only in this browser on this device."}>
+            <span className="dot" />{!online ? "Offline" : mode === "cloud" ? (saveState || "Private library") : "On this device only"}
+          </span>
+          {clipboard.length > 0 && (
+            <button className="icon-btn" onClick={() => duplicateInto(clipboard, activeCollection?.id || null)}>
+              <I d={icon.paste} size={14} /> Paste {clipboard.length}</button>
+          )}
+          <button className="btn small" onClick={() => fileRef.current?.click()} disabled={Boolean(busy)}>
+            <I d={icon.upload} size={14} /> {busy || "Import"}</button>
+          <button className="icon-btn" onClick={lock}><I d={icon.lock} size={14} /> Lock</button>
+        </div>
+        <nav className="module-picker" aria-label="Module" style={{ margin: 0, order: isMobile ? 5 : undefined, flexWrap: "wrap" }}>
+          {MODULES.map((m) => (
+            <button key={m.id} className={module === m.id ? "on" : ""} aria-current={module === m.id}
+              style={{ padding: isMobile ? "6px 10px" : "7px 14px" }}
+              onClick={() => goModule(m.id)}>{m.label}</button>
+          ))}
+        </nav>
+        <input ref={fileRef} type="file" multiple hidden
+          accept="image/*,.dng,.cr3,.cr2,.nef,.arw,.raf,.orf,.rw2"
+          onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = ""; }} />
+        <input ref={cameraRef} type="file" hidden accept="image/*" {...({ capture: "environment" } as any)}
+          onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = ""; }} />
+        <input ref={catalogRef} type="file" hidden accept="application/json,.json"
+          onChange={(e) => { if (e.target.files?.[0]) importCatalog(e.target.files[0]); e.target.value = ""; }} />
+      </header>
+
+      {/* middle: left panel / centre / right panel */}
+      {module === "develop" && activePhoto ? (
+        <div style={{ flex: 1, minHeight: 0, display: "flex" }}>
+          <Editor photo={activePhoto} collections={collections} activeCollection={activeCollection}
+            presets={lib.presets} mode={mode}
+            filmstrip={visible.length ? visible : lib.photos}
+            onSelectPhoto={setActiveId} settingsClipboard={settingsClipboard}
+            onCopySettings={(edits) => { setSettingsClipboard(JSON.parse(JSON.stringify(edits))); say("Settings copied. Open another photo and paste them there."); }}
+            onSavePreset={savePreset} onDeletePreset={deletePreset} onImportPresets={importPresets}
+            leftExtra={snapshotsHistory(activePhoto)}
+            rightExtra={<>{isMobile && <Section title="Snapshots and History" defaultOpen={false}>{snapshotsHistory(activePhoto)}</Section>}{enhancePanel(activePhoto)}</>}
+            onSetCollectionCover={(collection) => {
+              const e = normalizeEdits(activePhoto.edits);
+              saveCoverCrop({ targetType: "collection", targetId: collection.id, targetName: collection.name,
+                photoId: activePhoto.id, focalX: e.focalX, focalY: e.focalY, zoom: Math.min(2.5, e.zoom),
+                syncState: "local", updatedAt: Date.now() });
+              say(`Cover crop for ${collection.name} set from this photo. Stored ${mode === "cloud" ? "in your library" : "on this device"}.`);
+            }}
+            publishPanel={publishPanelFor([activePhoto], "this photo", true)}
+            onClose={() => setModule("library")}
+            onPatch={(patch) => patchPhoto(activePhoto.id, patch)}
+            onToggleCollection={(cid, on) => on ? addToCollection([activePhoto.id], cid) : removeFromCollection([activePhoto.id], cid)}
+            onCopy={() => { setClipboard([activePhoto.id]); say("Copied. Open a collection and paste to place a copy there."); }}
+            onDuplicate={() => duplicateInto([activePhoto.id], activeCollection?.id || null, true)}
+            onExport={() => exportPhoto(activePhoto)}
+            onDelete={() => { deletePhotos([activePhoto.id]); setModule("library"); }}
+            say={say} />
+        </div>
+      ) : (
+        <div style={{ flex: 1, minHeight: 0, display: "grid",
+          gridTemplateColumns: isMobile ? "1fr" : "248px minmax(0,1fr) 312px" }}>
+          {(!isMobile || leftOpen) && (
+            <aside className="sidebar" style={{ ...panelStyle("left"), position: isMobile ? "fixed" : "static", maxHeight: "none" }}
+              aria-label={`${module} panels`}>
+              {isMobile && <button className="icon-btn" style={{ marginBottom: 10 }}
+                onClick={() => setLeftOpen(false)}><I d={icon.x} size={14} /> Close panels</button>}
+              {leftPanel()}
+            </aside>
+          )}
+          {module === "library" ? libraryCenter
+            : module === "map" ? mapCenter()
+            : module === "book" ? bookCenter
+            : module === "slideshow" ? slideshowCenter()
+            : module === "print" ? printCenter
+            : <main className="main" style={{ overflow: "auto" }}><div className="empty">
+                <I d={icon.image} size={32} /><h3>Nothing to develop yet</h3>
+                <p>Import a photo in Library, then come back to Develop.</p>
+                <button className="btn" onClick={() => goModule("library")}>Go to Library</button>
+              </div></main>}
+          {(!isMobile || rightOpen) && (
+            <aside style={panelStyle("right")} aria-label={`${module} adjustments`}>
+              {isMobile && <button className="icon-btn" style={{ marginBottom: 10 }}
+                onClick={() => setRightOpen(false)}><I d={icon.x} size={14} /> Close</button>}
+              {moduleRight()}
+            </aside>
+          )}
+        </div>
+      )}
+
+      {/* filter bar + filmstrip, present in every module */}
+      <div style={{ flex: "none", background: "#1E1E1E", borderTop: "1px solid var(--line)", padding: "8px 14px 10px" }}>
+        <div className="filters" style={{ margin: 0, gap: 7 }}>
+          {(["all", "pick", "reject", "none"] as const).map((f) => (
+            <button key={f} className={`filter-btn ${flagFilter === f ? "on" : ""}`} onClick={() => setFlagFilter(f)}>
+              {f === "all" ? "Every flag" : f === "pick" ? "Picks" : f === "reject" ? "Rejected" : "Unflagged"}</button>
+          ))}
+          <div className="select-wrap"><select value={minRating} onChange={(e) => setMinRating(Number(e.target.value))} aria-label="Minimum rating">
+            <option value={0}>Any rating</option><option value={1}>1 star and up</option><option value={3}>3 stars and up</option>
+            <option value={4}>4 stars and up</option><option value={5}>5 stars only</option></select></div>
+          <div className="search"><I d={icon.search} size={15} />
+            <input value={query} onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search name, keyword, person" aria-label="Search photos"
+              style={{ width: isMobile ? 150 : 210 }} /></div>
+          <div className="select-wrap"><select value={sortMode} onChange={(e) => setSortMode(e.target.value as any)} aria-label="Sort photos">
+            <option value="manual">My order</option><option value="newest">Newest first</option>
+            <option value="name">Name</option><option value="rating">Highest rated</option></select></div>
+          {visible.length > 0 && (
+            <button className="filter-btn"
+              onClick={() => setSelected(selected.size === visible.length ? new Set() : new Set(visible.map((p) => p.id)))}>
+              {selected.size === visible.length ? "Clear selection" : "Select all"}</button>
+          )}
+          <span className="hint-text" style={{ marginLeft: "auto" }}>
+            {visible.length} shown{selectedIds.length ? ` · ${selectedIds.length} selected` : ""}
+            {activePhoto ? ` · ${activePhoto.name}` : ""}</span>
+        </div>
+        <div className="filmstrip" aria-label="Filmstrip" style={{ borderTop: "none", padding: "8px 0 0" }}>
+          {visible.length === 0 && <span className="hint-text" style={{ padding: "14px 2px" }}>
+            Filmstrip is empty for this filter.</span>}
+          {visible.map((ph) => (
+            <button key={ph.id} className={`film-thumb ${activePhoto?.id === ph.id ? "on" : ""}`}
+              style={selected.has(ph.id) ? { boxShadow: "0 0 0 2px var(--accent)" } : undefined}
+              onClick={(e) => { setActiveId(ph.id);
+                if (e.metaKey || e.ctrlKey) toggleSelect(ph.id); }}
+              onDoubleClick={() => { setActiveId(ph.id); goModule("develop"); }}
+              aria-label={`Photo ${ph.name}`} title={`${ph.name} — double-click to develop`}>
+              <img src={!online && px(ph).smartPreview ? px(ph).smartPreview : ph.src} alt="" draggable={false} loading="lazy" />
+              {ph.flag === "pick" && <span className="film-flag pick" />}
+              {ph.flag === "reject" && <span className="film-flag reject" />}
+              {edited(ph.edits) && <span className="film-flag" style={{ left: "auto", right: 4, background: "var(--accent)" }} />}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {selectedIds.length > 0 && module === "library" && (
+        <div className="bulk-bar" style={{ bottom: 158 }}>
+          <span className="n">{selectedIds.length} selected</span>
+          <button onClick={() => { setClipboard(selectedIds); say(`${selectedIds.length} copied. Open a collection and paste to place copies there.`); }}>
+            <I d={icon.copy} size={14} /> Copy</button>
+          <button onClick={() => duplicateInto(selectedIds, activeCollection?.id || null, true)}>
+            <I d={icon.layers} size={14} /> Virtual copies</button>
+          <select defaultValue="" aria-label="Add selected to collection" onChange={(e) => { if (e.target.value) { addToCollection(selectedIds, e.target.value); e.target.value = ""; } }}>
+            <option value="">Add to collection…</option>
+            {collections.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+          {activeCollection && <button onClick={() => { removeFromCollection(selectedIds, activeCollection.id); say(`Taken out of ${activeCollection.name}.`); }}>Take out</button>}
+          {lib.presets.length > 0 && (
+            <select defaultValue="" aria-label="Apply preset to selected" onChange={(e) => {
+              const preset = lib.presets.find((x) => x.id === e.target.value); e.target.value = "";
+              if (preset) applyPresetTo(selectedIds, preset);
+            }}>
+              <option value="">Apply preset…</option>
+              {lib.presets.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+            </select>
+          )}
+          <button onClick={() => patchMany(selectedIds, { flag: "pick" })}><I d={icon.flag} size={14} /> Pick</button>
+          <button onClick={() => patchMany(selectedIds, { flag: "reject" })}>Reject</button>
+          <button onClick={() => patchMany(selectedIds, { rating: 5 })}><I d={icon.star} size={14} fill /> 5</button>
+          <button onClick={() => setExportOpen(true)}><I d={icon.download} size={14} /> Export…</button>
+          <button onClick={() => makeSmartPreviews(lib.photos.filter((p) => selectedIds.includes(p.id)))}>
+            <I d={icon.sparkle} size={14} /> Smart previews</button>
+          <button onClick={() => confirmDelete === "bulk" ? deletePhotos(selectedIds) : setConfirmDelete("bulk")}>
+            <I d={icon.trash} size={14} /> {confirmDelete === "bulk" ? "Tap again to delete" : "Delete"}</button>
+          <button onClick={() => { setSelected(new Set()); setConfirmDelete(null); }} aria-label="Clear selection"><I d={icon.x} size={14} /></button>
+        </div>
+      )}
+
+      {exportOpen && (
+        <div style={{ position: "fixed", inset: 0, zIndex: 70, background: "rgba(10,10,10,.62)",
+          display: "grid", placeItems: "center", padding: 16 }} role="dialog" aria-label="Export photos"
+          onClick={() => setExportOpen(false)}>
+          <div style={{ background: "#262626", border: "1px solid var(--line)", borderRadius: 20,
+            padding: 22, width: "min(460px, 100%)", maxHeight: "90dvh", overflow: "auto" }}
+            onClick={(e) => e.stopPropagation()}>
+            <div className="row" style={{ marginBottom: 6 }}>
+              <h3 style={{ margin: 0, fontFamily: "Georgia, serif", fontWeight: 500, fontSize: 22, flex: 1 }}>
+                Export {workingSet.length} photo{workingSet.length === 1 ? "" : "s"}</h3>
+              <button className="mini-btn" aria-label="Close export" onClick={() => setExportOpen(false)}>
+                <I d={icon.x} size={17} /></button>
+            </div>
+            <p className="hint-text">{selectedIds.length ? "Selected photos" : "Photos shown in the filmstrip"}, downloaded one at a time with edits baked in. Originals stay untouched.</p>
+            <div className="field"><label>File naming template</label>
+              <input value={expTemplate} onChange={(e) => setExpTemplate(e.target.value)}
+                placeholder="{name}-{seq}" />
+              <p className="hint-text" style={{ marginTop: 6 }}>Tokens: {"{name}"} {"{seq}"} {"{date}"} {"{rating}"}</p></div>
+            <div className="field"><label>Watermark (optional)</label>
+              <input value={expWatermark} onChange={(e) => setExpWatermark(e.target.value)}
+                placeholder="e.g. © Sabrina Do" /></div>
+            <div className="field"><label>Colour space</label>
+              <select value={expColor} onChange={(e) => setExpColor(e.target.value)}>
+                <option>sRGB</option><option>Display P3</option><option>Adobe RGB (1998)</option>
+              </select>
+              <p className="hint-text" style={{ marginTop: 6 }}>Display P3 / Adobe RGB use a matrix approximation on sRGB values; the JPEG is not tagged with a real ICC profile, so other apps may still show it as sRGB.</p></div>
+            <div className="field"><label>Upscale</label>
+              <div className="chip-row">
+                {[1, 2, 4].map((f) => (
+                  <button key={f} className={`aspect-btn ${expUpscale === f ? "on" : ""}`}
+                    onClick={() => setExpUpscale(f)}>{f}×{f > 1 ? " (interpolated)" : ""}</button>
+                ))}
+              </div></div>
+            <div className="field"><label>Format</label>
+              <div className="chip-row">
+                {(["jpeg", "png"] as const).map((f) => (
+                  <button key={f} className={`aspect-btn ${expFormat === f ? "on" : ""}`}
+                    onClick={() => setExpFormat(f)}>{f.toUpperCase()}</button>
+                ))}
+              </div></div>
+            <button className="btn block" onClick={batchExport} disabled={!workingSet.length || Boolean(busy)}>
+              <I d={icon.download} size={15} /> Export {workingSet.length} photo{workingSet.length === 1 ? "" : "s"}</button>
+          </div>
+        </div>
+      )}
+      {toast && <div className="toast" role="status" style={{ bottom: 170 }}>{toast}</div>}
+    </div>
+  );
+}
+
+/* ---------------- editor ---------------- */
+type EditorTool = "focal" | "compare" | "crop" | "brush" | "heal" | "redeye";
+function Editor({ photo, collections, activeCollection, presets, mode, publishPanel, filmstrip,
+  onSelectPhoto, settingsClipboard, onCopySettings,
+  onClose, onPatch, onToggleCollection, onCopy, onDuplicate, onExport, onDelete,
+  onSavePreset, onDeletePreset, onImportPresets, onSetCollectionCover, say, leftExtra, rightExtra }: {
+  photo: Photo; collections: Collection[]; activeCollection: Collection | null;
+  presets: Preset[]; mode: "device" | "cloud"; publishPanel: React.ReactNode;
+  filmstrip: Photo[]; onSelectPhoto: (id: string) => void;
+  settingsClipboard: Edits | null; onCopySettings: (e: Edits) => void;
+  onClose: () => void; onPatch: (p: Partial<Photo>) => void;
+  onToggleCollection: (id: string, on: boolean) => void;
+  onCopy: () => void; onDuplicate: () => void; onExport: () => void; onDelete: () => void;
+  onSavePreset: (name: string, edits: Edits) => void; onDeletePreset: (id: string) => void;
+  onImportPresets: (raw: any) => void; onSetCollectionCover: (c: Collection) => void;
+  leftExtra?: React.ReactNode; rightExtra?: React.ReactNode;
+  say: (m: string) => void;
+}) {
+  const [ratio, setRatio] = useState(4 / 3);
+  const [tool, setTool] = useState<EditorTool>("focal");
+  const [comparePos, setComparePos] = useState(50);
+  const [confirming, setConfirming] = useState(false);
+  const [advancedUrl, setAdvancedUrl] = useState("");
+  const [activeMaskId, setActiveMaskId] = useState<string | null>(null);
+  const [brushSize, setBrushSize] = useState(8);
+  const [healMode, setHealMode] = useState<"heal" | "clone" | "content">("heal");
+  const [healSize, setHealSize] = useState(4);
+  const [activeHealId, setActiveHealId] = useState<string | null>(null);
+  const [presetName, setPresetName] = useState("");
+  const [hslBand, setHslBand] = useState<HslBandName>("blue");
+  const importRef = useRef<HTMLInputElement>(null);
+  const previewRef = useRef<HTMLDivElement>(null);
+  const [gridMode, setGridMode] = useState<"thirds" | "golden" | "diagonal" | "none">("thirds");
+  const cropDrag = useRef<{ corner: string; startX: number; startY: number; rect: { x: number; y: number; w: number; h: number } } | null>(null);
+  const e = normalizeEdits(photo.edits);
+  const setEdit = (patch: Partial<Edits>) => onPatch({ edits: { ...e, ...patch } });
+  const previewAspect = aspectValue(e.aspect) || ratio;
+  const activeMask = e.masks.find((m) => m.id === activeMaskId) || e.masks[0] || null;
+  const activeHeal = e.heals.find((h) => h.id === activeHealId) || e.heals[e.heals.length - 1] || null;
+  const editsKey = JSON.stringify(e);
+
+  /* Live canvas preview once masks / healing / lens / grading are in play,
+     so what you see is what export and publish will bake in. */
+  useEffect(() => {
+    if (!hasAdvancedEdits(e)) { setAdvancedUrl(""); return; }
+    let alive = true;
+    const t = setTimeout(() => {
+      renderEdited({ ...photo, edits: e }, 900)
+        .then(({ dataUrl }) => { if (alive) setAdvancedUrl(dataUrl); })
+        .catch(() => { if (alive) setAdvancedUrl(""); });
+    }, 160);
+    return () => { alive = false; clearTimeout(t); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [photo.src, editsKey]);
+
+  const patchMask = (id: string, patch: Partial<Mask>) =>
+    setEdit({ masks: e.masks.map((m) => (m.id === id ? { ...m, ...patch } : m)) });
+  const addMask = (type: MaskType) => {
+    const mask = newMask(type, uid(), e.masks.length + 1);
+    setEdit({ masks: [...e.masks, mask] });
+    setActiveMaskId(mask.id);
+    if (type === "brush") setTool("brush");
+    say(type === "brush" ? "Brush mask added. Paint on the photo where the adjustment should apply."
+      : `${mask.name} added. Adjust its position and strength below.`);
+  };
+
+  const pointerPos = (ev: React.PointerEvent<HTMLDivElement>) => {
+    const r = ev.currentTarget.getBoundingClientRect();
+    return {
+      x: Math.min(100, Math.max(0, ((ev.clientX - r.left) / r.width) * 100)),
+      y: Math.min(100, Math.max(0, ((ev.clientY - r.top) / r.height) * 100)),
+    };
+  };
+  const onPreviewPointer = (ev: React.PointerEvent<HTMLDivElement>, down: boolean) => {
+    const pos = pointerPos(ev);
+    if (tool === "crop") return;
+    if (tool === "redeye") {
+      if (down) setEdit({ redeye: [...e.redeye, { id: uid(), x: Math.round(pos.x * 10) / 10, y: Math.round(pos.y * 10) / 10, r: 2.5 }] });
+      return;
+    }
+    if (tool === "compare") { setComparePos(Math.round(pos.x)); return; }
+    if (tool === "focal") { setEdit({ focalX: Math.round(pos.x), focalY: Math.round(pos.y) }); return; }
+    if (tool === "brush") {
+      const mask = activeMask?.type === "brush" ? activeMask : e.masks.find((m) => m.type === "brush");
+      if (!mask) { if (down) say("Add a brush mask first, then paint on the photo."); return; }
+      const last = mask.points[mask.points.length - 1];
+      if (last && Math.hypot(last.x - pos.x, last.y - pos.y) < brushSize / 3) return;
+      patchMask(mask.id, { points: [...mask.points, { x: Math.round(pos.x * 10) / 10, y: Math.round(pos.y * 10) / 10, r: brushSize }] });
+      return;
+    }
+    if (tool === "heal") {
+      if (down) {
+        const spot = {
+          id: uid(), mode: healMode,
+          x: Math.round(pos.x * 10) / 10, y: Math.round(pos.y * 10) / 10,
+          sx: Math.round(Math.min(96, Math.max(4, pos.x + (pos.x > 70 ? -16 : 16))) * 10) / 10,
+          sy: Math.round(pos.y * 10) / 10, r: healSize, feather: 60,
+        };
+        setEdit({ heals: [...e.heals, spot] }); setActiveHealId(spot.id);
+      } else if (activeHeal) {
+        setEdit({ heals: e.heals.map((h) => h.id === activeHeal.id
+          ? { ...h, x: Math.round(pos.x * 10) / 10, y: Math.round(pos.y * 10) / 10 } : h) });
+      }
+    }
+  };
+
+  const cropRect = e.cropRect || { x: 8, y: 8, w: 84, h: 84 };
+  const startCropDrag = (corner: string) => (ev: React.PointerEvent) => {
+    ev.stopPropagation(); (ev.target as HTMLElement).setPointerCapture(ev.pointerId);
+    cropDrag.current = { corner, startX: ev.clientX, startY: ev.clientY, rect: { ...cropRect } };
+  };
+  const moveCropDrag = (ev: React.PointerEvent) => {
+    const drag = cropDrag.current, box = previewRef.current?.getBoundingClientRect();
+    if (!drag || !box || !ev.buttons) return;
+    const dx = ((ev.clientX - drag.startX) / box.width) * 100;
+    const dy = ((ev.clientY - drag.startY) / box.height) * 100;
+    const r = { ...drag.rect };
+    if (drag.corner === "move") { r.x += dx; r.y += dy; }
+    if (drag.corner.includes("e")) r.w += dx;
+    if (drag.corner.includes("s")) r.h += dy;
+    if (drag.corner.includes("w")) { r.x += dx; r.w -= dx; }
+    if (drag.corner.includes("n")) { r.y += dy; r.h -= dy; }
+    r.w = Math.min(100, Math.max(8, r.w)); r.h = Math.min(100, Math.max(8, r.h));
+    r.x = Math.min(100 - r.w, Math.max(0, r.x)); r.y = Math.min(100 - r.h, Math.max(0, r.y));
+    setEdit({ aspect: "free", cropRect: { x: Math.round(r.x * 10) / 10, y: Math.round(r.y * 10) / 10, w: Math.round(r.w * 10) / 10, h: Math.round(r.h * 10) / 10 } });
+  };
+  const slider = (label: string, value: number, min: number, max: number, step: number,
+    fmt: (v: number) => string, onChange: (v: number) => void) => (
+    <Range key={label} label={label} value={value} min={min} max={max} step={step} fmt={fmt} onChange={onChange} />
+  );
+  const signed = (v: number) => (v > 0 ? "+" : "") + v;
+  const imgStyle: React.CSSProperties = {
+    filter: filterCss(e), objectPosition: `${e.focalX}% ${e.focalY}%`,
+    transform: `scale(${e.zoom})`, transformOrigin: `${e.focalX}% ${e.focalY}%`,
+  };
+  const originalStyle: React.CSSProperties = {
+    objectPosition: `${e.focalX}% ${e.focalY}%`,
+    transform: `scale(${e.zoom})`, transformOrigin: `${e.focalX}% ${e.focalY}%`,
+  };
+
+  const exportPresets = () => {
+    const blob = new Blob([JSON.stringify({ app: "sabrina-lightroom", version: 1, presets }, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = "lightroom-presets.json"; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    say("Presets exported as JSON. Import that file here any time to bring them back.");
+  };
+  const importFile = async (file: File) => {
+    try { onImportPresets(JSON.parse(await file.text())); }
+    catch { say("That file could not be read as preset JSON."); }
+  };
+
+  return (
+    <div className="develop" role="region" aria-label={`Develop ${photo.name}`}
+      style={{ position: "relative", inset: "auto", zIndex: "auto", flex: 1, minHeight: 0, width: "100%" }}>
+      <aside className="develop-left">
+        <div className="side-label">Presets</div>
+        {presets.length === 0
+          ? <p className="side-note">No presets yet. Save one from the Presets section.</p>
+          : presets.map((preset) => (
+            <button key={preset.id} className="side-item" onClick={() => { onPatch({ edits: applyPreset(e, preset) }); say(`Preset \u201c${preset.name}\u201d applied.`); }}>
+              <I d={icon.bookmark} size={15} /><span className="grow">{preset.name}</span>
+            </button>
+          ))}
+        <div className="side-label">Collections</div>
+        {collections.length === 0
+          ? <p className="side-note">No collections yet.</p>
+          : collections.map((c) => {
+              const on = photo.memberships.some((m) => m.collectionId === c.id);
+              return (
+                <button key={c.id} className={`side-item ${on ? "active" : ""}`} aria-pressed={on}
+                  onClick={() => onToggleCollection(c.id, !on)}>
+                  <I d={icon.layers} size={15} /><span className="grow">{c.name}</span>
+                  {on && <I d={icon.check} size={14} />}
+                </button>
+              );
+            })}
+        <div className="side-label">Settings</div>
+        <button className="side-item" onClick={() => onCopySettings(e)}><I d={icon.copy} size={15} /><span className="grow">Copy settings</span></button>
+        <button className="side-item" disabled={!settingsClipboard} onClick={() => {
+          if (!settingsClipboard) return;
+          onPatch({ edits: normalizeEdits({ ...settingsClipboard, focalX: e.focalX, focalY: e.focalY, cropRect: e.cropRect, masks: e.masks, heals: e.heals, redeye: e.redeye }) });
+          say("Settings pasted onto this photo. Masks, healing and crop position stayed with this photo.");
+        }}><I d={icon.paste} size={15} /><span className="grow">Paste settings</span></button>
+        {leftExtra}
+      </aside>
+
+      <main className="develop-center">
+        <div className="editor-head">
+          <h3>{photo.name}</h3>
+          <button className="icon-btn" onClick={() => onCopySettings(e)}><I d={icon.copy} size={14} /> Copy settings</button>
+          <button className="icon-btn" disabled={!settingsClipboard} onClick={() => {
+            if (!settingsClipboard) return;
+            onPatch({ edits: normalizeEdits({ ...settingsClipboard, focalX: e.focalX, focalY: e.focalY, cropRect: e.cropRect, masks: e.masks, heals: e.heals, redeye: e.redeye }) });
+            say("Settings pasted onto this photo.");
+          }}><I d={icon.paste} size={14} /> Paste</button>
+          <button className="icon-btn" onClick={onClose}><I d={icon.x} size={15} /> Library</button>
+        </div>
+        <div className="develop-canvas">
+        <div ref={previewRef} className={`preview tool-${tool}`} style={{ aspectRatio: String(tool === "crop" ? ratio : previewAspect) }}
+          onPointerDown={(ev) => { ev.currentTarget.setPointerCapture(ev.pointerId); onPreviewPointer(ev, true); }}
+          onPointerMove={(ev) => { if (ev.buttons) onPreviewPointer(ev, false); }}>
+          <img src={photo.src} alt={photo.name} draggable={false}
+            onLoad={(ev) => setRatio(ev.currentTarget.naturalWidth / ev.currentTarget.naturalHeight)}
+            style={tool === "crop" ? {} : imgStyle} />
+          {advancedUrl && tool !== "crop" && <img src={advancedUrl} alt="" draggable={false} className="advanced-layer" />}
+          {tool === "compare" && (
+            <>
+              <div className="before-layer" style={{ clipPath: `inset(0 ${100 - comparePos}% 0 0)` }}>
+                <img src={photo.src} alt="" draggable={false} style={originalStyle} />
+              </div>
+              <span className="compare-tag before">Before</span>
+              <span className="compare-tag after">After</span>
+              <span className="compare-divider" style={{ left: `${comparePos}%` }}>
+                <span className="compare-handle"><I d={icon.compare} size={15} /></span>
+              </span>
+            </>
+          )}
+          {tool === "redeye" && e.redeye.map((spot) => (
+            <span key={spot.id} className="heal-ring on" style={{ left: `${spot.x}%`, top: `${spot.y}%`, width: `${spot.r * 2}%` }} />
+          ))}
+          {tool === "crop" && (
+            <>
+              <svg className="crop-grid" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+                {gridMode === "thirds" && [33.33, 66.66].map((v) => <g key={v}><line x1={v} y1="0" x2={v} y2="100" /><line x1="0" y1={v} x2="100" y2={v} /></g>)}
+                {gridMode === "golden" && [38.2, 61.8].map((v) => <g key={v}><line x1={v} y1="0" x2={v} y2="100" /><line x1="0" y1={v} x2="100" y2={v} /></g>)}
+                {gridMode === "diagonal" && <g><line x1="0" y1="0" x2="100" y2="100" /><line x1="100" y1="0" x2="0" y2="100" /></g>}
+              </svg>
+              <div className="crop-rect" style={{ left: `${cropRect.x}%`, top: `${cropRect.y}%`, width: `${cropRect.w}%`, height: `${cropRect.h}%` }}
+                onPointerDown={startCropDrag("move")} onPointerMove={moveCropDrag}>
+                {["nw", "ne", "sw", "se"].map((corner) => (
+                  <span key={corner} className={`crop-handle ${corner}`} role="slider" aria-label={`Crop handle ${corner}`}
+                    onPointerDown={startCropDrag(corner)} onPointerMove={moveCropDrag} />
+                ))}
+              </div>
+            </>
+          )}
+          {tool === "focal" && <span className="focal-dot" style={{ left: `${e.focalX}%`, top: `${e.focalY}%` }} />}
+          {(tool === "brush" || tool === "heal") && activeMask && tool === "brush" && (
+            <svg className="mask-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+              {activeMask.type === "brush" && activeMask.points.map((pt, i) => (
+                <circle key={i} cx={pt.x} cy={pt.y} r={pt.r} />))}
+              {activeMask.type === "radial" && <ellipse cx={activeMask.cx} cy={activeMask.cy} rx={activeMask.rx} ry={activeMask.ry} />}
+            </svg>
+          )}
+          {tool === "heal" && e.heals.map((h) => (
+            <span key={h.id} className={`heal-ring ${activeHeal?.id === h.id ? "on" : ""}`}
+              style={{ left: `${h.x}%`, top: `${h.y}%`, width: `${h.r * 2}%` }} />
+          ))}
+          {tool === "heal" && activeHeal && (
+            <span className="heal-source" style={{ left: `${activeHeal.sx}%`, top: `${activeHeal.sy}%` }} title="Source" />
+          )}
+        </div>
+        <p className="preview-hint">
+          {tool === "crop" ? "Drag the crop frame or its corner handles. Choose an aspect ratio, straighten, flip or rotate in the Crop section."
+            : tool === "redeye" ? "Tap each red pupil to remove the red flash reflection."
+            : tool === "compare" ? "Drag across the photo (or use the slider) to compare the original with your edit."
+            : tool === "brush" ? "Paint where the active brush mask should apply. Its sliders below change only that area."
+            : tool === "heal" ? healMode === "content"
+              ? "Tap a spot and it is inpainted from the pixels around it (approximation, not generative fill)."
+              : `Tap a spot to ${healMode === "heal" ? "heal" : "clone over"} it. Drag to move the spot; adjust its source below.`
+            : "Tap or drag on the photo to set the focal point. Every edit is non-destructive and saved with the photo; the original never changes."}
+        </p>
+        {tool === "compare" && slider("Compare", comparePos, 0, 100, 1, (v) => v + "%", setComparePos)}
+        {tool === "brush" && slider("Brush size", brushSize, 1, 25, 0.5, (v) => v + "%", setBrushSize)}
+        {tool === "heal" && (
+          <>
+            <div className="chip-row" style={{ margin: "10px 0" }}>
+              <button className={`aspect-btn ${healMode === "heal" ? "on" : ""}`} onClick={() => setHealMode("heal")}>Heal (soft blend)</button>
+              <button className={`aspect-btn ${healMode === "clone" ? "on" : ""}`} onClick={() => setHealMode("clone")}>Clone (exact copy)</button>
+              <button className={`aspect-btn ${healMode === "content" ? "on" : ""}`} onClick={() => setHealMode("content")}>Content-aware (approx.)</button>
+            </div>
+            {slider("Spot size", healSize, 1, 15, 0.5, (v) => v + "%", setHealSize)}
+          </>
+        )}
+        <div className="chip-row" style={{ marginTop: 10 }}>
+          <button className="aspect-btn" onClick={() => { onPatch({ edits: defaultEdits() }); setActiveMaskId(null); setActiveHealId(null); say("All edits reset, including masks, healing, lens and grading."); }}>Reset all edits</button>
+        </div>
+
+
+        {tool === "crop" && (
+          <div className="chip-row" style={{ marginTop: 10 }} aria-label="Crop overlay grid">
+            {([["thirds", "Rule of thirds"], ["golden", "Golden ratio"], ["diagonal", "Diagonal"], ["none", "No grid"]] as const).map(([g, label]) => (
+              <button key={g} className={`aspect-btn ${gridMode === g ? "on" : ""}`} onClick={() => setGridMode(g)}>{label}</button>
+            ))}
+            <button className="aspect-btn" onClick={() => setEdit({ flipH: !e.flipH })}><I d={icon.flip} size={14} /> Flip</button>
+            <button className="aspect-btn" onClick={() => setEdit({ rotate: (e.rotate + 90) % 360 })}><I d={icon.rotate} size={14} /> Rotate</button>
+          </div>
+        )}
+        {tool === "crop" && slider("Straighten", e.straighten, -45, 45, 0.1, (v) => v.toFixed(1) + "°", (v) => setEdit({ straighten: v }))}
+        {tool === "redeye" && e.redeye.length > 0 && (
+          <div className="row wrap" style={{ marginTop: 8 }}>
+            <span className="hint-text grow">{e.redeye.length} red-eye spot{e.redeye.length === 1 ? "" : "s"} marked.</span>
+            <button className="mini-link" onClick={() => setEdit({ redeye: e.redeye.slice(0, -1) })}>Undo last</button>
+            <button className="mini-link" onClick={() => setEdit({ redeye: [] })}>Clear all</button>
+          </div>
+        )}
+
+        </div>
+      </main>
+
+      <aside className="develop-right" aria-label="Develop adjustments">
+        <Histogram photo={{ ...photo, edits: e }} />
+        <div className="tool-strip" role="tablist" aria-label="Develop tools">
+          {([["focal", "Focal", icon.eye], ["compare", "Compare", icon.compare], ["crop", "Crop", icon.crop],
+             ["brush", "Mask", icon.brush], ["heal", "Heal", icon.heal], ["redeye", "Red-eye", icon.eye]] as const).map(([t, label, ic]) => (
+            <button key={t} role="tab" aria-selected={tool === t} title={label}
+              className={`tool-btn ${tool === t ? "on" : ""}`} onClick={() => setTool(t)}>
+              <I d={ic} size={18} /><span>{label}</span>
+            </button>
+          ))}
+        </div>
+        <Section title="Basic" defaultOpen={true} onReset={() => setEdit({ basic: defaultEdits().basic, exposure: 0, contrast: 0, saturation: 0 })}>
+
+        <p className="hint-text" style={{ marginTop: 0 }}>White balance and tone. These are honest canvas approximations on your JPEG/PNG, not RAW development.</p>
+        {slider("Temp", e.basic.temp, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, temp: v } }))}
+        {slider("Tint", e.basic.tint, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, tint: v } }))}
+        {slider("Exposure", e.exposure, -100, 100, 1, signed, (v) => setEdit({ exposure: v }))}
+        {slider("Contrast", e.contrast, -100, 100, 1, signed, (v) => setEdit({ contrast: v }))}
+        {slider("Highlights", e.basic.highlights, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, highlights: v } }))}
+        {slider("Shadows", e.basic.shadows, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, shadows: v } }))}
+        {slider("Whites", e.basic.whites, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, whites: v } }))}
+        {slider("Blacks", e.basic.blacks, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, blacks: v } }))}
+        {slider("Texture", e.basic.texture, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, texture: v } }))}
+        {slider("Clarity", e.basic.clarity, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, clarity: v } }))}
+        {slider("Dehaze", e.basic.dehaze, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, dehaze: v } }))}
+        {slider("Vibrance", e.basic.vibrance, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, vibrance: v } }))}
+        {slider("Saturation", e.saturation, -100, 100, 1, signed, (v) => setEdit({ saturation: v }))}
+
+</Section>
+{rightExtra}
+<Section title="Tone Curve" defaultOpen={false} onReset={() => setEdit({ curves: defaultEdits().curves })}>
+        <ToneCurve curves={e.curves} onChange={(curves) => setEdit({ curves })} />
+</Section>
+<Section title="HSL / Color Grading" defaultOpen={false} onReset={() => setEdit({ grading: defaultEdits().grading })}>
+<p className="hint-text" style={{ marginTop: 0 }}>Tint shadows, midtones and highlights separately.
+          Drag inside a wheel: direction picks the colour, distance from centre sets strength.</p>
+        <div className="wheels">
+          {(["shadows", "midtones", "highlights"] as const).map((zone) => (
+            <ColorWheel key={zone} label={zone[0].toUpperCase() + zone.slice(1)}
+              hue={e.grading[zone].hue} saturation={e.grading[zone].saturation}
+              onChange={(hue, saturation) => setEdit({ grading: { ...e.grading, [zone]: { hue, saturation } } })} />
+          ))}
+        </div>
+        <p className="hint-text" style={{ marginBottom: 8 }}>HSL — adjust one colour family at a time:</p>
+        <div className="chip-row" style={{ marginBottom: 12 }}>
+          {HSL_BANDS.map((band) => (
+            <button key={band} className={`aspect-btn ${hslBand === band ? "on" : ""}`} onClick={() => setHslBand(band)}>
+              <span className="band-dot" style={{ background: `hsl(${band === "red" ? 0 : band === "orange" ? 30 : band === "yellow" ? 55 : band === "green" ? 120 : band === "aqua" ? 180 : band === "blue" ? 240 : band === "purple" ? 275 : 315} 70% 50%)` }} />
+              {band[0].toUpperCase() + band.slice(1)}</button>
+          ))}
+        </div>
+        {slider(`${hslBand} hue`, e.grading.hsl[hslBand].hue, -100, 100, 1, signed,
+          (v) => setEdit({ grading: { ...e.grading, hsl: { ...e.grading.hsl, [hslBand]: { ...e.grading.hsl[hslBand], hue: v } } } }))}
+        {slider(`${hslBand} saturation`, e.grading.hsl[hslBand].saturation, -100, 100, 1, signed,
+          (v) => setEdit({ grading: { ...e.grading, hsl: { ...e.grading.hsl, [hslBand]: { ...e.grading.hsl[hslBand], saturation: v } } } }))}
+        {slider(`${hslBand} luminance`, e.grading.hsl[hslBand].luminance, -100, 100, 1, signed,
+          (v) => setEdit({ grading: { ...e.grading, hsl: { ...e.grading.hsl, [hslBand]: { ...e.grading.hsl[hslBand], luminance: v } } } }))}
+        <button className="mini-link" onClick={() => setEdit({ grading: defaultEdits().grading })}>Reset grading and HSL</button>
+</Section>
+<Section title="Detail" defaultOpen={false} onReset={() => setEdit({ detail: defaultEdits().detail })}>
+
+        {slider("Sharpening", e.detail.sharpen, 0, 150, 1, (v) => String(v), (v) => setEdit({ detail: { ...e.detail, sharpen: v } }))}
+        {slider("Radius", e.detail.radius, 0.5, 3, 0.1, (v) => v.toFixed(1), (v) => setEdit({ detail: { ...e.detail, radius: v } }))}
+        {slider("Noise reduction", e.detail.noise, 0, 100, 1, (v) => String(v), (v) => setEdit({ detail: { ...e.detail, noise: v } }))}
+        {slider("Colour noise", e.detail.noiseColor, 0, 100, 1, (v) => String(v), (v) => setEdit({ detail: { ...e.detail, noiseColor: v } }))}
+        <p className="hint-text">Sharpening and noise reduction are gentle canvas approximations; heavy settings can soften fine detail.</p>
+
+</Section>
+<Section title="Lens Corrections" defaultOpen={false} onReset={() => setEdit({ lens: defaultEdits().lens })}>
+<p className="hint-text" style={{ marginTop: 0 }}>Manual sliders, not automatic lens profiles: straighten bowed
+          lines, lift or deepen corner shading, and pull red/blue fringes back together.</p>
+        {slider("Distortion", e.lens.distortion, -100, 100, 1, signed, (v) => setEdit({ lens: { ...e.lens, distortion: v } }))}
+        {slider("Vignette", e.lens.vignette, -100, 100, 1, signed, (v) => setEdit({ lens: { ...e.lens, vignette: v } }))}
+        {slider("Chromatic fringe", e.lens.chromatic, -100, 100, 1, signed, (v) => setEdit({ lens: { ...e.lens, chromatic: v } }))}
+</Section>
+<Section title="Transform" defaultOpen={false} onReset={() => setEdit({ transform: defaultEdits().transform, straighten: 0, flipH: false, flipV: false, rotate: 0 })}>
+
+        <p className="hint-text" style={{ marginTop: 0 }}>Perspective correction for leaning buildings and tilted horizons (slice-warp approximation).</p>
+        {slider("Vertical", e.transform.vertical, -100, 100, 1, signed, (v) => setEdit({ transform: { ...e.transform, vertical: v } }))}
+        {slider("Horizontal", e.transform.horizontal, -100, 100, 1, signed, (v) => setEdit({ transform: { ...e.transform, horizontal: v } }))}
+        {slider("Scale", e.transform.scale, 50, 150, 1, (v) => v + "%", (v) => setEdit({ transform: { ...e.transform, scale: v } }))}
+        {slider("Straighten", e.straighten, -45, 45, 0.1, (v) => v.toFixed(1) + "°", (v) => setEdit({ straighten: v }))}
+        <div className="chip-row">
+          <button className={`aspect-btn ${e.flipH ? "on" : ""}`} onClick={() => setEdit({ flipH: !e.flipH })}><I d={icon.flip} size={14} /> Flip horizontal</button>
+          <button className={`aspect-btn ${e.flipV ? "on" : ""}`} onClick={() => setEdit({ flipV: !e.flipV })}>Flip vertical</button>
+          <button className="aspect-btn" onClick={() => setEdit({ rotate: (e.rotate + 90) % 360 })}><I d={icon.rotate} size={14} /> Rotate 90°</button>
+        </div>
+
+</Section>
+<Section title="Effects" defaultOpen={false} onReset={() => setEdit({ effects: defaultEdits().effects })}>
+
+        {slider("Grain", e.effects.grain, 0, 100, 1, (v) => String(v), (v) => setEdit({ effects: { ...e.effects, grain: v } }))}
+        {slider("Grain size", e.effects.grainSize, 0, 100, 1, (v) => String(v), (v) => setEdit({ effects: { ...e.effects, grainSize: v } }))}
+        {slider("Grain roughness", e.effects.grainRoughness, 0, 100, 1, (v) => String(v), (v) => setEdit({ effects: { ...e.effects, grainRoughness: v } }))}
+        {slider("Vignette", e.effects.vignette, -100, 100, 1, signed, (v) => setEdit({ effects: { ...e.effects, vignette: v } }))}
+        {slider("Vignette midpoint", e.effects.vignetteMidpoint, 0, 100, 1, (v) => String(v), (v) => setEdit({ effects: { ...e.effects, vignetteMidpoint: v } }))}
+        {slider("Vignette feather", e.effects.vignetteFeather, 0, 100, 1, (v) => String(v), (v) => setEdit({ effects: { ...e.effects, vignetteFeather: v } }))}
+
+</Section>
+<Section title="Calibration" defaultOpen={false} onReset={() => setEdit({ calibration: defaultEdits().calibration })}>
+
+        {slider("Shadow tint", e.calibration.shadowTint, -100, 100, 1, signed, (v) => setEdit({ calibration: { ...e.calibration, shadowTint: v } }))}
+        {slider("Red primary hue", e.calibration.redHue, -100, 100, 1, signed, (v) => setEdit({ calibration: { ...e.calibration, redHue: v } }))}
+        {slider("Red primary sat", e.calibration.redSat, -100, 100, 1, signed, (v) => setEdit({ calibration: { ...e.calibration, redSat: v } }))}
+        {slider("Green primary hue", e.calibration.greenHue, -100, 100, 1, signed, (v) => setEdit({ calibration: { ...e.calibration, greenHue: v } }))}
+        {slider("Green primary sat", e.calibration.greenSat, -100, 100, 1, signed, (v) => setEdit({ calibration: { ...e.calibration, greenSat: v } }))}
+        {slider("Blue primary hue", e.calibration.blueHue, -100, 100, 1, signed, (v) => setEdit({ calibration: { ...e.calibration, blueHue: v } }))}
+        {slider("Blue primary sat", e.calibration.blueSat, -100, 100, 1, signed, (v) => setEdit({ calibration: { ...e.calibration, blueSat: v } }))}
+        <p className="hint-text">Calibration here is a channel-gain approximation, not a camera profile.</p>
+
+</Section>
+<Section title="Masking" defaultOpen={false} onReset={() => setEdit({ masks: [] })}>
+<p className="hint-text" style={{ marginTop: 0 }}>Adjust one area without touching the rest: paint a brush mask,
+          or place a radial or linear gradient. Each mask has its own exposure, contrast and saturation.</p>
+        <div className="chip-row" style={{ marginBottom: 12 }}>
+          <button className="aspect-btn" onClick={() => addMask("brush")}><I d={icon.plus} size={13} /> Brush</button>
+          <button className="aspect-btn" onClick={() => addMask("radial")}><I d={icon.plus} size={13} /> Radial</button>
+          <button className="aspect-btn" onClick={() => addMask("linear")}><I d={icon.plus} size={13} /> Linear</button>
+          <button className="aspect-btn" onClick={() => addMask("subject")}><I d={icon.plus} size={13} /> Subject</button>
+          <button className="aspect-btn" onClick={() => addMask("sky")}><I d={icon.plus} size={13} /> Sky</button>
+          <button className="aspect-btn" onClick={() => addMask("background")}><I d={icon.plus} size={13} /> Background</button>
+          <button className="aspect-btn" onClick={() => addMask("people")}><I d={icon.plus} size={13} /> People</button>
+        </div>
+        {e.masks.length > 0 && (
+          <div className="chip-row" style={{ marginBottom: 12 }}>
+            {e.masks.map((m) => (
+              <button key={m.id} className={`aspect-btn ${activeMask?.id === m.id ? "on" : ""}`}
+                onClick={() => { setActiveMaskId(m.id); if (m.type === "brush") setTool("brush"); }}>{m.name}</button>
+            ))}
+          </div>
+        )}
+        {activeMask && (
+          <div className="sub-panel">
+            <div className="row wrap">
+              <input className="text-input grow" value={activeMask.name} aria-label="Mask name"
+                onChange={(ev) => patchMask(activeMask.id, { name: ev.target.value })} />
+              <button className="btn danger small" onClick={() => {
+                setEdit({ masks: e.masks.filter((m) => m.id !== activeMask.id) }); setActiveMaskId(null);
+              }}><I d={icon.trash} size={14} /> Delete mask</button>
+            </div>
+            {slider("Mask exposure", activeMask.exposure, -100, 100, 1, signed, (v) => patchMask(activeMask.id, { exposure: v }))}
+            {slider("Mask contrast", activeMask.contrast, -100, 100, 1, signed, (v) => patchMask(activeMask.id, { contrast: v }))}
+            {slider("Mask saturation", activeMask.saturation, -100, 100, 1, signed, (v) => patchMask(activeMask.id, { saturation: v }))}
+            {slider("Feather", activeMask.feather, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { feather: v }))}
+            {["subject", "sky", "background", "people"].includes(activeMask.type) && (<>
+              {slider("Threshold", (activeMask as any).threshold ?? 50, 0, 100, 1, (v) => String(v),
+                (v) => patchMask(activeMask.id, { threshold: v } as any))}
+              <p className="hint-text">Approximation mask: higher threshold = smaller, stricter area. No AI segmentation.</p>
+            </>)}
+            {activeMask.type === "people" && (<>
+              {slider("Zone across", activeMask.cx, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cx: v, zones: [{ x: v, y: activeMask.cy, rx: activeMask.rx, ry: activeMask.ry }] } as any))}
+              {slider("Zone down", activeMask.cy, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cy: v, zones: [{ x: activeMask.cx, y: v, rx: activeMask.rx, ry: activeMask.ry }] } as any))}
+              {slider("Zone width", activeMask.rx, 2, 90, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { rx: v, zones: [{ x: activeMask.cx, y: activeMask.cy, rx: v, ry: activeMask.ry }] } as any))}
+              {slider("Zone height", activeMask.ry, 2, 90, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { ry: v, zones: [{ x: activeMask.cx, y: activeMask.cy, rx: activeMask.rx, ry: v }] } as any))}
+            </>)}
+            {activeMask.type === "brush" && (
+              <div className="row wrap">
+                <span className="hint-text grow">{activeMask.points.length ? `${activeMask.points.length} brush dabs painted.` : "Nothing painted yet — choose Brush mask above the photo and paint."}</span>
+                {activeMask.points.length > 0 && (
+                  <button className="mini-link" onClick={() => patchMask(activeMask.id, { points: activeMask.points.slice(0, -12) })}>Undo last strokes</button>
+                )}
+                {activeMask.points.length > 0 && (
+                  <button className="mini-link" onClick={() => patchMask(activeMask.id, { points: [] })}>Clear painting</button>
+                )}
+              </div>
+            )}
+            {activeMask.type === "radial" && (<>
+              {slider("Centre across", activeMask.cx, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cx: v }))}
+              {slider("Centre down", activeMask.cy, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cy: v }))}
+              {slider("Width", activeMask.rx, 2, 90, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { rx: v }))}
+              {slider("Height", activeMask.ry, 2, 90, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { ry: v }))}
+            </>)}
+            {activeMask.type === "linear" && (<>
+              {slider("Centre across", activeMask.cx, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cx: v }))}
+              {slider("Centre down", activeMask.cy, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cy: v }))}
+              {slider("Gradient length", activeMask.rx, 2, 90, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { rx: v }))}
+              {slider("Angle", activeMask.angle, 0, 360, 1, (v) => v + "°", (v) => patchMask(activeMask.id, { angle: v }))}
+            </>)}
+            <button className={`aspect-btn ${activeMask.invert ? "on" : ""}`}
+              onClick={() => patchMask(activeMask.id, { invert: !activeMask.invert })}>
+              Invert mask (adjust everything outside it)</button>
+          </div>
+        )}
+</Section>
+<Section title="Healing and Clone" defaultOpen={false} onReset={() => setEdit({ heals: [], redeye: [] })}>
+<p className="hint-text" style={{ marginTop: 0 }}>Remove spots, dust or small distractions. Heal blends a softened
+          copy of nearby texture; clone copies it exactly. Choose Heal / clone above the photo and tap a spot.</p>
+        {e.heals.length === 0
+          ? <p className="hint-text">No spots removed yet.</p>
+          : (<>
+            <div className="chip-row" style={{ marginBottom: 10 }}>
+              {e.heals.map((h, i) => (
+                <button key={h.id} className={`aspect-btn ${activeHeal?.id === h.id ? "on" : ""}`}
+                  onClick={() => { setActiveHealId(h.id); setTool("heal"); }}>
+                  {h.mode === "heal" ? "Heal" : h.mode === "content" ? "Content-aware" : "Clone"} {i + 1}</button>
+              ))}
+            </div>
+            {activeHeal && (
+              <div className="sub-panel">
+                {slider("Spot radius", activeHeal.r, 0.5, 20, 0.5, (v) => v + "%",
+                  (v) => setEdit({ heals: e.heals.map((h) => h.id === activeHeal.id ? { ...h, r: v } : h) }))}
+                {slider("Source across", activeHeal.sx, 0, 100, 1, (v) => v + "%",
+                  (v) => setEdit({ heals: e.heals.map((h) => h.id === activeHeal.id ? { ...h, sx: v } : h) }))}
+                {slider("Source down", activeHeal.sy, 0, 100, 1, (v) => v + "%",
+                  (v) => setEdit({ heals: e.heals.map((h) => h.id === activeHeal.id ? { ...h, sy: v } : h) }))}
+                {slider("Feather", activeHeal.feather, 0, 100, 1, (v) => v + "%",
+                  (v) => setEdit({ heals: e.heals.map((h) => h.id === activeHeal.id ? { ...h, feather: v } : h) }))}
+                <div className="row wrap">
+                  <button className="mini-link" onClick={() => setEdit({ heals: e.heals.slice(0, -1) })}>Undo last spot</button>
+                  <button className="mini-link" onClick={() => {
+                    setEdit({ heals: e.heals.filter((h) => h.id !== activeHeal.id) }); setActiveHealId(null);
+                  }}>Delete this spot</button>
+                  <button className="mini-link" onClick={() => { setEdit({ heals: [] }); setActiveHealId(null); }}>Clear all spots</button>
+                </div>
+              </div>
+            )}
+          </>)}
+</Section>
+<Section title="Crop and Straighten" defaultOpen={false} onReset={() => setEdit({ aspect: 'original', zoom: 1, focalX: 50, focalY: 50, cropRect: null, straighten: 0 })}>
+<div className="chip-row" style={{ marginBottom: 14 }}>
+          {(["free", "original", "1:1", "4:5", "3:2", "16:9"] as Aspect[]).map((a) => (
+            <button key={a} className={`aspect-btn ${e.aspect === a ? "on" : ""}`} onClick={() => setEdit({ aspect: a })}>
+              {a === "original" ? "Original shape" : a === "free" ? "Free (drag handles)" : a}</button>
+          ))}
+        </div>
+        {slider("Crop zoom", e.zoom, 1, 3, 0.01, (v) => v.toFixed(2) + "×", (v) => setEdit({ zoom: v }))}
+        {slider("Focal across", e.focalX, 0, 100, 1, (v) => v + "%", (v) => setEdit({ focalX: v }))}
+        {slider("Focal down", e.focalY, 0, 100, 1, (v) => v + "%", (v) => setEdit({ focalY: v }))}
+        {slider("Straighten", e.straighten, -45, 45, 0.1, (v) => v.toFixed(1) + "°", (v) => setEdit({ straighten: v }))}
+        <div className="chip-row">
+          <button className="aspect-btn" onClick={() => setTool("crop")}><I d={icon.crop} size={14} /> Crop overlay and handles</button>
+          <button className={`aspect-btn ${e.flipH ? "on" : ""}`} onClick={() => setEdit({ flipH: !e.flipH })}>Flip</button>
+          <button className="aspect-btn" onClick={() => setEdit({ rotate: (e.rotate + 90) % 360 })}>Rotate 90°</button>
+        </div>
+
+</Section>
+<Section title="Presets" defaultOpen={false} onReset={() => { /* presets are a library, not a per-photo reset */ }}>
+<p className="hint-text" style={{ marginTop: 0 }}>Presets save light, colour, crop, lens and grading settings
+          {mode === "cloud" ? " in your library, so they sync" : " on this device"}. Masks and healing stay with their photo.</p>
+        <div className="row wrap">
+          <input className="text-input grow" value={presetName} onChange={(ev) => setPresetName(ev.target.value)}
+            placeholder="Preset name, e.g. Warm coast" aria-label="Preset name" />
+          <button className="btn small" onClick={() => { onSavePreset(presetName, e); setPresetName(""); }}>Save preset</button>
+        </div>
+        {presets.length === 0
+          ? <p className="hint-text">No presets yet. Dial in a look, name it, and save it.</p>
+          : presets.map((preset) => (
+            <div key={preset.id} className="preset-row">
+              <span className="grow">{preset.name}</span>
+              <button className="btn ghost small" onClick={() => { onPatch({ edits: applyPreset(e, preset) }); say(`Preset “${preset.name}” applied.`); }}>Apply</button>
+              <button className="mini-btn" aria-label={`Delete preset ${preset.name}`}
+                onClick={() => { onDeletePreset(preset.id); say(`Preset “${preset.name}” deleted.`); }}>
+                <I d={icon.trash} size={15} /></button>
+            </div>
+          ))}
+        <div className="row wrap" style={{ marginTop: 10 }}>
+          <button className="btn ghost small" onClick={exportPresets} disabled={!presets.length}>
+            <I d={icon.download} size={14} /> Export presets (JSON)</button>
+          <button className="btn ghost small" onClick={() => importRef.current?.click()}>
+            <I d={icon.upload} size={14} /> Import presets (JSON)</button>
+          <input ref={importRef} type="file" accept="application/json,.json" hidden
+            onChange={(ev) => { if (ev.target.files?.[0]) importFile(ev.target.files[0]); ev.target.value = ""; }} />
+        </div>
+</Section>
+<Section title="Rating and Flag" defaultOpen={false} onReset={() => onPatch({ rating: 0, flag: 'none' })}>
+<div className="flag-row">
+          <span className="big-stars">{[1, 2, 3, 4, 5].map((n) => (
+            <button key={n} className={photo.rating >= n ? "filled" : ""} aria-label={`${n} star${n === 1 ? "" : "s"}`}
+              onClick={() => onPatch({ rating: photo.rating === n ? 0 : n })}>
+              <I d={icon.star} size={24} fill={photo.rating >= n} /></button>))}
+          </span>
+          <button className={`flag-btn pick ${photo.flag === "pick" ? "on" : ""}`}
+            onClick={() => onPatch({ flag: photo.flag === "pick" ? "none" : "pick" })}><I d={icon.flag} size={15} /> Pick</button>
+          <button className={`flag-btn reject ${photo.flag === "reject" ? "on" : ""}`}
+            onClick={() => onPatch({ flag: photo.flag === "reject" ? "none" : "reject" })}><I d={icon.x} size={15} /> Reject</button>
+        </div>
+</Section>
+<Section title="Name and Caption" defaultOpen={false} onReset={() => onPatch({ caption: '' })}>
+<div className="field"><label htmlFor="pname">Name</label>
+          <input id="pname" value={photo.name} onChange={(ev) => onPatch({ name: ev.target.value })} /></div>
+        <div className="field"><label htmlFor="pcap">Caption (used when publishing)</label>
+          <input id="pcap" value={photo.caption} onChange={(ev) => onPatch({ caption: ev.target.value })} placeholder="A short caption" /></div>
+</Section>
+<Section title="Collections" defaultOpen={false} onReset={() => onPatch({ memberships: [] })}>
+{collections.length === 0
+          ? <p style={{ color: "var(--muted)", fontSize: 13.5, lineHeight: 1.55, margin: 0 }}>No collections yet. Make one in the list, then tick it here — or drag this photo onto it.</p>
+          : collections.map((c) => {
+              const on = photo.memberships.some((m) => m.collectionId === c.id);
+              return (
+                <div key={c.id} className="row wrap" style={{ marginBottom: 8 }}>
+                  <button className={`check-row grow ${on ? "on" : ""}`} style={{ marginBottom: 0 }}
+                    onClick={() => onToggleCollection(c.id, !on)} aria-pressed={on}>
+                    <span className="box">{on && <I d={icon.check} size={13} />}</span>{c.name}
+                    <span className="hint">{on ? "In this collection" : "Tap to add"}</span>
+                  </button>
+                  {on && <button className="btn ghost small" onClick={() => onSetCollectionCover(c)}>
+                    <I d={icon.cover} size={14} /> Set as cover</button>}
+                </div>
+              );
+            })}
+        {photo.memberships.length === 0 && <p style={{ color: "var(--muted)", fontSize: 13, margin: "4px 2px 0" }}>Currently in your Unassigned pool.</p>}
+</Section>
+<Section title="Use This Photo" defaultOpen={true} onReset={() => { onPatch({ edits: defaultEdits() }); say('All edits reset.'); }}>
+<div className="action-grid">
+          <button className="btn" onClick={onExport}><I d={icon.download} size={15} /> Export edited JPEG</button>
+          <button className="btn ghost" onClick={onCopy}><I d={icon.copy} size={15} /> Copy</button>
+          <button className="btn ghost" onClick={onDuplicate}><I d={icon.plus} size={15} /> Duplicate{activeCollection ? " here" : ""}</button>
+          <button className="btn danger" onClick={() => confirming ? onDelete() : setConfirming(true)}>
+            <I d={icon.trash} size={15} /> {confirming ? "Tap again to delete" : "Delete photo"}</button>
+        </div>
+        <p className="hint-text" style={{ marginTop: 12 }}>Export and publish bake in the whole edit stack — crop, light,
+          masks, healing, lens and grading — as a JPEG. Honest limits: this edits the JPEG or PNG you uploaded.
+          RAW imports edit the embedded preview, not the raw sensor data, and lens/camera profiles and
+          subject masks are editable approximations, not automatic AI segmentation. Your original stays untouched either way.</p>
+        <div style={{ height: 14 }} />
+        {publishPanel}
+</Section>
+      </aside>
+    </div>
+  );
+}

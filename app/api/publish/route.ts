@@ -1,0 +1,94 @@
+import { NextResponse } from "next/server";
+import { put } from "@vercel/blob";
+import { isAuthed } from "@/lib/auth";
+import { dbUrl, sql } from "@/lib/server-store";
+export const dynamic = "force-dynamic";
+
+// Publish hook into the existing sabrina-photography portfolio.
+// Portfolio schema (inspected, not modified): sabrina_photo_sections(id,title,subtitle,sort)
+// and sabrina_photo_photos(id,section_id,url,caption,location,date,sort,favorite,hidden).
+// The client sends the EDITED render, so exposure/contrast/saturation/crop are baked
+// into the published copy while the private original stays untouched.
+// Portfolio cover crop columns (same ones sabrina-photography uses).
+async function ensureCoverColumns(s: any) {
+  await s`ALTER TABLE sabrina_photo_sections ADD COLUMN IF NOT EXISTS cover_x double precision DEFAULT 50`;
+  await s`ALTER TABLE sabrina_photo_sections ADD COLUMN IF NOT EXISTS cover_y double precision DEFAULT 50`;
+  await s`ALTER TABLE sabrina_photo_sections ADD COLUMN IF NOT EXISTS cover_zoom double precision DEFAULT 1`;
+}
+const clamp = (v: any, lo: number, hi: number, fb: number) => {
+  const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fb;
+};
+async function syncCoverCrop(s: any, sectionId: string, cover: any): Promise<boolean> {
+  if (!cover || typeof cover !== "object") return false;
+  await ensureCoverColumns(s);
+  const rows = await s`UPDATE sabrina_photo_sections
+    SET cover_x=${clamp(cover.focalX, 0, 100, 50)}, cover_y=${clamp(cover.focalY, 0, 100, 50)},
+        cover_zoom=${clamp(cover.zoom, 1, 2.5, 1)}
+    WHERE id=${sectionId} RETURNING id`;
+  return rows.length > 0;
+}
+const publishToken = () => process.env.PORTFOLIO_BLOB_READ_WRITE_TOKEN || process.env.BLOB_READ_WRITE_TOKEN || "";
+const publishConfigured = () => Boolean(dbUrl() && publishToken());
+
+export async function GET() {
+  if (!(await isAuthed())) return NextResponse.json({ error: "Locked." }, { status: 401 });
+  if (!publishConfigured()) return NextResponse.json({ configured: false, sections: [] });
+  try {
+    const s = await sql();
+    await ensureCoverColumns(s);
+    const rows = await s`SELECT id,title,cover_x,cover_y,cover_zoom FROM sabrina_photo_sections ORDER BY sort`;
+    return NextResponse.json({ configured: true, sections: rows.map((r: any) => ({
+      id: r.id, title: r.title,
+      coverX: r.cover_x ?? 50, coverY: r.cover_y ?? 50, coverZoom: r.cover_zoom ?? 1,
+    })) });
+  } catch {
+    return NextResponse.json({ configured: false, sections: [] });
+  }
+}
+
+export async function POST(req: Request) {
+  if (!(await isAuthed())) return NextResponse.json({ error: "Locked." }, { status: 401 });
+  if (!publishConfigured())
+    return NextResponse.json({ error: "Publishing to your portfolio is not connected yet. Exporting works now." }, { status: 501 });
+  const body = await req.json().catch(() => null);
+  const sectionId = String(body?.sectionId || "");
+  const items: any[] = Array.isArray(body?.photos) ? body.photos.slice(0, 20) : [];
+  // Cover-crop-only sync (no photos) is allowed so a saved cover crop can
+  // reach the portfolio without publishing anything new.
+  if (!sectionId || (!items.length && !body?.coverCrop))
+    return NextResponse.json({ error: "Choose a portfolio section and at least one photo." }, { status: 400 });
+  try {
+    const s = await sql();
+    const secs = await s`SELECT id FROM sabrina_photo_sections WHERE id=${sectionId}`;
+    if (!secs.length) return NextResponse.json({ error: "That portfolio section was not found." }, { status: 404 });
+    const mx = await s`SELECT COALESCE(MAX(sort),0) AS m FROM sabrina_photo_photos WHERE section_id=${sectionId}`;
+    let sort = Number(mx[0].m) + 1;
+    const published: string[] = [];
+    for (const item of items) {
+      const dataUrl = String(item.dataUrl || "");
+      const m = dataUrl.match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
+      if (!m) continue;
+      const bytes = Buffer.from(m[2], "base64");
+      if (bytes.length > 4_400_000) continue;
+      const ext = m[1] === "image/png" ? "png" : m[1] === "image/webp" ? "webp" : "jpg";
+      const safe = String(item.name || "photo").replace(/[^a-zA-Z0-9._-]+/g, "-").slice(-60) || "photo";
+      // Published copies are public by design (the portfolio shows them);
+      // this uses the portfolio's public store token when provided.
+      const blob = await put(`portfolio/${crypto.randomUUID()}-${safe}.${ext}`, bytes, {
+        access: "public", addRandomSuffix: false, contentType: m[1], token: publishToken(),
+      });
+      const id = crypto.randomUUID();
+      await s`INSERT INTO sabrina_photo_photos(id,section_id,url,caption,location,date,sort,favorite,hidden)
+              VALUES(${id},${sectionId},${blob.url},${String(item.caption || item.name || "").slice(0, 240)},'', '',${sort++},false,false)`;
+      published.push(id);
+    }
+    if (!published.length && !body?.coverCrop)
+      return NextResponse.json({ error: "Nothing was published. The edited photos may be too large." }, { status: 400 });
+    // Cover crop syncs to the portfolio section on publish when provided.
+    let coverSynced = false;
+    if (body?.coverCrop) { try { coverSynced = await syncCoverCrop(s, sectionId, body.coverCrop); } catch { coverSynced = false; } }
+    return NextResponse.json({ ok: true, count: published.length, coverSynced });
+  } catch {
+    return NextResponse.json({ error: "Publishing failed. Nothing in your portfolio was changed for the photos that did not finish." }, { status: 500 });
+  }
+}

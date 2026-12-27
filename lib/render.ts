@@ -1,0 +1,570 @@
+"use client";
+/* Canvas rendering of the non-destructive edit stack.
+ * Order: crop + light/colour, healing/clone, local masks, then a pixel pass
+ * for lens distortion / chromatic shift / vignette / colour grading / HSL.
+ * This works on the JPEG/PNG you uploaded — it is not Adobe Camera Raw and
+ * does not develop RAW files (RAW imports show their embedded JPEG preview;
+ * see lib/audit.ts). Subject/sky/background/people masks, content-aware
+ * fill, denoise/sharpen/upscale are labelled approximations built from
+ * colour/position heuristics and blur blends, not AI models.
+ * Originals are never modified. */
+import {
+  Edits, HSL_BANDS, Mask, Photo, RenderOptions, aspectValue, filterCss, hasAdvancedEdits,
+  isApproxMaskType, normalizeEdits,
+} from "./types";
+import { applyColorSpaceApprox, drawWatermark } from "./audit";
+
+export type { RenderOptions } from "./types";
+
+export function loadImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
+}
+const makeCanvas = (w: number, h: number) => {
+  const c = document.createElement("canvas"); c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h)); return c;
+};
+
+/* ---------- colour helpers ---------- */
+function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
+  r /= 255; g /= 255; b /= 255;
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2;
+  if (mx === mn) return [0, 0, l];
+  const d = mx - mn, s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
+  let h = mx === r ? (g - b) / d + (g < b ? 6 : 0) : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [h * 60, s, l];
+}
+function hslToRgb(h: number, s: number, l: number): [number, number, number] {
+  h = ((h % 360) + 360) % 360 / 360;
+  if (s === 0) { const v = Math.round(l * 255); return [v, v, v]; }
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q;
+  const f = (t: number) => {
+    if (t < 0) t += 1; if (t > 1) t -= 1;
+    if (t < 1 / 6) return p + (q - p) * 6 * t;
+    if (t < 1 / 2) return q;
+    if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+    return p;
+  };
+  return [Math.round(f(h + 1 / 3) * 255), Math.round(f(h) * 255), Math.round(f(h - 1 / 3) * 255)];
+}
+const BAND_CENTRES: Record<string, number> = {
+  red: 0, orange: 30, yellow: 60, green: 120, aqua: 180, blue: 240, purple: 275, magenta: 315,
+};
+const hueDistance = (a: number, b: number) => { const d = Math.abs(a - b) % 360; return d > 180 ? 360 - d : d; };
+
+/* ---------- masks ---------- */
+const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+const smoothstep = (a: number, b: number, v: number) => {
+  const t = clamp01((v - a) / Math.max(1e-6, b - a)); return t * t * (3 - 2 * t);
+};
+/**
+ * Approximate subject/sky/background/people masks. NOT AI segmentation:
+ * each pixel of a downscaled copy is scored with colour/luminance/position
+ * heuristics, then thresholded (mask.threshold, higher = stricter) with a
+ * feather-wide soft edge, and the small alpha map is scaled back up.
+ * - sky: blue/cyan-dominant or bright pale pixels, weighted toward the top
+ * - subject: centre-weighted pixels whose colour differs from the frame edges
+ * - background: the inverse of the subject score
+ * - people: user ellipse zones (mask.zones, else points, else cx/cy/rx/ry),
+ *   boosted where the hue looks skin-like; zones carry most of the weight
+ */
+function approxMaskAlpha(mask: Mask, base: HTMLCanvasElement): HTMLCanvasElement {
+  const { width: w, height: h } = base;
+  const sw = Math.max(8, Math.min(w, 512)), sh = Math.max(8, Math.round((h / w) * sw));
+  const small = makeCanvas(sw, sh), sx = small.getContext("2d")!;
+  sx.drawImage(base, 0, 0, sw, sh);
+  const data = sx.getImageData(0, 0, sw, sh).data;
+  // Average colour of the frame border: the "background" reference.
+  let br = 0, bg = 0, bb = 0, bn = 0;
+  for (let x = 0; x < sw; x++) for (const y of [0, sh - 1]) {
+    const i = (y * sw + x) * 4; br += data[i]; bg += data[i + 1]; bb += data[i + 2]; bn++;
+  }
+  for (let y = 0; y < sh; y++) for (const x of [0, sw - 1]) {
+    const i = (y * sw + x) * 4; br += data[i]; bg += data[i + 1]; bb += data[i + 2]; bn++;
+  }
+  br /= bn; bg /= bn; bb /= bn;
+  const zones = mask.type !== "people" ? []
+    : mask.zones?.length ? mask.zones
+    : mask.points.length ? mask.points.map((p) => ({ x: p.x, y: p.y, rx: p.r, ry: p.r * 1.4 }))
+    : [{ x: mask.cx, y: mask.cy, rx: Math.max(8, mask.rx * 0.6), ry: Math.max(10, mask.ry * 0.8) }];
+  const out = sx.createImageData(sw, sh), od = out.data;
+  const threshold = (mask.threshold ?? 50) / 100;
+  const soft = 0.08 + (mask.feather / 100) * 0.3;
+  for (let y = 0; y < sh; y++) {
+    for (let x = 0; x < sw; x++) {
+      const i = (y * sw + x) * 4;
+      const r = data[i], g = data[i + 1], b = data[i + 2];
+      const fx = x / sw, fy = y / sh;
+      const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      const [hue, sat] = rgbToHsl(r, g, b);
+      let score = 0;
+      if (mask.type === "sky" || mask.type === "subject" || mask.type === "background") {
+        const blueDom = clamp01(((b - Math.max(r, g)) / 255) * 3 + (hue > 185 && hue < 265 ? 0.35 : 0));
+        const paleBright = clamp01((lum - 0.55) * 1.6) * clamp01(1 - sat * 1.8);
+        const skyScore = clamp01(Math.max(blueDom, paleBright * 0.8) * (1.15 - fy * 0.9));
+        const edgeDist = clamp01(Math.hypot(r - br, g - bg, b - bb) / 190);
+        const centre = Math.exp(-(((fx - 0.5) ** 2) / 0.09 + ((fy - 0.48) ** 2) / 0.11));
+        const subjectScore = clamp01(centre * 0.55 + edgeDist * 0.45 + sat * 0.12 - skyScore * 0.35);
+        score = mask.type === "sky" ? skyScore
+          : mask.type === "subject" ? subjectScore : 1 - subjectScore;
+      } else { // people
+        let zoneScore = 0;
+        for (const z of zones) {
+          const d = ((fx * 100 - z.x) / Math.max(2, z.rx)) ** 2 + ((fy * 100 - z.y) / Math.max(2, z.ry)) ** 2;
+          zoneScore = Math.max(zoneScore, Math.exp(-d * 1.15));
+        }
+        const skin = r > g && g > b && hue >= 8 && hue <= 48 && sat > 0.08 && sat < 0.75 && lum > 0.12
+          ? 1 : 0;
+        score = clamp01(zoneScore * (0.72 + skin * 0.38));
+      }
+      const a = smoothstep(threshold - soft, threshold + soft, score);
+      od[i] = od[i + 1] = od[i + 2] = 255; od[i + 3] = Math.round(a * 255);
+    }
+  }
+  sx.putImageData(out, 0, 0);
+  const full = makeCanvas(w, h), fx2 = full.getContext("2d")!;
+  fx2.imageSmoothingEnabled = true; fx2.imageSmoothingQuality = "high";
+  fx2.drawImage(small, 0, 0, w, h);
+  return full;
+}
+function maskAlpha(mask: Mask, w: number, h: number, base?: HTMLCanvasElement): HTMLCanvasElement {
+  if (isApproxMaskType(mask.type) && base) {
+    const c = approxMaskAlpha(mask, base);
+    if (!mask.invert) return c;
+    const inv = makeCanvas(w, h), ix = inv.getContext("2d")!;
+    ix.fillStyle = "#fff"; ix.fillRect(0, 0, w, h);
+    ix.globalCompositeOperation = "destination-out"; ix.drawImage(c, 0, 0);
+    return inv;
+  }
+  const c = makeCanvas(w, h), x = c.getContext("2d")!;
+  const feather = Math.max(0.02, mask.feather / 100);
+  if (mask.type === "brush") {
+    for (const p of mask.points) {
+      const px = (p.x / 100) * w, py = (p.y / 100) * h, r = Math.max(2, (p.r / 100) * w);
+      const g = x.createRadialGradient(px, py, r * (1 - feather), px, py, r);
+      g.addColorStop(0, "rgba(255,255,255,1)"); g.addColorStop(1, "rgba(255,255,255,0)");
+      x.fillStyle = g; x.beginPath(); x.arc(px, py, r, 0, 7); x.fill();
+    }
+  } else if (mask.type === "radial") {
+    const cx = (mask.cx / 100) * w, cy = (mask.cy / 100) * h;
+    const rx = Math.max(4, (mask.rx / 100) * w), ry = Math.max(4, (mask.ry / 100) * h);
+    x.save(); x.translate(cx, cy); x.scale(1, ry / rx);
+    const g = x.createRadialGradient(0, 0, rx * (1 - feather), 0, 0, rx);
+    g.addColorStop(0, "rgba(255,255,255,1)"); g.addColorStop(1, "rgba(255,255,255,0)");
+    x.fillStyle = g; x.beginPath(); x.arc(0, 0, rx, 0, 7); x.fill(); x.restore();
+  } else {
+    // Linear gradient: full strength on one side of the centre line,
+    // fading across a band whose width is rx (in % of the diagonal-ish width).
+    const rad = (mask.angle * Math.PI) / 180;
+    const cx = (mask.cx / 100) * w, cy = (mask.cy / 100) * h;
+    const half = Math.max(10, (mask.rx / 100) * Math.max(w, h) * (0.25 + feather));
+    const dx = Math.cos(rad), dy = Math.sin(rad);
+    const g = x.createLinearGradient(cx - dx * half, cy - dy * half, cx + dx * half, cy + dy * half);
+    g.addColorStop(0, "rgba(255,255,255,1)"); g.addColorStop(1, "rgba(255,255,255,0)");
+    x.fillStyle = g; x.fillRect(0, 0, w, h);
+  }
+  if (mask.invert) {
+    const inv = makeCanvas(w, h), ix = inv.getContext("2d")!;
+    ix.fillStyle = "#fff"; ix.fillRect(0, 0, w, h);
+    ix.globalCompositeOperation = "destination-out"; ix.drawImage(c, 0, 0);
+    return inv;
+  }
+  return c;
+}
+function applyMask(base: HTMLCanvasElement, mask: Mask) {
+  if (mask.type === "brush" && !mask.points.length) return;
+  if (mask.exposure === 0 && mask.contrast === 0 && mask.saturation === 0) return;
+  const { width: w, height: h } = base;
+  const layer = makeCanvas(w, h), lx = layer.getContext("2d")!;
+  lx.filter = filterCss(mask); lx.drawImage(base, 0, 0);
+  lx.globalCompositeOperation = "destination-in";
+  lx.drawImage(maskAlpha(mask, w, h, base), 0, 0);
+  base.getContext("2d")!.drawImage(layer, 0, 0);
+}
+
+/* ---------- healing / clone / content-aware fill approximation ---------- */
+/**
+ * Content fill (approximation, not generative AI): sample the ring of
+ * pixels just outside the spot, average it into angular sectors, then fill
+ * the disc by interpolating those sector colours toward the ring average
+ * at the centre, with a whisper of deterministic noise so it is not flat.
+ */
+function contentPatch(snapshot: HTMLCanvasElement, dx: number, dy: number, r: number): HTMLCanvasElement {
+  const size = Math.max(4, Math.round(r * 2));
+  const patch = makeCanvas(size, size), px = patch.getContext("2d")!;
+  const sctx = snapshot.getContext("2d")!;
+  const pad = Math.ceil(r * 1.7);
+  const x0 = Math.max(0, Math.floor(dx - pad)), y0 = Math.max(0, Math.floor(dy - pad));
+  const x1 = Math.min(snapshot.width, Math.ceil(dx + pad)), y1 = Math.min(snapshot.height, Math.ceil(dy + pad));
+  const ring = sctx.getImageData(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
+  const SECTORS = 36;
+  const sums = Array.from({ length: SECTORS }, () => [0, 0, 0, 0]);
+  let ar = 0, ag = 0, ab = 0, an = 0;
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+    const d = Math.hypot(x - dx, y - dy);
+    if (d < r * 1.08 || d > r * 1.65) continue;
+    const i = ((y - y0) * ring.width + (x - x0)) * 4;
+    const sector = ((Math.floor(((Math.atan2(y - dy, x - dx) + Math.PI) / (2 * Math.PI)) * SECTORS) % SECTORS) + SECTORS) % SECTORS;
+    sums[sector][0] += ring.data[i]; sums[sector][1] += ring.data[i + 1];
+    sums[sector][2] += ring.data[i + 2]; sums[sector][3]++;
+    ar += ring.data[i]; ag += ring.data[i + 1]; ab += ring.data[i + 2]; an++;
+  }
+  if (an) { ar /= an; ag /= an; ab /= an; } else { ar = ag = ab = 128; }
+  const sectorColour = sums.map((s) => s[3] ? [s[0] / s[3], s[1] / s[3], s[2] / s[3]] : [ar, ag, ab]);
+  const img = px.createImageData(size, size), od = img.data;
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const nx = (x - size / 2) / (size / 2), ny = (y - size / 2) / (size / 2);
+    const dist = Math.min(1, Math.hypot(nx, ny));
+    const angle = ((Math.atan2(ny, nx) + Math.PI) / (2 * Math.PI)) * SECTORS;
+    const s0 = Math.floor(angle) % SECTORS, s1 = (s0 + 1) % SECTORS, f = angle - Math.floor(angle);
+    const edge = [0, 1, 2].map((ch) => sectorColour[s0][ch] * (1 - f) + sectorColour[s1][ch] * f);
+    const avg = [ar, ag, ab];
+    const noise = (Math.sin(x * 12.9898 + y * 78.233) * 43758.5453 % 1) * 7;
+    const o = (y * size + x) * 4;
+    for (let ch = 0; ch < 3; ch++) od[o + ch] = avg[ch] + (edge[ch] - avg[ch]) * dist + noise;
+    od[o + 3] = 255;
+  }
+  px.putImageData(img, 0, 0);
+  return patch;
+}
+function applyHeals(base: HTMLCanvasElement, e: Edits) {
+  if (!e.heals.length) return;
+  const { width: w, height: h } = base;
+  const snapshot = makeCanvas(w, h); snapshot.getContext("2d")!.drawImage(base, 0, 0);
+  const ctx = base.getContext("2d")!;
+  for (const spot of e.heals) {
+    const dx = (spot.x / 100) * w, dy = (spot.y / 100) * h;
+    const sx = (spot.sx / 100) * w, sy = (spot.sy / 100) * h;
+    const r = Math.max(2, (spot.r / 100) * w);
+    // Enhance's content-aware toggle upgrades plain heal spots to content fill.
+    const mode = spot.mode === "content" || (spot.mode === "heal" && e.enhance.contentAware)
+      ? "content" : spot.mode;
+    let patch: HTMLCanvasElement;
+    if (mode === "content") {
+      patch = contentPatch(snapshot, dx, dy, r);
+    } else {
+      patch = makeCanvas(r * 2, r * 2);
+      const px0 = patch.getContext("2d")!;
+      // Heal softens the copied texture; clone copies it as-is.
+      if (mode === "heal") px0.filter = `blur(${Math.max(0.6, r * 0.08)}px) saturate(0.92)`;
+      px0.drawImage(snapshot, sx - r, sy - r, r * 2, r * 2, 0, 0, r * 2, r * 2);
+      px0.filter = "none";
+    }
+    const px = patch.getContext("2d")!;
+    const pr = patch.width / 2;
+    const feather = Math.max(0.05, spot.feather / 100);
+    const strength = mode === "content"
+      ? Math.min(1, Math.max(0, (spot.strength ?? e.enhance.contentAwareStrength) / 100)) : 1;
+    const g = px.createRadialGradient(pr, pr, pr * (1 - feather), pr, pr, pr);
+    g.addColorStop(0, `rgba(0,0,0,${strength})`); g.addColorStop(1, "rgba(0,0,0,0)");
+    px.globalCompositeOperation = "destination-in"; px.fillStyle = g;
+    px.fillRect(0, 0, patch.width, patch.height);
+    ctx.drawImage(patch, dx - pr, dy - patch.height / 2);
+  }
+}
+
+/* ---------- geometry: flip / rotate / straighten / perspective ---------- */
+function geometryPass(canvas: HTMLCanvasElement, e: Edits): HTMLCanvasElement {
+  const t = e.transform;
+  if (!e.flipH && !e.flipV && !e.rotate && !e.straighten && !t.vertical && !t.horizontal && t.scale === 100) return canvas;
+  let cur = canvas;
+  if (e.flipH || e.flipV || e.rotate) {
+    const swap = e.rotate === 90 || e.rotate === 270;
+    const out = makeCanvas(swap ? cur.height : cur.width, swap ? cur.width : cur.height);
+    const x = out.getContext("2d")!;
+    x.translate(out.width / 2, out.height / 2);
+    x.rotate((e.rotate * Math.PI) / 180);
+    x.scale(e.flipH ? -1 : 1, e.flipV ? -1 : 1);
+    x.drawImage(cur, -cur.width / 2, -cur.height / 2);
+    cur = out;
+  }
+  if (e.straighten) {
+    const out = makeCanvas(cur.width, cur.height), x = out.getContext("2d")!;
+    const rad = (e.straighten * Math.PI) / 180;
+    const cover = Math.abs(Math.cos(rad)) + Math.abs(Math.sin(rad)) * Math.max(cur.width, cur.height) / Math.min(cur.width, cur.height);
+    x.translate(out.width / 2, out.height / 2); x.rotate(rad); x.scale(cover, cover);
+    x.drawImage(cur, -cur.width / 2, -cur.height / 2);
+    cur = out;
+  }
+  if (t.vertical || t.horizontal || t.scale !== 100) {
+    // Slice warp approximation of perspective correction.
+    const out = makeCanvas(cur.width, cur.height), x = out.getContext("2d")!;
+    x.fillStyle = "#888"; x.fillRect(0, 0, out.width, out.height);
+    const slices = 48;
+    for (let i = 0; i < slices; i++) {
+      const f = i / slices; // 0 top .. 1 bottom
+      const scaleX = (t.scale / 100) * (1 + (t.vertical / 100) * 0.35 * (f - 0.5));
+      const wSlice = cur.width * scaleX;
+      const yOff = (t.horizontal / 100) * 0.12 * cur.height * (f - 0.5);
+      x.drawImage(cur, 0, f * cur.height, cur.width, cur.height / slices + 1,
+        (out.width - wSlice) / 2, f * out.height + yOff, wSlice, out.height / slices + 1);
+    }
+    if (t.horizontal) {
+      const src2 = makeCanvas(out.width, out.height); src2.getContext("2d")!.drawImage(out, 0, 0);
+      x.fillStyle = "#888"; x.fillRect(0, 0, out.width, out.height);
+      for (let i = 0; i < slices; i++) {
+        const f = i / slices;
+        const scaleY = 1 + (t.horizontal / 100) * 0.35 * (f - 0.5);
+        const hSlice = src2.height * scaleY;
+        x.drawImage(src2, f * src2.width, 0, src2.width / slices + 1, src2.height,
+          f * out.width, (out.height - hSlice) / 2, out.width / slices + 1, hSlice);
+      }
+    }
+    cur = out;
+  }
+  return cur;
+}
+
+/* ---------- detail overlays: clarity / texture / sharpen / noise ---------- */
+function overlayPass(canvas: HTMLCanvasElement, e: Edits) {
+  const { basic, detail } = e;
+  const ctx = canvas.getContext("2d")!;
+  const blend = (blurPx: number, alpha: number, mode: GlobalCompositeOperation, filter = "") => {
+    if (!alpha) return;
+    const layer = makeCanvas(canvas.width, canvas.height), lx = layer.getContext("2d")!;
+    lx.filter = `blur(${blurPx}px) ${filter}`; lx.drawImage(canvas, 0, 0);
+    ctx.save(); ctx.globalAlpha = Math.min(1, Math.abs(alpha)); ctx.globalCompositeOperation = mode;
+    ctx.drawImage(layer, 0, 0); ctx.restore();
+  };
+  const unit = Math.max(1, canvas.width / 900);
+  if (basic.clarity) blend(6 * unit, basic.clarity / 160, basic.clarity > 0 ? "overlay" : "soft-light");
+  if (basic.texture) blend(1.6 * unit, basic.texture / 200, basic.texture > 0 ? "overlay" : "soft-light");
+  if (detail.sharpen) blend(Math.max(0.6, detail.radius * unit), detail.sharpen / 220, "overlay", "contrast(1.25)");
+  if (detail.noise) blend(1.2 * unit, detail.noise / 160, "source-over");
+  if (detail.noiseColor) blend(2.4 * unit, detail.noiseColor / 200, "color");
+  // Enhance approximations: denoise is a blur blend (softens grain and real
+  // detail alike); enhanceSharpen is an overlay-contrast sharpen. Neither
+  // is an AI model and neither invents detail.
+  const enhance = e.enhance;
+  if (enhance.denoise) blend((0.8 + enhance.denoise / 45) * unit, enhance.denoise / 150, "source-over", "saturate(0.96)");
+  if (enhance.enhanceSharpen) blend(0.9 * unit, enhance.enhanceSharpen / 170, "overlay", "contrast(1.35)");
+}
+function applyRedEye(canvas: HTMLCanvasElement, e: Edits) {
+  if (!e.redeye.length) return;
+  const ctx = canvas.getContext("2d")!;
+  for (const spot of e.redeye) {
+    const cx = (spot.x / 100) * canvas.width, cy = (spot.y / 100) * canvas.height;
+    const r = Math.max(2, (spot.r / 100) * canvas.width);
+    const x0 = Math.max(0, Math.floor(cx - r)), y0 = Math.max(0, Math.floor(cy - r));
+    const w = Math.min(canvas.width - x0, Math.ceil(r * 2)), h = Math.min(canvas.height - y0, Math.ceil(r * 2));
+    if (w <= 0 || h <= 0) continue;
+    const img = ctx.getImageData(x0, y0, w, h), d = img.data;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      if (Math.hypot(x0 + x - cx, y0 + y - cy) > r) continue;
+      const i = (y * w + x) * 4, lum = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+      if (d[i] > lum * 1.25 && d[i] > 60) { d[i] = lum * 0.72; d[i + 1] *= 0.82; d[i + 2] *= 0.82; }
+    }
+    ctx.putImageData(img, x0, y0);
+  }
+}
+function curveLut(points: { x: number; y: number }[]): Uint8ClampedArray {
+  const lut = new Uint8ClampedArray(256);
+  const pts = [...points].sort((a, b) => a.x - b.x);
+  for (let v = 0; v < 256; v++) {
+    if (v <= pts[0].x) { lut[v] = pts[0].y; continue; }
+    if (v >= pts[pts.length - 1].x) { lut[v] = pts[pts.length - 1].y; continue; }
+    for (let i = 1; i < pts.length; i++) {
+      if (v <= pts[i].x) {
+        const a = pts[i - 1], b = pts[i], f = (v - a.x) / Math.max(1, b.x - a.x);
+        // Smoothstep interpolation keeps the curve gentle between points.
+        lut[v] = a.y + (b.y - a.y) * (f * f * (3 - 2 * f)); break;
+      }
+    }
+  }
+  return lut;
+}
+
+/* ---------- pixel pass: basic / curve / lens / grading / HSL / effects ---------- */
+function pixelPass(canvas: HTMLCanvasElement, e: Edits) {
+  const { lens, grading, basic, effects, calibration } = e;
+  const gradingOn = grading.shadows.saturation > 0 || grading.midtones.saturation > 0 || grading.highlights.saturation > 0;
+  const hslOn = HSL_BANDS.some((b) => { const v = grading.hsl[b]; return v.hue || v.saturation || v.luminance; });
+  const basicOn = [basic.temp, basic.tint, basic.highlights, basic.shadows, basic.whites,
+    basic.blacks, basic.dehaze, basic.vibrance].some((v) => v !== 0);
+  const calibOn = Object.values(calibration).some((v) => v !== 0);
+  const luts = { rgb: curveLut(e.curves.rgb), r: curveLut(e.curves.r), g: curveLut(e.curves.g), b: curveLut(e.curves.b) };
+  const curveOn = (["rgb","r","g","b"] as const).some((ch) => e.curves[ch].length !== 2 || e.curves[ch][0].y !== 0 || e.curves[ch][1].y !== 255);
+  if (!lens.distortion && !lens.vignette && !lens.chromatic && !gradingOn && !hslOn &&
+      !basicOn && !calibOn && !curveOn && !effects.grain && !effects.vignette) return;
+  let grainSeed = 1234567;
+  const rand = () => { grainSeed = (grainSeed * 1103515245 + 12345) & 0x7fffffff; return grainSeed / 0x7fffffff; };
+  const w = canvas.width, h = canvas.height, ctx = canvas.getContext("2d")!;
+  const src = ctx.getImageData(0, 0, w, h), out = ctx.createImageData(w, h);
+  const sd = src.data, od = out.data;
+  const cx = w / 2, cy = h / 2, maxR = Math.hypot(cx, cy) || 1;
+  const k = (lens.distortion / 100) * 0.45; // radial remap strength
+  const ca = (lens.chromatic / 100) * 0.012; // red/blue radial scale split
+  const sample = (x: number, y: number, ch: number) => {
+    const xi = Math.min(w - 1, Math.max(0, Math.round(x))), yi = Math.min(h - 1, Math.max(0, Math.round(y)));
+    return sd[(yi * w + xi) * 4 + ch];
+  };
+  const zones = [grading.shadows, grading.midtones, grading.highlights].map((z) => ({
+    rgb: hslToRgb(z.hue, 1, 0.5), amt: (z.saturation / 100) * 0.55,
+  }));
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const nx = (x - cx) / maxR, ny = (y - cy) / maxR;
+      const r2 = nx * nx + ny * ny;
+      const scale = 1 + k * r2;
+      const sx = cx + (x - cx) * scale, sy = cy + (y - cy) * scale;
+      let r: number, g: number, b: number;
+      if (ca) {
+        r = sample(cx + (sx - cx) * (1 + ca), cy + (sy - cy) * (1 + ca), 0);
+        g = sample(sx, sy, 1);
+        b = sample(cx + (sx - cx) * (1 - ca), cy + (sy - cy) * (1 - ca), 2);
+      } else { r = sample(sx, sy, 0); g = sample(sx, sy, 1); b = sample(sx, sy, 2); }
+      if (hslOn) {
+        const [hh, ss, ll] = rgbToHsl(r, g, b);
+        if (ss > 0.02) {
+          let dh = 0, ds = 0, dl = 0;
+          for (const band of HSL_BANDS) {
+            const v = grading.hsl[band]; if (!v.hue && !v.saturation && !v.luminance) continue;
+            const weight = Math.max(0, 1 - hueDistance(hh, BAND_CENTRES[band]) / 55);
+            dh += (v.hue / 100) * 45 * weight; ds += (v.saturation / 100) * weight; dl += (v.luminance / 100) * 0.35 * weight;
+          }
+          [r, g, b] = hslToRgb(hh + dh, Math.min(1, Math.max(0, ss * (1 + ds))), Math.min(1, Math.max(0, ll + dl * (ll < 0.5 ? ll : 1 - ll) * 2)));
+        }
+      }
+      if (gradingOn) {
+        const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+        const weights = [Math.max(0, 1 - lum * 2.2), Math.max(0, 1 - Math.abs(lum - 0.5) * 2.4), Math.max(0, (lum - 0.55) * 2.2)];
+        for (let i = 0; i < 3; i++) {
+          const a = weights[i] * zones[i].amt; if (!a) continue;
+          r += (zones[i].rgb[0] - r) * a * (i === 1 ? 0.6 : 1);
+          g += (zones[i].rgb[1] - g) * a * (i === 1 ? 0.6 : 1);
+          b += (zones[i].rgb[2] - b) * a * (i === 1 ? 0.6 : 1);
+        }
+      }
+      if (basicOn || calibOn || curveOn) {
+        // White balance + calibration primaries (channel-gain approximation)
+        r *= 1 + basic.temp / 220 + calibration.redSat / 600;
+        b *= 1 - basic.temp / 220 + calibration.blueSat / 600;
+        g *= 1 + basic.tint / 300 + calibration.greenSat / 600;
+        r += calibration.redHue * 0.12; g += calibration.greenHue * 0.12; b += calibration.blueHue * 0.12;
+        let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+        const tone = (amt: number, weight: number) => amt / 100 * 0.45 * weight * 255;
+        const shift = tone(basic.shadows, Math.max(0, 1 - lum * 2)) + tone(basic.blacks, Math.max(0, 1 - lum * 3.2))
+          + tone(basic.highlights, Math.max(0, (lum - 0.5) * 2)) + tone(basic.whites, Math.max(0, (lum - 0.72) * 3.4))
+          + tone(-basic.dehaze * 0.55, Math.max(0, 1 - lum * 1.8));
+        r += shift; g += shift; b += shift;
+        if (basic.dehaze) { const f = 1 + basic.dehaze / 260; r = (r - 128) * f + 128; g = (g - 128) * f + 128; b = (b - 128) * f + 128; }
+        if (calibration.shadowTint) {
+          const wgt = Math.max(0, 1 - lum * 2.4) * calibration.shadowTint / 100 * 26;
+          r += wgt; b -= wgt;
+        }
+        if (basic.vibrance) {
+          const mx = Math.max(r, g, b), mn = Math.min(r, g, b), sat = mx ? (mx - mn) / mx : 0;
+          const f = 1 + (basic.vibrance / 100) * (1 - sat) * 0.9, avg = (r + g + b) / 3;
+          r = avg + (r - avg) * f; g = avg + (g - avg) * f; b = avg + (b - avg) * f;
+        }
+        if (curveOn) {
+          r = luts.r[Math.max(0, Math.min(255, Math.round(r)))];
+          g = luts.g[Math.max(0, Math.min(255, Math.round(g)))];
+          b = luts.b[Math.max(0, Math.min(255, Math.round(b)))];
+          r = luts.rgb[r]; g = luts.rgb[g]; b = luts.rgb[b];
+        }
+        lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+        void lum;
+      }
+      if (effects.vignette) {
+        const mid = effects.vignetteMidpoint / 100, feather = Math.max(0.08, effects.vignetteFeather / 100);
+        const fall = Math.min(1, Math.max(0, (Math.sqrt(r2) - mid * 0.72) / feather));
+        const f = 1 + (effects.vignette / 100) * 0.8 * fall;
+        r *= f; g *= f; b *= f;
+      }
+      if (effects.grain) {
+        const cell = 1 + Math.round(effects.grainSize / 28);
+        if ((x % cell === 0 && y % cell === 0) || cell === 1) {
+          const n = (rand() - 0.5) * effects.grain * (0.5 + effects.grainRoughness / 100);
+          r += n; g += n; b += n;
+        }
+      }
+      if (lens.vignette) {
+        const fall = Math.min(1, r2 * 1.6);
+        const f = 1 + (lens.vignette / 100) * 0.75 * fall;
+        r *= f; g *= f; b *= f;
+      }
+      const o = (y * w + x) * 4;
+      od[o] = r; od[o + 1] = g; od[o + 2] = b; od[o + 3] = 255;
+    }
+  }
+  ctx.putImageData(out, 0, 0);
+}
+
+/* ---------- full render (preview / export / publish) ---------- */
+/**
+ * Render the edited photo. Existing callers pass (photo) or (photo, maxDim);
+ * the optional third argument adds export-time watermark / colour-space /
+ * upscale / quality without changing stored edits. Upscale (from options,
+ * else edits.enhance.upscale) draws the finished canvas at 2x with smooth
+ * interpolation — larger file, no invented detail.
+ */
+export async function renderEdited(
+  photo: Photo, maxDim = 4000, options: RenderOptions = {},
+): Promise<{ blob: Blob; dataUrl: string }> {
+  const e = normalizeEdits(photo.edits);
+  const img = await loadImage(photo.src);
+  const target = aspectValue(e.aspect);
+  let cw = img.naturalWidth, ch = img.naturalHeight, cx = 0, cy = 0;
+  if (e.aspect === "free" && e.cropRect) {
+    cw = (e.cropRect.w / 100) * img.naturalWidth; ch = (e.cropRect.h / 100) * img.naturalHeight;
+    cx = (e.cropRect.x / 100) * img.naturalWidth; cy = (e.cropRect.y / 100) * img.naturalHeight;
+    cx = Math.min(cx, img.naturalWidth - cw); cy = Math.min(cy, img.naturalHeight - ch);
+  } else {
+    if (target) { if (cw / ch > target) cw = ch * target; else ch = cw / target; }
+    cw /= e.zoom; ch /= e.zoom;
+    cx = Math.min(Math.max((e.focalX / 100) * img.naturalWidth - cw / 2, 0), img.naturalWidth - cw);
+    cy = Math.min(Math.max((e.focalY / 100) * img.naturalHeight - ch / 2, 0), img.naturalHeight - ch);
+  }
+  // Pixel-level edits are capped so export stays responsive on a phone.
+  const cap = hasAdvancedEdits(e) ? Math.min(maxDim, 3000) : maxDim;
+  const scale = Math.min(1, cap / Math.max(cw, ch));
+  let canvas = makeCanvas(cw * scale, ch * scale);
+  const ctx = canvas.getContext("2d")!;
+  ctx.filter = filterCss(e);
+  ctx.drawImage(img, cx, cy, cw, ch, 0, 0, canvas.width, canvas.height);
+  ctx.filter = "none";
+  applyRedEye(canvas, e);
+  applyHeals(canvas, e);
+  for (const mask of e.masks) applyMask(canvas, mask);
+  overlayPass(canvas, e);
+  pixelPass(canvas, e);
+  canvas = geometryPass(canvas, e);
+  if (options.colorSpace && options.colorSpace !== "srgb") {
+    applyColorSpaceApprox(canvas, options.colorSpace);
+  }
+  const upscale = options.upscale ?? e.enhance.upscale;
+  if (upscale === 2) {
+    const big = makeCanvas(canvas.width * 2, canvas.height * 2);
+    const bx = big.getContext("2d")!;
+    bx.imageSmoothingEnabled = true; bx.imageSmoothingQuality = "high";
+    bx.drawImage(canvas, 0, 0, big.width, big.height);
+    canvas = big;
+  }
+  if (options.watermarkText?.trim()) {
+    drawWatermark(canvas, options.watermarkText, {
+      opacity: options.watermarkOpacity, position: options.watermarkPosition,
+    });
+  }
+  const quality = Math.min(1, Math.max(0.1, options.quality ?? 0.92));
+  const dataUrl = canvas.toDataURL("image/jpeg", quality);
+  const blob = await new Promise<Blob>((res) => canvas.toBlob((b) => res(b || new Blob()), "image/jpeg", quality));
+  return { blob, dataUrl };
+}
+
+/** Small edited render used for the histogram. */
+export async function histogramData(photo: Photo): Promise<{
+  r: number[]; g: number[]; b: number[]; lum: number[]; shadowClip: number; highlightClip: number;
+}> {
+  const { dataUrl } = await renderEdited(photo, 320, { upscale: 1 });
+  const img = await loadImage(dataUrl);
+  const c = makeCanvas(img.naturalWidth, img.naturalHeight);
+  const ctx = c.getContext("2d")!; ctx.drawImage(img, 0, 0);
+  const data = ctx.getImageData(0, 0, c.width, c.height).data;
+  const r = new Array(256).fill(0), g = new Array(256).fill(0), b = new Array(256).fill(0), lum = new Array(256).fill(0);
+  let shadows = 0, highlights = 0; const total = data.length / 4;
+  for (let i = 0; i < data.length; i += 4) {
+    r[data[i]]++; g[data[i + 1]]++; b[data[i + 2]]++;
+    const l = Math.round(0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]);
+    lum[l]++; if (l <= 2) shadows++; if (l >= 253) highlights++;
+  }
+  return { r, g, b, lum, shadowClip: (shadows / total) * 100, highlightClip: (highlights / total) * 100 };
+}

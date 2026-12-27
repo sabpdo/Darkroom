@@ -1,0 +1,50 @@
+import { neon } from "@neondatabase/serverless";
+import { normalizeLibrary, type Library } from "./types";
+
+// Same Neon database as sabrina-photography (DATABASE_URL / POSTGRES_URL).
+// Lightroom state lives in its own table so the portfolio tables stay untouched
+// until Sabrina explicitly publishes a photo.
+export const dbUrl = () => process.env.DATABASE_URL || process.env.POSTGRES_URL || "";
+export const cloudConfigured = () => Boolean(dbUrl() && process.env.BLOB_READ_WRITE_TOKEN);
+
+let ready: Promise<any> | null = null;
+export function sql() {
+  if (!dbUrl()) return Promise.resolve(null);
+  if (!ready) {
+    const s = neon(dbUrl());
+    ready = (async () => {
+      await s`CREATE TABLE IF NOT EXISTS sabrina_lightroom_state(id text primary key, data jsonb, updated_at timestamptz DEFAULT now())`;
+      return s;
+    })().catch((e) => { ready = null; throw e; });
+  }
+  return ready;
+}
+
+export async function getLibrary(): Promise<Library | null> {
+  const s = await sql();
+  if (!s) return null;
+  const rows = await s`SELECT data FROM sabrina_lightroom_state WHERE id='library'`;
+  const d = rows[0]?.data;
+  if (!d || !Array.isArray(d.photos) || !Array.isArray(d.collections)) return normalizeLibrary(null);
+  return normalizeLibrary(d);
+}
+
+export async function saveLibrary(lib: Library) {
+  const s = await sql();
+  if (!s) throw new Error("not-configured");
+  // Never persist on-device data URLs to the cloud row.
+  const norm = normalizeLibrary(lib);
+  const clean: Library = {
+    collections: norm.collections.slice(0, 500),
+    photos: norm.photos.slice(0, 5000).map((p) => ({
+      ...p, src: p.pathname ? `/api/photo?path=${encodeURIComponent(p.pathname)}` : (p.src?.startsWith("data:") ? "" : p.src || ""),
+    })),
+    // Presets, the publish queue, and cover crops sync with the library.
+    presets: norm.presets.slice(0, 200),
+    publishQueue: norm.publishQueue.slice(-500),
+    coverCrops: norm.coverCrops.slice(0, 500),
+  };
+  await s`INSERT INTO sabrina_lightroom_state(id,data,updated_at) VALUES('library',${JSON.stringify(clean)}::jsonb,now())
+          ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data, updated_at=now()`;
+  return clean;
+}
