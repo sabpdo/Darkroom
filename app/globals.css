@@ -1749,3 +1749,16 @@ input[type=range]::-moz-range-thumb{border-radius:0}
 }
 .settings-row{position:sticky;bottom:-40px;z-index:5;margin:14px -16px -40px;border-left:none}
 @media (max-width:900px){.settings-row{bottom:calc(-30px - env(safe-area-inset-bottom));margin-bottom:calc(-30px - env(safe-area-inset-bottom))}}
+
+/* ==== Darkroom Stage 3 edit panel ==== */
+.subhead-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:12px 0 8px}
+.subhead-row:first-child{margin-top:0}
+.subhead-row>span{font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--text-2)}
+.edit-head-actions{display:flex;gap:4px;align-items:center}
+.auto-btn.on{color:var(--copper-text);box-shadow:inset 0 -2px 0 var(--copper)}
+.slider-value-input{width:44px;background:var(--canvas);color:var(--text-1);border:1px solid var(--copper);
+  font-size:12px;padding:2px 4px;text-align:right;font-variant-numeric:tabular-nums}
+.preview .clipping-overlay,.preview .mask-overlay-img{pointer-events:none}
+.preview.tool-wb{cursor:crosshair}
+/* tool row visible at every width (crop / mask / heal / red-eye) */
+.develop-right .tool-strip{display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin:10px 0 4px}

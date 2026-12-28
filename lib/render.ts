@@ -9,7 +9,7 @@
  * colour/position heuristics and blur blends, not AI models.
  * Originals are never modified. */
 import {
-  Edits, HSL_BANDS, Mask, Photo, RenderOptions, aspectValue, filterCss, hasAdvancedEdits,
+  Edits, HSL_BANDS, Mask, MaskComponent, Photo, RenderOptions, aspectValue, filterCss, hasAdvancedEdits,
   isApproxMaskType, normalizeEdits,
 } from "./types";
 import { applyColorSpaceApprox, drawWatermark } from "./audit";
@@ -105,6 +105,14 @@ function approxMaskAlpha(mask: Mask, base: HTMLCanvasElement): HTMLCanvasElement
         const subjectScore = clamp01(centre * 0.55 + edgeDist * 0.45 + sat * 0.12 - skyScore * 0.35);
         score = mask.type === "sky" ? skyScore
           : mask.type === "subject" ? subjectScore : 1 - subjectScore;
+      } else if (mask.type === "luminance") {
+        // cx = target brightness 0..100, rx = range width; feather softens.
+        const target = mask.cx / 100, range = Math.max(0.04, mask.rx / 100);
+        score = clamp01(1 - Math.abs(lum - target) / range);
+      } else if (mask.type === "color") {
+        // angle = target hue, rx = hue range; grey pixels never match.
+        const range = Math.max(8, mask.rx * 2.2);
+        score = clamp01(1 - hueDistance(hue, mask.angle) / range) * clamp01(sat * 2.4);
       } else { // people
         let zoneScore = 0;
         for (const z of zones) {
@@ -125,42 +133,48 @@ function approxMaskAlpha(mask: Mask, base: HTMLCanvasElement): HTMLCanvasElement
   fx2.drawImage(small, 0, 0, w, h);
   return full;
 }
-function maskAlpha(mask: Mask, w: number, h: number, base?: HTMLCanvasElement): HTMLCanvasElement {
-  if (isApproxMaskType(mask.type) && base) {
-    const c = approxMaskAlpha(mask, base);
-    if (!mask.invert) return c;
-    const inv = makeCanvas(w, h), ix = inv.getContext("2d")!;
-    ix.fillStyle = "#fff"; ix.fillRect(0, 0, w, h);
-    ix.globalCompositeOperation = "destination-out"; ix.drawImage(c, 0, 0);
-    return inv;
-  }
+type ShapeGeom = { points: Mask["points"]; cx: number; cy: number; rx: number; ry: number; angle: number };
+function shapeAlpha(type: "brush" | "radial" | "linear", geom: ShapeGeom, featherPct: number, w: number, h: number): HTMLCanvasElement {
   const c = makeCanvas(w, h), x = c.getContext("2d")!;
-  const feather = Math.max(0.02, mask.feather / 100);
-  if (mask.type === "brush") {
-    for (const p of mask.points) {
+  const feather = Math.max(0.02, featherPct / 100);
+  if (type === "brush") {
+    for (const p of geom.points) {
       const px = (p.x / 100) * w, py = (p.y / 100) * h, r = Math.max(2, (p.r / 100) * w);
       const g = x.createRadialGradient(px, py, r * (1 - feather), px, py, r);
       g.addColorStop(0, "rgba(255,255,255,1)"); g.addColorStop(1, "rgba(255,255,255,0)");
       x.fillStyle = g; x.beginPath(); x.arc(px, py, r, 0, 7); x.fill();
     }
-  } else if (mask.type === "radial") {
-    const cx = (mask.cx / 100) * w, cy = (mask.cy / 100) * h;
-    const rx = Math.max(4, (mask.rx / 100) * w), ry = Math.max(4, (mask.ry / 100) * h);
+  } else if (type === "radial") {
+    const cx = (geom.cx / 100) * w, cy = (geom.cy / 100) * h;
+    const rx = Math.max(4, (geom.rx / 100) * w), ry = Math.max(4, (geom.ry / 100) * h);
     x.save(); x.translate(cx, cy); x.scale(1, ry / rx);
     const g = x.createRadialGradient(0, 0, rx * (1 - feather), 0, 0, rx);
     g.addColorStop(0, "rgba(255,255,255,1)"); g.addColorStop(1, "rgba(255,255,255,0)");
     x.fillStyle = g; x.beginPath(); x.arc(0, 0, rx, 0, 7); x.fill(); x.restore();
   } else {
-    // Linear gradient: full strength on one side of the centre line,
-    // fading across a band whose width is rx (in % of the diagonal-ish width).
-    const rad = (mask.angle * Math.PI) / 180;
-    const cx = (mask.cx / 100) * w, cy = (mask.cy / 100) * h;
-    const half = Math.max(10, (mask.rx / 100) * Math.max(w, h) * (0.25 + feather));
+    const rad = (geom.angle * Math.PI) / 180;
+    const cx = (geom.cx / 100) * w, cy = (geom.cy / 100) * h;
+    const half = Math.max(10, (geom.rx / 100) * Math.max(w, h) * (0.25 + feather));
     const dx = Math.cos(rad), dy = Math.sin(rad);
     const g = x.createLinearGradient(cx - dx * half, cy - dy * half, cx + dx * half, cy + dy * half);
     g.addColorStop(0, "rgba(255,255,255,1)"); g.addColorStop(1, "rgba(255,255,255,0)");
     x.fillStyle = g; x.fillRect(0, 0, w, h);
   }
+  return c;
+}
+function maskAlpha(mask: Mask, w: number, h: number, base?: HTMLCanvasElement): HTMLCanvasElement {
+  let c: HTMLCanvasElement;
+  if (isApproxMaskType(mask.type) && base) c = approxMaskAlpha(mask, base);
+  else if (mask.type === "brush" || mask.type === "radial" || mask.type === "linear")
+    c = shapeAlpha(mask.type, mask, mask.feather, w, h);
+  else c = makeCanvas(w, h); // approx mask without a base renders empty
+  const x = c.getContext("2d")!;
+  for (const comp of mask.components || []) {
+    const alpha = shapeAlpha(comp.type, comp, mask.feather, w, h);
+    x.globalCompositeOperation = comp.mode === "subtract" ? "destination-out" : "source-over";
+    x.drawImage(alpha, 0, 0);
+  }
+  x.globalCompositeOperation = "source-over";
   if (mask.invert) {
     const inv = makeCanvas(w, h), ix = inv.getContext("2d")!;
     ix.fillStyle = "#fff"; ix.fillRect(0, 0, w, h);
@@ -168,6 +182,23 @@ function maskAlpha(mask: Mask, w: number, h: number, base?: HTMLCanvasElement): 
     return inv;
   }
   return c;
+}
+/** Red overlay preview of a mask (alpha = mask strength), for the editor. */
+export async function maskOverlayUrl(mask: Mask, photo: Photo, aspect: number): Promise<string> {
+  const w = 640, h = Math.max(80, Math.round(w / Math.max(0.2, aspect)));
+  let base: HTMLCanvasElement | undefined;
+  if (isApproxMaskType(mask.type)) {
+    try {
+      const img = await loadImage(photo.src);
+      base = makeCanvas(w, h);
+      base.getContext("2d")!.drawImage(img, 0, 0, w, h);
+    } catch { base = undefined; }
+  }
+  const alpha = maskAlpha(mask, w, h, base);
+  const c = makeCanvas(w, h), x = c.getContext("2d")!;
+  x.fillStyle = "rgba(208,80,50,0.55)"; x.fillRect(0, 0, w, h);
+  x.globalCompositeOperation = "destination-in"; x.drawImage(alpha, 0, 0);
+  return c.toDataURL("image/png");
 }
 function applyMask(base: HTMLCanvasElement, mask: Mask) {
   if (mask.type === "brush" && !mask.points.length) return;
@@ -425,7 +456,13 @@ function pixelPass(canvas: HTMLCanvasElement, e: Edits) {
       }
       if (gradingOn) {
         const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-        const weights = [Math.max(0, 1 - lum * 2.2), Math.max(0, 1 - Math.abs(lum - 0.5) * 2.4), Math.max(0, (lum - 0.55) * 2.2)];
+        // Blending widens/narrows zone overlap (50 = original widths);
+        // balance shifts zone centres toward shadows (-) or highlights (+).
+        const spread = 0.55 + ((grading.blending ?? 50) / 100) * 0.9;
+        const shift = ((grading.balance ?? 0) / 100) * 0.2;
+        const centres = [0 + shift, 0.5 + shift, 1 + shift];
+        const widths = [0.4545 * spread, 0.4167 * spread, 0.4545 * spread];
+        const weights = centres.map((c, i) => Math.max(0, 1 - Math.abs(lum - c) / widths[i]));
         for (let i = 0; i < 3; i++) {
           const a = weights[i] * zones[i].amt; if (!a) continue;
           r += (zones[i].rgb[0] - r) * a * (i === 1 ? 0.6 : 1);

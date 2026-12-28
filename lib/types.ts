@@ -11,13 +11,21 @@ export type Aspect = "free" | "original" | "1:1" | "4:5" | "3:2" | "16:9";
  * They are labelled as approximations in the UI on purpose — there is no
  * machine-learning model behind them.
  */
-export type MaskType = "brush" | "radial" | "linear" | "subject" | "sky" | "background" | "people";
-export const MASK_TYPES: MaskType[] = ["brush", "radial", "linear", "subject", "sky", "background", "people"];
-export const APPROX_MASK_TYPES: MaskType[] = ["subject", "sky", "background", "people"];
+export type MaskType = "brush" | "radial" | "linear" | "subject" | "sky" | "background" | "people" | "luminance" | "color";
+export const MASK_TYPES: MaskType[] = ["brush", "radial", "linear", "subject", "sky", "background", "people", "luminance", "color"];
+export const APPROX_MASK_TYPES: MaskType[] = ["subject", "sky", "background", "people", "luminance", "color"];
 export const isApproxMaskType = (t: MaskType) => APPROX_MASK_TYPES.includes(t);
 export type MaskPoint = { x: number; y: number; r: number }; // % of frame, r = % of width
 /** Ellipse zone for a "people" mask, % of frame (rx = % of width, ry = % of height). */
 export type MaskZone = { x: number; y: number; rx: number; ry: number };
+/** Extra shape added to / subtracted from a mask (manual shapes only). */
+export type MaskComponent = {
+  id: string;
+  mode: "add" | "subtract";
+  type: "brush" | "radial" | "linear";
+  points: MaskPoint[];
+  cx: number; cy: number; rx: number; ry: number; angle: number;
+};
 export type Mask = {
   id: string;
   name: string;
@@ -35,11 +43,14 @@ export type Mask = {
   threshold?: number;
   /** People masks only: ellipse zones, one per person. Falls back to points, then cx/cy/rx/ry. */
   zones?: MaskZone[];
+  /** Add/subtract shapes combined with the base shape. Absent on older saves. */
+  components?: MaskComponent[];
 };
 const MASK_LABELS: Record<MaskType, string> = {
   brush: "Brush", radial: "Radial", linear: "Linear",
   subject: "Subject", sky: "Sky",
   background: "Background", people: "People",
+  luminance: "Luminance", color: "Colour range",
 };
 export const newMask = (type: MaskType, id: string, n: number): Mask => ({
   id, name: `${MASK_LABELS[type]} mask ${n}`,
@@ -133,12 +144,15 @@ export type Grading = {
   midtones: GradeZone;
   highlights: GradeZone;
   hsl: Record<HslBandName, HslBand>;
+  blending: number; // 0..100, zone overlap; 50 = original behaviour
+  balance: number; // -100..100, shifts zones toward shadows/highlights
 };
 export const defaultGrading = (): Grading => ({
   shadows: { hue: 220, saturation: 0 },
   midtones: { hue: 40, saturation: 0 },
   highlights: { hue: 45, saturation: 0 },
   hsl: Object.fromEntries(HSL_BANDS.map((b) => [b, { hue: 0, saturation: 0, luminance: 0 }])) as Grading["hsl"],
+  blending: 50, balance: 0,
 });
 
 /* ---------- Develop panels ---------- */
@@ -229,6 +243,8 @@ export function normalizeEdits(raw: any): Edits {
         saturation: num(g.hsl?.[b]?.saturation, 0, -100, 100),
         luminance: num(g.hsl?.[b]?.luminance, 0, -100, 100),
       }])) as Grading["hsl"],
+      blending: num(g.blending, 50, 0, 100),
+      balance: num(g.balance, 0, -100, 100),
     },
     masks: Array.isArray(raw.masks) ? raw.masks.slice(0, 24).map((m: any, i: number) => ({
       ...newMask(MASK_TYPES.includes(m?.type) ? m.type : "brush", String(m?.id || `mask-${i}`), i + 1),
@@ -243,6 +259,17 @@ export function normalizeEdits(raw: any): Edits {
       angle: num(m?.angle, 90, 0, 360), invert: Boolean(m?.invert),
       ...(m?.threshold !== undefined || isApproxMaskType(m?.type)
         ? { threshold: num(m?.threshold, 50, 0, 100) } : {}),
+      ...(Array.isArray(m?.components) ? { components: m.components.slice(0, 24).map((c: any, j: number) => ({
+        id: str(c?.id, `component-${j}`, 80) || `component-${j}`,
+        mode: c?.mode === "subtract" ? "subtract" as const : "add" as const,
+        type: (["brush", "radial", "linear"].includes(c?.type) ? c.type : "brush") as MaskComponent["type"],
+        points: Array.isArray(c?.points) ? c.points.slice(0, 600).map((pt: any) => ({
+          x: num(pt?.x, 50, 0, 100), y: num(pt?.y, 50, 0, 100), r: num(pt?.r, 6, 0.5, 40),
+        })) : [],
+        cx: num(c?.cx, 50, 0, 100), cy: num(c?.cy, 50, 0, 100),
+        rx: num(c?.rx, 32, 2, 90), ry: num(c?.ry, 32, 2, 90),
+        angle: num(c?.angle, 90, 0, 360),
+      })) } : {}),
       ...(Array.isArray(m?.zones) ? { zones: m.zones.slice(0, 24).map((z: any) => ({
         x: num(z?.x, 50, 0, 100), y: num(z?.y, 42, 0, 100),
         rx: num(z?.rx, 18, 2, 90), ry: num(z?.ry, 26, 2, 90),

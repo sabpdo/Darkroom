@@ -1,14 +1,14 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Aspect, Collection, CoverCrop, Edits, Flag, Grading, HSL_BANDS, HslBandName, Library, Mask, MaskType,
+  Aspect, Collection, CoverCrop, Edits, Flag, Grading, HSL_BANDS, HslBandName, Library, Mask, MaskComponent, MaskType,
   Photo, Preset, QueueItem, applyPreset, aspectValue, defaultEdits, emptyLibrary, filterCss,
   hasAdvancedEdits, newMask, normalizeEdits, normalizeLibrary, normalizePreset, presetFromEdits,
   LENS_PROFILES, CAMERA_PROFILES, CALIBRATION_PRESETS,
   applyLensProfile, applyCameraProfile, applyCalibrationPreset,
 } from "@/lib/types";
-import { loadImage, renderEdited } from "@/lib/render";
-import { CollectionCoverPanel, ColorWheel, EditedPreview, Histogram, PublishQueuePanel, Range, Section, ToneCurve, type Section as PortfolioSection } from "./panels";
+import { loadImage, maskOverlayUrl, renderEdited } from "@/lib/render";
+import { CollectionCoverPanel, ColorWheel, EditedPreview, Histogram, PublishQueuePanel, Range, Section, SectionGroup, ToneCurve, type Section as PortfolioSection } from "./panels";
 
 /* Darkroom: Sabrina's private photo workspace. Stages are Cull / Edit /
    Deliver (Map, Book, Slideshow and Print live inside Deliver / the more
@@ -79,6 +79,7 @@ const icon = {
   sun: "M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10zM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4",
   moon: "M20 13.5A8.5 8.5 0 1 1 10.5 4a7 7 0 0 0 9.5 9.5z",
   auto: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 3v18",
+  dropper: "M14.5 3.5a2.1 2.1 0 0 1 3 0l3 3a2.1 2.1 0 0 1 0 3l-1.2 1.2-6-6zM12.3 5.7l6 6-6.8 6.8H6v-5.5zM6 18.5 3 21",
 };
 /* Darkroom mark: an enlarger lamp cone over a print tray, one copper
    safelight wedge. Original line icon; matches favicon/manifest icons. */
@@ -138,7 +139,7 @@ const historyLabel = (prev: any, next: any): string => {
   num("Exposure", prev?.exposure, next.exposure, (v) => `${v > 0 ? "+" : ""}${(v / 100).toFixed(2)} stops`);
   num("Contrast", prev?.contrast, next.contrast, signed);
   num("Saturation", prev?.saturation, next.saturation, signed);
-  const basicLabels: Record<string, string> = { temp: "Temp", tint: "Tint", highlights: "Highlights",
+  const basicLabels: Record<string, string> = { temp: "Temperature", tint: "Tint", highlights: "Highlights",
     shadows: "Shadows", whites: "Whites", blacks: "Blacks", texture: "Texture",
     clarity: "Clarity", dehaze: "Dehaze", vibrance: "Vibrance" };
   for (const [k, label] of Object.entries(basicLabels))
@@ -148,17 +149,45 @@ const historyLabel = (prev: any, next: any): string => {
   num("Focal down", prev?.focalY, next.focalY, (v) => v + "%");
   num("Straighten", prev?.straighten, next.straighten, (v) => v.toFixed(1) + " degrees");
   num("Sharpening", prev?.detail?.sharpen, next.detail?.sharpen, String);
+  num("Sharpening radius", prev?.detail?.radius, next.detail?.radius, (v) => v.toFixed(1));
   num("Noise reduction", prev?.detail?.noise, next.detail?.noise, String);
+  num("Colour noise", prev?.detail?.noiseColor, next.detail?.noiseColor, String);
+  num("Lens distortion", prev?.lens?.distortion, next.lens?.distortion, signed);
+  num("Lens vignette", prev?.lens?.vignette, next.lens?.vignette, signed);
+  num("Chromatic fringe", prev?.lens?.chromatic, next.lens?.chromatic, signed);
+  num("Geometry vertical", prev?.transform?.vertical, next.transform?.vertical, signed);
+  num("Geometry horizontal", prev?.transform?.horizontal, next.transform?.horizontal, signed);
+  num("Geometry scale", prev?.transform?.scale, next.transform?.scale, (v) => v + "%");
   num("Grain", prev?.effects?.grain, next.effects?.grain, String);
+  num("Grain size", prev?.effects?.grainSize, next.effects?.grainSize, String);
+  num("Grain roughness", prev?.effects?.grainRoughness, next.effects?.grainRoughness, String);
   num("Vignette", prev?.effects?.vignette, next.effects?.vignette, signed);
+  num("Vignette midpoint", prev?.effects?.vignetteMidpoint, next.effects?.vignetteMidpoint, String);
+  num("Vignette feather", prev?.effects?.vignetteFeather, next.effects?.vignetteFeather, String);
+  num("Shadow tint", prev?.calibration?.shadowTint, next.calibration?.shadowTint, signed);
+  num("Red primary hue", prev?.calibration?.redHue, next.calibration?.redHue, signed);
+  num("Red primary saturation", prev?.calibration?.redSat, next.calibration?.redSat, signed);
+  num("Green primary hue", prev?.calibration?.greenHue, next.calibration?.greenHue, signed);
+  num("Green primary saturation", prev?.calibration?.greenSat, next.calibration?.greenSat, signed);
+  num("Blue primary hue", prev?.calibration?.blueHue, next.calibration?.blueHue, signed);
+  num("Blue primary saturation", prev?.calibration?.blueSat, next.calibration?.blueSat, signed);
+  num("Grading blending", prev?.grading?.blending, next.grading?.blending, String);
+  num("Grading balance", prev?.grading?.balance, next.grading?.balance, signed);
+  for (const band of HSL_BANDS) for (const k of ["hue", "saturation", "luminance"] as const)
+    num(`${band[0].toUpperCase() + band.slice(1)} ${k}`, prev?.grading?.hsl?.[band]?.[k], next.grading?.hsl?.[band]?.[k], signed);
+  if (prev?.flipH !== next.flipH || prev?.flipV !== next.flipV) parts.push("Flip");
+  if (prev?.rotate !== next.rotate) parts.push(`Rotate ${next.rotate} degrees`);
+  if (JSON.stringify(prev?.cropRect) !== JSON.stringify(next.cropRect)) parts.push("Crop frame");
   if (prev?.aspect !== next.aspect) parts.push(`Crop shape ${next.aspect === "original" ? "Original" : next.aspect}`);
   if ((prev?.masks?.length || 0) !== next.masks.length)
     parts.push(next.masks.length > (prev?.masks?.length || 0) ? "Mask added" : "Mask removed");
   else if (JSON.stringify(prev?.masks) !== JSON.stringify(next.masks)) parts.push("Mask adjusted");
   if ((prev?.heals?.length || 0) !== next.heals.length) parts.push("Healing spot");
   if ((prev?.redeye?.length || 0) !== next.redeye.length) parts.push("Red-eye spot");
-  if (JSON.stringify(prev?.curves) !== JSON.stringify(next.curves)) parts.push("Tone curve");
-  if (JSON.stringify(prev?.grading) !== JSON.stringify(next.grading)) parts.push("Colour grading");
+  if (JSON.stringify(prev?.curves) !== JSON.stringify(next.curves)) parts.push("Curve");
+  for (const zone of ["shadows", "midtones", "highlights"] as const)
+    if (JSON.stringify(prev?.grading?.[zone]) !== JSON.stringify(next.grading?.[zone]))
+      parts.push(`Grading ${zone}`);
   if (!parts.length) return "Edit";
   return parts.length > 2 ? `${parts[0]}, ${parts[1]} and ${parts.length - 2} more` : parts.join(", ");
 };
@@ -1590,7 +1619,10 @@ export default function Page() {
                 onClick={() => setQuick({ basic: { ...e.basic, temp, tint } })}>{label}</button>
             ))}
           </div>
-          <Range label="Exposure" value={e.exposure} min={-100} max={100} fmt={(v) => (v > 0 ? "+" : "") + v}
+          <Range label="Exposure" value={e.exposure} min={-100} max={100}
+            fmt={(v) => `${v > 0 ? "+" : ""}${(v / 100).toFixed(2)}`}
+            editText={(v) => (v / 100).toFixed(2)}
+            parseText={(t) => { const n = parseFloat(t); return Number.isFinite(n) ? n * 100 : null; }}
             onChange={(v) => setQuick({ exposure: v })} />
           <Range label="Contrast" value={e.contrast} min={-100} max={100} fmt={(v) => (v > 0 ? "+" : "") + v}
             onChange={(v) => setQuick({ contrast: v })} />
@@ -2742,7 +2774,7 @@ export default function Page() {
 }
 
 /* ---------------- editor ---------------- */
-type EditorTool = "focal" | "compare" | "crop" | "brush" | "heal" | "redeye";
+type EditorTool = "focal" | "compare" | "crop" | "brush" | "heal" | "redeye" | "wb";
 function Editor({ photo, collections, activeCollection, presets, mode, publishPanel, filmstrip,
   onSelectPhoto, settingsClipboard, onCopySettings, syncCount, onSyncSettings,
   onClose, onPatch, onToggleCollection, onCopy, onDuplicate, onExport, onDelete,
@@ -2823,6 +2855,14 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   const [activeHealId, setActiveHealId] = useState<string | null>(null);
   const [presetName, setPresetName] = useState("");
   const [hslBand, setHslBand] = useState<HslBandName>("blue");
+  const [soloSections, setSoloSections] = useState<boolean>(() => {
+    try { return localStorage.getItem("darkroom-solo-sections") === "1"; } catch { return false; }
+  });
+  const [showClipping, setShowClipping] = useState(false);
+  const [clipUrl, setClipUrl] = useState("");
+  const [showMaskOverlay, setShowMaskOverlay] = useState(false);
+  const [maskOverlay, setMaskOverlay] = useState("");
+  const [activeComponentId, setActiveComponentId] = useState<string | null>(null);
   const importRef = useRef<HTMLInputElement>(null);
   const previewRef = useRef<HTMLDivElement>(null);
   const [gridMode, setGridMode] = useState<"thirds" | "golden" | "diagonal" | "none">("thirds");
@@ -2832,6 +2872,8 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   const previewAspect = aspectValue(e.aspect) || ratio;
   const activeMask = e.masks.find((m) => m.id === activeMaskId) || e.masks[0] || null;
   const activeHeal = e.heals.find((h) => h.id === activeHealId) || e.heals[e.heals.length - 1] || null;
+  const activeComponent: MaskComponent | null =
+    activeMask?.components?.find((c) => c.id === activeComponentId) || null;
   const editsKey = JSON.stringify(e);
 
   /* Live canvas preview once masks / healing / lens / grading are in play,
@@ -2848,17 +2890,102 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [photo.src, editsKey]);
 
+  /* Clipping warnings painted on the photo: red = clipped highlights,
+     blue = clipped shadows (any channel at the rail). */
+  useEffect(() => {
+    if (!showClipping) { setClipUrl(""); return; }
+    let alive = true;
+    const t = setTimeout(async () => {
+      try {
+        const { dataUrl } = await renderEdited({ ...photo, edits: e }, 720);
+        const img = await loadImage(dataUrl);
+        const c = document.createElement("canvas");
+        c.width = img.naturalWidth; c.height = img.naturalHeight;
+        const x = c.getContext("2d")!; x.drawImage(img, 0, 0);
+        const d = x.getImageData(0, 0, c.width, c.height);
+        for (let i = 0; i < d.data.length; i += 4) {
+          const r = d.data[i], g = d.data[i + 1], b = d.data[i + 2];
+          if (r >= 253 || g >= 253 || b >= 253) { d.data[i] = 235; d.data[i + 1] = 40; d.data[i + 2] = 30; d.data[i + 3] = 200; }
+          else if (r <= 2 || g <= 2 || b <= 2) { d.data[i] = 35; d.data[i + 1] = 90; d.data[i + 2] = 235; d.data[i + 3] = 200; }
+          else d.data[i + 3] = 0;
+        }
+        x.putImageData(d, 0, 0);
+        if (alive) setClipUrl(c.toDataURL("image/png"));
+      } catch { if (alive) setClipUrl(""); }
+    }, 200);
+    return () => { alive = false; clearTimeout(t); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showClipping, photo.src, editsKey]);
+
+  /* Mask overlay preview for the active mask. */
+  const activeMaskKey = activeMask ? JSON.stringify(activeMask) : "";
+  useEffect(() => {
+    if (!showMaskOverlay || !activeMask) { setMaskOverlay(""); return; }
+    let alive = true;
+    const t = setTimeout(() => {
+      maskOverlayUrl(activeMask, photo, previewAspect)
+        .then((u) => { if (alive) setMaskOverlay(u); })
+        .catch(() => { if (alive) setMaskOverlay(""); });
+    }, 160);
+    return () => { alive = false; clearTimeout(t); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showMaskOverlay, activeMaskKey, photo.src, previewAspect]);
+
   const patchMask = (id: string, patch: Partial<Mask>) =>
     setEdit({ masks: e.masks.map((m) => (m.id === id ? { ...m, ...patch } : m)) });
   const addMask = (type: MaskType) => {
     const mask = { ...newMask(type, uid(), e.masks.length + 1),
       exposure: type === "background" ? -18
-        : ["subject", "sky", "people"].includes(type) ? 22 : 0 };
+        : ["subject", "sky", "people"].includes(type) ? 22 : 0,
+      ...(type === "luminance" ? { cx: 50, rx: 35 } : {}),
+      ...(type === "color" ? { angle: 240, rx: 25 } : {}) };
     setEdit({ masks: [...e.masks, mask] });
-    setActiveMaskId(mask.id);
+    setActiveMaskId(mask.id); setActiveComponentId(null); setShowMaskOverlay(true);
     if (type === "brush") setTool("brush");
     say(type === "brush" ? "Brush mask added. Paint on the photo where the adjustment should apply."
       : `${mask.name} added. Adjust its position and strength below.`);
+  };
+
+  const patchComponent = (compId: string, patch: Partial<MaskComponent>) => {
+    if (!activeMask) return;
+    patchMask(activeMask.id, { components: (activeMask.components || []).map(
+      (c) => (c.id === compId ? { ...c, ...patch } : c)) });
+  };
+  const addComponent = (mode: "add" | "subtract", type: MaskComponent["type"]) => {
+    if (!activeMask) return;
+    const comp: MaskComponent = { id: uid(), mode, type, points: [],
+      cx: 50, cy: 50, rx: 28, ry: 28, angle: 90 };
+    patchMask(activeMask.id, { components: [...(activeMask.components || []), comp] });
+    setActiveComponentId(comp.id); setShowMaskOverlay(true);
+    if (type === "brush") setTool("brush");
+    say(type === "brush"
+      ? `${mode === "add" ? "Add" : "Subtract"} brush ready. Paint on the photo.`
+      : `${mode === "add" ? "Added" : "Subtracted"} ${type} shape. Adjust it below.`);
+  };
+
+  /* White-balance eyedropper: sample the rendered photo at the click and
+     shift Temperature/Tint so that point neutralises. */
+  const sampleWhiteBalance = async (pos: { x: number; y: number }) => {
+    try {
+      const { dataUrl } = await renderEdited({ ...photo, edits: e }, 900);
+      const img = await loadImage(dataUrl);
+      const c = document.createElement("canvas");
+      c.width = img.naturalWidth; c.height = img.naturalHeight;
+      const x = c.getContext("2d")!; x.drawImage(img, 0, 0);
+      const px = Math.min(c.width - 3, Math.max(2, Math.round((pos.x / 100) * c.width)));
+      const py = Math.min(c.height - 3, Math.max(2, Math.round((pos.y / 100) * c.height)));
+      const d = x.getImageData(px - 2, py - 2, 5, 5).data;
+      let r = 0, g = 0, b = 0;
+      for (let i = 0; i < d.length; i += 4) { r += d[i]; g += d[i + 1]; b += d[i + 2]; }
+      const n = d.length / 4; r /= n; g /= n; b /= n;
+      if (r < 8 || g < 8 || b < 8) { say("That point is too dark to sample. Pick a brighter neutral area."); return; }
+      const clamp100 = (v: number) => Math.round(Math.min(100, Math.max(-100, v)));
+      const temp = clamp100(e.basic.temp - 110 * Math.log(r / b));
+      const tint = clamp100(e.basic.tint - 300 * Math.log(g / Math.sqrt(r * b)));
+      setEdit({ basic: { ...e.basic, temp, tint } });
+      say(`White balance sampled: Temperature ${temp > 0 ? "+" : ""}${temp}, Tint ${tint > 0 ? "+" : ""}${tint}.`);
+    } catch { say("Could not sample that point."); }
+    setTool("focal");
   };
 
   const pointerPos = (ev: React.PointerEvent<HTMLDivElement>) => {
@@ -2871,6 +2998,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   const onPreviewPointer = (ev: React.PointerEvent<HTMLDivElement>, down: boolean) => {
     const pos = pointerPos(ev);
     if (tool === "crop") return;
+    if (tool === "wb") { if (down) void sampleWhiteBalance(pos); return; }
     if (tool === "redeye") {
       if (down) setEdit({ redeye: [...e.redeye, { id: uid(), x: Math.round(pos.x * 10) / 10, y: Math.round(pos.y * 10) / 10, r: 2.5 }] });
       return;
@@ -2878,11 +3006,18 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
     if (tool === "compare") { setComparePos(Math.round(pos.x)); return; }
     if (tool === "focal") { setEdit({ focalX: Math.round(pos.x), focalY: Math.round(pos.y) }); return; }
     if (tool === "brush") {
+      const pt = { x: Math.round(pos.x * 10) / 10, y: Math.round(pos.y * 10) / 10, r: brushSize };
+      if (activeComponent?.type === "brush") {
+        const last = activeComponent.points[activeComponent.points.length - 1];
+        if (last && Math.hypot(last.x - pos.x, last.y - pos.y) < brushSize / 3) return;
+        patchComponent(activeComponent.id, { points: [...activeComponent.points, pt] });
+        return;
+      }
       const mask = activeMask?.type === "brush" ? activeMask : e.masks.find((m) => m.type === "brush");
       if (!mask) { if (down) say("Add a brush mask first, then paint on the photo."); return; }
       const last = mask.points[mask.points.length - 1];
       if (last && Math.hypot(last.x - pos.x, last.y - pos.y) < brushSize / 3) return;
-      patchMask(mask.id, { points: [...mask.points, { x: Math.round(pos.x * 10) / 10, y: Math.round(pos.y * 10) / 10, r: brushSize }] });
+      patchMask(mask.id, { points: [...mask.points, pt] });
       return;
     }
     if (tool === "heal") {
@@ -2924,8 +3059,13 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   const slider = (label: string, value: number, min: number, max: number, step: number,
     fmt: (v: number) => string, onChange: (v: number) => void, defaultValue?: number) => (
     <Range key={label} label={label} value={value} min={min} max={max} step={step} fmt={fmt}
-      onChange={onChange} defaultValue={defaultValue} />
+      onChange={onChange} defaultValue={defaultValue}
+      {...(label === "Exposure" || label === "Mask exposure" ? {
+        editText: (v: number) => (v / 100).toFixed(2),
+        parseText: (t: string) => { const n = parseFloat(t); return Number.isFinite(n) ? n * 100 : null; },
+      } : {})} />
   );
+  const stops = (v: number) => `${v > 0 ? "+" : ""}${(v / 100).toFixed(2)}`;
   const dflt = defaultEdits();
   const differs = (a: any, b: any) => JSON.stringify(a) !== JSON.stringify(b);
   const leftInlineE = winW >= 1200 && !layout.leftHide;
@@ -3028,6 +3168,10 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             onLoad={(ev) => setRatio(ev.currentTarget.naturalWidth / ev.currentTarget.naturalHeight)}
             style={tool === "crop" ? {} : imgStyle} />
           {advancedUrl && tool !== "crop" && <img src={advancedUrl} alt="" draggable={false} className="advanced-layer" />}
+          {showMaskOverlay && maskOverlay && tool !== "crop" && (
+            <img src={maskOverlay} alt="" draggable={false} className="advanced-layer mask-overlay-img" />)}
+          {showClipping && clipUrl && tool !== "crop" && (
+            <img src={clipUrl} alt="" draggable={false} className="advanced-layer clipping-overlay" />)}
           {showOriginal && (
             <div className="before-layer original-hold">
               <img src={photo.src} alt="" draggable={false} style={originalStyle} />
@@ -3066,13 +3210,6 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             </>
           )}
           {tool === "focal" && <span className="focal-dot" style={{ left: `${e.focalX}%`, top: `${e.focalY}%` }} />}
-          {(tool === "brush" || tool === "heal") && activeMask && tool === "brush" && (
-            <svg className="mask-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-              {activeMask.type === "brush" && activeMask.points.map((pt, i) => (
-                <circle key={i} cx={pt.x} cy={pt.y} r={pt.r} />))}
-              {activeMask.type === "radial" && <ellipse cx={activeMask.cx} cy={activeMask.cy} rx={activeMask.rx} ry={activeMask.ry} />}
-            </svg>
-          )}
           {tool === "heal" && e.heals.map((h) => (
             <span key={h.id} className={`heal-ring ${activeHeal?.id === h.id ? "on" : ""}`}
               style={{ left: `${h.x}%`, top: `${h.y}%`, width: `${h.r * 2}%` }} />
@@ -3092,6 +3229,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           {tool === "crop" ? "Drag the crop frame or its corners."
             : tool === "redeye" ? "Tap each red pupil."
             : tool === "compare" ? "Drag across the photo to compare."
+            : tool === "wb" ? "Click a neutral grey or white area to set white balance."
             : tool === "brush" ? "Paint where the mask should apply."
             : tool === "heal" ? healMode === "content"
               ? "Tap a spot to fill it."
@@ -3190,7 +3328,16 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         {rightOverlayE && <button className="icon-btn sheet-close" onClick={() => setRightOpen(false)}>
           <I d={icon.x} size={15} /> Close</button>}
         <div className="edit-head"><span>Edit</span>
-          <button className="auto-btn" onClick={() => { setEdit({ exposure: 8, contrast: 12, basic: { ...e.basic, highlights: -18, shadows: 18, whites: 8, blacks: -8, vibrance: 10 } }); say("Auto tone applied. Fine-tune with the sliders."); }}>Auto</button>
+          <span className="edit-head-actions">
+            <button className={`auto-btn ${showClipping ? "on" : ""}`} aria-pressed={showClipping}
+              title="Show clipped shadows (blue) and highlights (red) on the photo"
+              onClick={() => setShowClipping(!showClipping)}>Clipping</button>
+            <button className={`auto-btn ${soloSections ? "on" : ""}`} aria-pressed={soloSections}
+              title="Keep only one adjustment section open at a time"
+              onClick={() => { const v = !soloSections; setSoloSections(v);
+                try { localStorage.setItem("darkroom-solo-sections", v ? "1" : "0"); } catch { /* private mode */ } }}>Solo</button>
+            <button className="auto-btn" onClick={() => { setEdit({ exposure: 8, contrast: 12, basic: { ...e.basic, highlights: -18, shadows: 18, whites: 8, blacks: -8, vibrance: 10 } }); say("Auto tone applied. Fine-tune with the sliders."); }}>Auto</button>
+          </span>
         </div>
         {winW < 1200 && !histOpen
           ? <button className="histogram-toggle" aria-expanded={false} onClick={() => setHistOpen(true)}>
@@ -3208,35 +3355,35 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             </button>
           ))}
         </div>
-        <Section title="Light" defaultOpen={true} changed={differs(e.basic, dflt.basic) || e.exposure !== 0 || e.contrast !== 0 || e.saturation !== 0} onReset={() => setEdit({ basic: defaultEdits().basic, exposure: 0, contrast: 0, saturation: 0 })}>
-
-        {slider("Temp", e.basic.temp, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, temp: v } }))}
+        <SectionGroup solo={soloSections} initialOpenId="Light and colour">
+        <Section title="Light and colour" defaultOpen={true} changed={differs(e.basic, dflt.basic) || e.exposure !== 0 || e.contrast !== 0 || e.saturation !== 0} onReset={() => setEdit({ basic: defaultEdits().basic, exposure: 0, contrast: 0, saturation: 0 })}>
+        <div className="subhead-row"><span>White balance</span>
+          <button className={`aspect-btn ${tool === "wb" ? "on" : ""}`} aria-pressed={tool === "wb"}
+            title="Click a neutral area on the photo to set white balance"
+            onClick={() => setTool(tool === "wb" ? "focal" : "wb")}>
+            <I d={icon.dropper} size={13} /> Eyedropper</button>
+        </div>
+        {slider("Temperature", e.basic.temp, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, temp: v } }))}
         {slider("Tint", e.basic.tint, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, tint: v } }))}
-        {slider("Exposure", e.exposure, -100, 100, 1, signed, (v) => setEdit({ exposure: v }))}
+        <div className="subhead-row"><span>Tone</span></div>
+        {slider("Exposure", e.exposure, -100, 100, 1, stops, (v) => setEdit({ exposure: v }))}
         {slider("Contrast", e.contrast, -100, 100, 1, signed, (v) => setEdit({ contrast: v }))}
         {slider("Highlights", e.basic.highlights, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, highlights: v } }))}
         {slider("Shadows", e.basic.shadows, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, shadows: v } }))}
         {slider("Whites", e.basic.whites, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, whites: v } }))}
         {slider("Blacks", e.basic.blacks, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, blacks: v } }))}
+        <div className="subhead-row"><span>Presence</span></div>
         {slider("Texture", e.basic.texture, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, texture: v } }))}
         {slider("Clarity", e.basic.clarity, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, clarity: v } }))}
         {slider("Dehaze", e.basic.dehaze, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, dehaze: v } }))}
         {slider("Vibrance", e.basic.vibrance, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, vibrance: v } }))}
         {slider("Saturation", e.saturation, -100, 100, 1, signed, (v) => setEdit({ saturation: v }))}
-
 </Section>
-{rightExtra}
-<Section title="Tone Curve" defaultOpen={false} changed={differs(e.curves, dflt.curves)} onReset={() => setEdit({ curves: defaultEdits().curves })}>
+<Section title="Curve" defaultOpen={false} changed={differs(e.curves, dflt.curves)} onReset={() => setEdit({ curves: defaultEdits().curves })}>
         <ToneCurve curves={e.curves} onChange={(curves) => setEdit({ curves })} />
 </Section>
-<Section title="HSL / Color Grading" defaultOpen={false} changed={differs(e.grading, dflt.grading)} onReset={() => setEdit({ grading: defaultEdits().grading })}>
-        <div className="wheels">
-          {(["shadows", "midtones", "highlights"] as const).map((zone) => (
-            <ColorWheel key={zone} label={zone[0].toUpperCase() + zone.slice(1)}
-              hue={e.grading[zone].hue} saturation={e.grading[zone].saturation}
-              onChange={(hue, saturation) => setEdit({ grading: { ...e.grading, [zone]: { hue, saturation } } })} />
-          ))}
-        </div>
+<Section title="Color mixer" defaultOpen={false} changed={differs(e.grading.hsl, dflt.grading.hsl)}
+  onReset={() => setEdit({ grading: { ...e.grading, hsl: defaultEdits().grading.hsl } })}>
         <div className="chip-row" style={{ marginBottom: 12 }}>
           {HSL_BANDS.map((band) => (
             <button key={band} className={`aspect-btn ${hslBand === band ? "on" : ""}`} onClick={() => setHslBand(band)}>
@@ -3251,6 +3398,24 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         {slider(`${hslBand} luminance`, e.grading.hsl[hslBand].luminance, -100, 100, 1, signed,
           (v) => setEdit({ grading: { ...e.grading, hsl: { ...e.grading.hsl, [hslBand]: { ...e.grading.hsl[hslBand], luminance: v } } } }))}
 </Section>
+<Section title="Color grading" defaultOpen={false}
+  changed={differs(e.grading.shadows, dflt.grading.shadows) || differs(e.grading.midtones, dflt.grading.midtones)
+    || differs(e.grading.highlights, dflt.grading.highlights)
+    || e.grading.blending !== dflt.grading.blending || e.grading.balance !== dflt.grading.balance}
+  onReset={() => { const d = defaultEdits().grading;
+    setEdit({ grading: { ...e.grading, shadows: d.shadows, midtones: d.midtones, highlights: d.highlights, blending: d.blending, balance: d.balance } }); }}>
+        <div className="wheels">
+          {(["shadows", "midtones", "highlights"] as const).map((zone) => (
+            <ColorWheel key={zone} label={zone[0].toUpperCase() + zone.slice(1)}
+              hue={e.grading[zone].hue} saturation={e.grading[zone].saturation}
+              onChange={(hue, saturation) => setEdit({ grading: { ...e.grading, [zone]: { hue, saturation } } })} />
+          ))}
+        </div>
+        {slider("Blending", e.grading.blending, 0, 100, 1, (v) => String(v),
+          (v) => setEdit({ grading: { ...e.grading, blending: v } }), 50)}
+        {slider("Balance", e.grading.balance, -100, 100, 1, signed,
+          (v) => setEdit({ grading: { ...e.grading, balance: v } }))}
+</Section>
 <Section title="Detail" defaultOpen={false} changed={differs(e.detail, dflt.detail)} onReset={() => setEdit({ detail: defaultEdits().detail })}>
 
         {slider("Sharpening", e.detail.sharpen, 0, 150, 1, (v) => String(v), (v) => setEdit({ detail: { ...e.detail, sharpen: v } }))}
@@ -3259,12 +3424,12 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         {slider("Colour noise", e.detail.noiseColor, 0, 100, 1, (v) => String(v), (v) => setEdit({ detail: { ...e.detail, noiseColor: v } }))}
 
 </Section>
-<Section title="Lens Corrections" defaultOpen={false} changed={differs(e.lens, dflt.lens)} onReset={() => setEdit({ lens: defaultEdits().lens })}>
+<Section title="Lens" defaultOpen={false} changed={differs(e.lens, dflt.lens)} onReset={() => setEdit({ lens: defaultEdits().lens })}>
         {slider("Distortion", e.lens.distortion, -100, 100, 1, signed, (v) => setEdit({ lens: { ...e.lens, distortion: v } }))}
         {slider("Vignette", e.lens.vignette, -100, 100, 1, signed, (v) => setEdit({ lens: { ...e.lens, vignette: v } }))}
         {slider("Chromatic fringe", e.lens.chromatic, -100, 100, 1, signed, (v) => setEdit({ lens: { ...e.lens, chromatic: v } }))}
 </Section>
-<Section title="Transform" defaultOpen={false} changed={differs(e.transform, dflt.transform) || e.straighten !== 0 || e.flipH || e.flipV || e.rotate !== 0} onReset={() => setEdit({ transform: defaultEdits().transform, straighten: 0, flipH: false, flipV: false, rotate: 0 })}>
+<Section title="Geometry" defaultOpen={false} changed={differs(e.transform, dflt.transform) || e.straighten !== 0 || e.flipH || e.flipV || e.rotate !== 0} onReset={() => setEdit({ transform: defaultEdits().transform, straighten: 0, flipH: false, flipV: false, rotate: 0 })}>
 
         {slider("Vertical", e.transform.vertical, -100, 100, 1, signed, (v) => setEdit({ transform: { ...e.transform, vertical: v } }))}
         {slider("Horizontal", e.transform.horizontal, -100, 100, 1, signed, (v) => setEdit({ transform: { ...e.transform, horizontal: v } }))}
@@ -3298,6 +3463,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         {slider("Blue primary sat", e.calibration.blueSat, -100, 100, 1, signed, (v) => setEdit({ calibration: { ...e.calibration, blueSat: v } }))}
 
 </Section>
+{rightExtra}
 <Section title="Masking" defaultOpen={false} changed={e.masks.length > 0} onReset={() => setEdit({ masks: [] })}>
         <p className="hint-text" style={{ marginTop: 0 }}>Smart masks</p>
         <div className="chip-row" style={{ marginBottom: 12 }}>
@@ -3311,12 +3477,15 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           <button className="aspect-btn" onClick={() => addMask("brush")}><I d={icon.plus} size={13} /> Brush</button>
           <button className="aspect-btn" onClick={() => addMask("radial")}><I d={icon.plus} size={13} /> Radial</button>
           <button className="aspect-btn" onClick={() => addMask("linear")}><I d={icon.plus} size={13} /> Linear</button>
+          <button className="aspect-btn" onClick={() => addMask("luminance")}><I d={icon.plus} size={13} /> Luminance</button>
+          <button className="aspect-btn" onClick={() => addMask("color")}><I d={icon.plus} size={13} /> Colour range</button>
         </div>
         {e.masks.length > 0 && (
           <div className="chip-row" style={{ marginBottom: 12 }}>
             {e.masks.map((m) => (
               <button key={m.id} className={`aspect-btn ${activeMask?.id === m.id ? "on" : ""}`}
-                onClick={() => { setActiveMaskId(m.id); if (m.type === "brush") setTool("brush"); }}>{m.name}</button>
+                onClick={() => { setActiveMaskId(m.id); setActiveComponentId(null); setShowMaskOverlay(true);
+                  if (m.type === "brush") setTool("brush"); }}>{m.name}</button>
             ))}
           </div>
         )}
@@ -3329,13 +3498,21 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
                 setEdit({ masks: e.masks.filter((m) => m.id !== activeMask.id) }); setActiveMaskId(null);
               }}><I d={icon.trash} size={14} /> Delete mask</button>
             </div>
-            {slider("Mask exposure", activeMask.exposure, -100, 100, 1, signed, (v) => patchMask(activeMask.id, { exposure: v }))}
+            {slider("Mask exposure", activeMask.exposure, -100, 100, 1, stops, (v) => patchMask(activeMask.id, { exposure: v }))}
             {slider("Mask contrast", activeMask.contrast, -100, 100, 1, signed, (v) => patchMask(activeMask.id, { contrast: v }))}
             {slider("Mask saturation", activeMask.saturation, -100, 100, 1, signed, (v) => patchMask(activeMask.id, { saturation: v }))}
-            {slider("Feather", activeMask.feather, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { feather: v }))}
+            {slider("Feather", activeMask.feather, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { feather: v }), 50)}
             {["subject", "sky", "background", "people"].includes(activeMask.type) && (<>
               {slider("Threshold", (activeMask as any).threshold ?? 50, 0, 100, 1, (v) => String(v),
-                (v) => patchMask(activeMask.id, { threshold: v } as any))}
+                (v) => patchMask(activeMask.id, { threshold: v } as any), 50)}
+            </>)}
+            {activeMask.type === "luminance" && (<>
+              {slider("Target brightness", activeMask.cx, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cx: v }), 50)}
+              {slider("Brightness range", activeMask.rx, 2, 90, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { rx: v }), 35)}
+            </>)}
+            {activeMask.type === "color" && (<>
+              {slider("Target hue", activeMask.angle, 0, 360, 1, (v) => v + "°", (v) => patchMask(activeMask.id, { angle: v }), 240)}
+              {slider("Hue range", activeMask.rx, 2, 90, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { rx: v }), 25)}
             </>)}
             {activeMask.type === "people" && (<>
               {slider("Zone across", activeMask.cx, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cx: v, zones: [{ x: v, y: activeMask.cy, rx: activeMask.rx, ry: activeMask.ry }] } as any))}
@@ -3355,20 +3532,79 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
               </div>
             )}
             {activeMask.type === "radial" && (<>
-              {slider("Centre across", activeMask.cx, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cx: v }))}
-              {slider("Centre down", activeMask.cy, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cy: v }))}
-              {slider("Width", activeMask.rx, 2, 90, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { rx: v }))}
-              {slider("Height", activeMask.ry, 2, 90, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { ry: v }))}
+              {slider("Centre across", activeMask.cx, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cx: v }), 50)}
+              {slider("Centre down", activeMask.cy, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cy: v }), 50)}
+              {slider("Width", activeMask.rx, 2, 90, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { rx: v }), 32)}
+              {slider("Height", activeMask.ry, 2, 90, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { ry: v }), 32)}
             </>)}
             {activeMask.type === "linear" && (<>
-              {slider("Centre across", activeMask.cx, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cx: v }))}
-              {slider("Centre down", activeMask.cy, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cy: v }))}
-              {slider("Gradient length", activeMask.rx, 2, 90, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { rx: v }))}
-              {slider("Angle", activeMask.angle, 0, 360, 1, (v) => v + "°", (v) => patchMask(activeMask.id, { angle: v }))}
+              {slider("Centre across", activeMask.cx, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cx: v }), 50)}
+              {slider("Centre down", activeMask.cy, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cy: v }), 50)}
+              {slider("Gradient length", activeMask.rx, 2, 90, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { rx: v }), 32)}
+              {slider("Angle", activeMask.angle, 0, 360, 1, (v) => v + "°", (v) => patchMask(activeMask.id, { angle: v }), 90)}
             </>)}
-            <button className={`aspect-btn ${activeMask.invert ? "on" : ""}`}
-              onClick={() => patchMask(activeMask.id, { invert: !activeMask.invert })}>
-              Invert mask (adjust everything outside it)</button>
+            <div className="subhead-row"><span>Add to mask</span></div>
+            <div className="chip-row" style={{ marginBottom: 8 }}>
+              {(["brush", "radial", "linear"] as const).map((t) => (
+                <button key={"add-" + t} className="aspect-btn" onClick={() => addComponent("add", t)}>
+                  <I d={icon.plus} size={13} /> {t[0].toUpperCase() + t.slice(1)}</button>
+              ))}
+            </div>
+            <div className="subhead-row"><span>Subtract from mask</span></div>
+            <div className="chip-row" style={{ marginBottom: 8 }}>
+              {(["brush", "radial", "linear"] as const).map((t) => (
+                <button key={"sub-" + t} className="aspect-btn" onClick={() => addComponent("subtract", t)}>
+                  − {t[0].toUpperCase() + t.slice(1)}</button>
+              ))}
+            </div>
+            {(activeMask.components?.length || 0) > 0 && (
+              <div className="chip-row" style={{ marginBottom: 8 }}>
+                <button className={`aspect-btn ${!activeComponent ? "on" : ""}`}
+                  onClick={() => setActiveComponentId(null)}>Base shape</button>
+                {activeMask.components!.map((c, i) => (
+                  <button key={c.id} className={`aspect-btn ${activeComponent?.id === c.id ? "on" : ""}`}
+                    onClick={() => { setActiveComponentId(c.id); setShowMaskOverlay(true);
+                      if (c.type === "brush") setTool("brush"); }}>
+                    {c.mode === "add" ? "+" : "−"} {c.type} {i + 1}</button>
+                ))}
+              </div>
+            )}
+            {activeComponent && (
+              <div className="sub-panel" style={{ marginBottom: 10 }}>
+                <div className="row wrap">
+                  <span className="hint-text grow">{activeComponent.mode === "add" ? "Added" : "Subtracted"} {activeComponent.type} shape</span>
+                  <button className="mini-link" onClick={() => {
+                    patchMask(activeMask.id, { components: (activeMask.components || []).filter((c) => c.id !== activeComponent.id) });
+                    setActiveComponentId(null);
+                  }}>Delete shape</button>
+                </div>
+                {activeComponent.type === "brush" && (
+                  <div className="row wrap">
+                    <span className="hint-text grow">{activeComponent.points.length
+                      ? `${activeComponent.points.length} brush dabs painted.` : "Paint on the photo."}</span>
+                    {activeComponent.points.length > 0 && (
+                      <button className="mini-link" onClick={() => patchComponent(activeComponent.id, { points: [] })}>Clear painting</button>)}
+                  </div>
+                )}
+                {activeComponent.type !== "brush" && (<>
+                  {slider("Shape across", activeComponent.cx, 0, 100, 1, (v) => v + "%", (v) => patchComponent(activeComponent.id, { cx: v }), 50)}
+                  {slider("Shape down", activeComponent.cy, 0, 100, 1, (v) => v + "%", (v) => patchComponent(activeComponent.id, { cy: v }), 50)}
+                  {slider(activeComponent.type === "linear" ? "Gradient length" : "Shape width", activeComponent.rx, 2, 90, 1, (v) => v + "%", (v) => patchComponent(activeComponent.id, { rx: v }), 28)}
+                  {activeComponent.type === "radial" &&
+                    slider("Shape height", activeComponent.ry, 2, 90, 1, (v) => v + "%", (v) => patchComponent(activeComponent.id, { ry: v }), 28)}
+                  {activeComponent.type === "linear" &&
+                    slider("Shape angle", activeComponent.angle, 0, 360, 1, (v) => v + "°", (v) => patchComponent(activeComponent.id, { angle: v }), 90)}
+                </>)}
+              </div>
+            )}
+            <div className="chip-row">
+              <button className={`aspect-btn ${showMaskOverlay ? "on" : ""}`} aria-pressed={showMaskOverlay}
+                title="Show the mask as a red overlay on the photo"
+                onClick={() => setShowMaskOverlay(!showMaskOverlay)}>Overlay</button>
+              <button className={`aspect-btn ${activeMask.invert ? "on" : ""}`} aria-pressed={Boolean(activeMask.invert)}
+                onClick={() => patchMask(activeMask.id, { invert: !activeMask.invert })}>
+                Invert mask</button>
+            </div>
           </div>
         )}
 </Section>
@@ -3497,6 +3733,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         <div style={{ height: 14 }} />
         {publishPanel}
 </Section>
+      </SectionGroup>
       {(rightInlineE || rightOverlayE || isMobile) && (
         <div className="settings-row" role="toolbar" aria-label="Settings">
           <button onClick={() => onCopySettings(e)} title="Copy this photo's settings">

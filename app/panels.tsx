@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { Collection, CoverCrop, Photo, QueueItem } from "@/lib/types";
 import { filterCss, hasAdvancedEdits, normalizeEdits } from "@/lib/types";
 import { histogramData, renderEdited } from "@/lib/render";
@@ -63,21 +63,39 @@ const ic = {
 export type Section = { id: string; title: string; coverX?: number; coverY?: number; coverZoom?: number };
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now());
 
-export function Range({ label, value, min, max, step = 1, fmt, onChange, defaultValue }: {
+export function Range({ label, value, min, max, step = 1, fmt, onChange, defaultValue, editText, parseText }: {
   label: string; value: number; min: number; max: number; step?: number;
   fmt: (v: number) => string; onChange: (v: number) => void; defaultValue?: number;
+  /* editText/parseText let the typed value use display units (e.g. stops). */
+  editText?: (v: number) => string; parseText?: (t: string) => number | null;
 }) {
   const reset = defaultValue ?? (min <= 0 && max >= 0 ? 0 : min);
   const changed = Math.abs(value - reset) > 1e-9;
+  const [editing, setEditing] = useState<string | null>(null);
+  const clampStep = (v: number) =>
+    Math.round(Math.min(max, Math.max(min, v)) / step) * step;
+  const commit = () => {
+    if (editing === null) return;
+    const parsed = parseText ? parseText(editing) : parseFloat(editing);
+    setEditing(null);
+    if (parsed !== null && Number.isFinite(parsed)) onChange(clampStep(parsed));
+  };
+  /* Drag the value to scrub; a plain click (no drag) opens type-in. */
   const scrub = (ev: React.PointerEvent) => {
     ev.preventDefault();
     const startX = ev.clientX, startV = value, span = max - min;
+    let moved = false;
     const move = (e: PointerEvent) => {
+      if (Math.abs(e.clientX - startX) > 3) moved = true;
+      if (!moved) return;
       const fine = e.shiftKey ? 0.1 : 1;
-      const v = startV + ((e.clientX - startX) / 120) * span * fine;
-      onChange(Math.round(Math.min(max, Math.max(min, v)) / step) * step);
+      onChange(clampStep(startV + ((e.clientX - startX) / 120) * span * fine));
     };
-    const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      if (!moved) setEditing(editText ? editText(value) : String(Math.round(value * 100) / 100));
+    };
     window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
   };
   return (
@@ -86,15 +104,30 @@ export function Range({ label, value, min, max, step = 1, fmt, onChange, default
         {changed && <span className="changed-dot" aria-hidden="true" />}{label}
         {changed && <span className="sr-only"> (changed)</span>}</label>
       <input type="range" min={min} max={max} step={step} value={value} aria-label={label}
-        title="Shift-drag for fine control · double-click label to reset"
+        title="Arrow keys nudge · Shift for larger steps · double-click label to reset"
         style={{ ["--fill" as any]: `${((value - min) / (max - min)) * 100}%` }}
-        onChange={(ev) => {
-          const raw = Number(ev.target.value);
-          const fine = (ev.nativeEvent as any).shiftKey;
-          onChange(fine ? value + (raw - value) / 10 : raw);
-        }} />
-      <output className="scrub-value" title="Drag to scrub · double-click to reset"
-        onPointerDown={scrub} onDoubleClick={() => onChange(reset)}>{fmt(value)}</output>
+        onKeyDown={(ev) => {
+          const dir = ev.key === "ArrowRight" || ev.key === "ArrowUp" ? 1
+            : ev.key === "ArrowLeft" || ev.key === "ArrowDown" ? -1 : 0;
+          if (!dir) return;
+          ev.preventDefault();
+          onChange(clampStep(value + dir * step * (ev.shiftKey ? 10 : 1)));
+        }}
+        onChange={(ev) => onChange(Number(ev.target.value))} />
+      {editing !== null ? (
+        <input className="slider-value-input" autoFocus value={editing} aria-label={`${label} value`}
+          inputMode="decimal" onChange={(ev) => setEditing(ev.target.value)}
+          onFocus={(ev) => ev.target.select()}
+          onBlur={commit}
+          onKeyDown={(ev) => {
+            if (ev.key === "Enter") commit();
+            if (ev.key === "Escape") setEditing(null);
+            ev.stopPropagation();
+          }} />
+      ) : (
+        <output className="scrub-value" title="Click to type a value · drag to scrub"
+          onPointerDown={scrub}>{fmt(value)}</output>
+      )}
     </div>
   );
 }
@@ -399,16 +432,33 @@ export function PublishQueuePanel({ candidates, candidateLabel, queue, publishIn
 export { uid as panelUid };
 
 /* ---------------- collapsible Edit section ---------------- */
-export function Section({ title, children, onReset, defaultOpen = false, changed }: {
+/* Solo mode: opening one section in the group closes the others. */
+const SectionCtx = createContext<{
+  solo: boolean; openId: string | null; setOpenId: (id: string | null) => void;
+} | null>(null);
+export function SectionGroup({ solo, initialOpenId, children }: {
+  solo: boolean; initialOpenId?: string; children: React.ReactNode;
+}) {
+  const [openId, setOpenId] = useState<string | null>(initialOpenId ?? null);
+  return <SectionCtx.Provider value={{ solo, openId, setOpenId }}>{children}</SectionCtx.Provider>;
+}
+export function Section({ title, children, onReset, defaultOpen = false, changed, sectionId }: {
   title: string; children: React.ReactNode; onReset?: () => void; defaultOpen?: boolean;
   /* Reset renders only when the section differs from its defaults. */
-  changed?: boolean;
+  changed?: boolean; sectionId?: string;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
+  const ctx = useContext(SectionCtx);
+  const id = sectionId || title;
+  const [localOpen, setLocalOpen] = useState(defaultOpen);
+  const open = ctx?.solo ? ctx.openId === id : localOpen;
+  const toggle = () => {
+    if (ctx?.solo) ctx.setOpenId(open ? null : id);
+    else { setLocalOpen(!localOpen); if (!localOpen) ctx?.setOpenId(id); }
+  };
   return (
     <section className="dev-section">
       <div className="dev-section-head">
-        <button className="dev-section-toggle" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <button className="dev-section-toggle" onClick={toggle} aria-expanded={open}>
           <span aria-hidden="true">{open ? "▾" : "▸"}</span> {title}
           {changed && <span className="changed-dot" aria-hidden="true" />}
         </button>
