@@ -36,6 +36,7 @@ const icon = {
   trash: "M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13",
   search: "M11 5a6 6 0 1 0 0 12 6 6 0 0 0 0-12zm4.5 10.5L20 20",
   image: "M4 5h16v14H4zM4 15l5-5 4 4 3-3 4 4M9 9h.01",
+  grid: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
   layers: "M12 3 3 8l9 5 9-5zM3 13l9 5 9-5",
   inbox: "M4 13l2-8h12l2 8v6H4zM4 13h5l1.5 2h3L15 13h5",
   sliders: "M5 7h9M18 7h1M5 17h3M12 17h7M16 4v6M10 14v6",
@@ -165,6 +166,8 @@ const RAW_EXT = [".dng", ".cr3", ".cr2", ".nef", ".arw", ".raf", ".orf", ".rw2"]
 const isRaw = (name: string) => RAW_EXT.some((x) => name.toLowerCase().endsWith(x));
 const px = (p: Photo): any => p as any; // defensive access to newer fields
 const keywordsOf = (p: Photo): string[] => Array.isArray(px(p).keywords) ? px(p).keywords : [];
+const LABELS = [["red", "#C0392B"], ["yellow", "#D4AC0D"], ["green", "#229954"], ["blue", "#2471A3"], ["purple", "#7D3C98"]] as const;
+const labelOf = (p: Photo): string => (px(p).colorLabel as string) || "";
 const facesOf = (p: Photo): any[] => Array.isArray(px(p).faceTags) ? px(p).faceTags : Array.isArray(px(p).faces) ? px(p).faces : [];
 const gpsOf = (p: Photo): { lat: number; lon: number } | null => {
   const g = px(p).gps;
@@ -414,6 +417,9 @@ export default function Page() {
   const [flagFilter, setFlagFilter] = useState<"all" | Flag>("all");
   const [minRating, setMinRating] = useState(0);
   const [sortMode, setSortMode] = useState<"manual" | "newest" | "name" | "rating">("manual");
+  const [cullView, setCullView] = useState<"grid" | "single">("grid");
+  const [gridZoom, setGridZoom] = useState(210);
+  const [cullOriginal, setCullOriginal] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [activeId, setActiveId] = useState<string | null>(null);
   const [clipboard, setClipboard] = useState<string[]>([]);
@@ -1480,19 +1486,6 @@ export default function Page() {
           ))}
         {collectionsBlock(true)}
         {importBlock}
-        <div className="side-label"><span>Presets</span></div>
-        {lib.presets.length === 0
-          ? <p className="side-note">No presets yet. Save one in Edit.</p>
-          : lib.presets.map((preset) => (
-            <button key={preset.id} className="side-item"
-              onClick={() => {
-                const ids = selectedIds.length ? selectedIds : activePhoto ? [activePhoto.id] : [];
-                if (!ids.length) { say("Select photos first, then tap a preset."); return; }
-                applyPresetTo(ids, preset);
-              }}>
-              <I d={icon.bookmark} size={15} /><span className="grow">{preset.name}</span>
-            </button>
-          ))}
         {mode === "device" && <p className="side-note" style={{ marginTop: 14 }}>
           On this device only.</p>}
       </>
@@ -1983,7 +1976,7 @@ export default function Page() {
           </div>
         </div>
       ) : (
-        <div className="grid">
+        <div className="grid" style={{ gridTemplateColumns: `repeat(auto-fill,minmax(${gridZoom}px,1fr))` }}>
           {visible.map((p) => (
             <article key={p.id}
               className={`card ${selected.has(p.id) ? "selected" : ""} ${dropTarget === "card-" + p.id ? "drag-over" : ""}`}
@@ -2005,6 +1998,7 @@ export default function Page() {
                   srcOverride={!online && px(p).smartPreview ? px(p).smartPreview : undefined} />
                 {p.flag !== "none" && <span className={`pick-badge ${p.flag}`}><I d={icon.flag} size={11} />{p.flag === "pick" ? "Pick" : "Reject"}</span>}
                 {edited(p.edits) && <span className="edited-badge">EDITED</span>}
+                {labelOf(p) && <span className="label-dot" style={{ background: LABELS.find(([n]) => n === labelOf(p))?.[1] }} title={`${labelOf(p)} label`} />}
                 {Boolean(px(p).virtualCopyOf) && <span className="edited-badge" style={{ right: "auto", left: 8 }}>VIRTUAL COPY</span>}
                 <span className="card-quick">
                   <button aria-label={`Edit ${p.name}`} title="Edit"
@@ -2038,6 +2032,54 @@ export default function Page() {
           ))}
         </div>
       )}
+      {cullView === "single" && activePhoto && (
+        <div className="cull-single">
+          {cullOriginal
+            ? <img src={activePhoto.src} alt={activePhoto.name} />
+            : <EditedPreview photo={activePhoto} alt={activePhoto.name} fit="contain" maxDim={1600} />}
+          <span className="cull-single-name">{activePhoto.name}{cullOriginal ? " · Original" : ""}</span>
+        </div>
+      )}
+      <div className="center-toolbar" role="toolbar" aria-label="Cull tools">
+        <span className="ct-group" role="group" aria-label="View mode">
+          <button className={cullView === "grid" ? "on" : ""} aria-pressed={cullView === "grid"} title="Grid view (G)" onClick={() => setCullView("grid")}><I d={icon.grid} size={15} /></button>
+          <button className={cullView === "single" ? "on" : ""} aria-pressed={cullView === "single"} title="Single photo" onClick={() => setCullView("single")}><I d={icon.image} size={15} /></button>
+        </span>
+        <span className="ct-sep" />
+        <span className="ct-group" role="group" aria-label="Flag">
+          <button className={activePhoto?.flag === "pick" ? "on" : ""} disabled={!activePhoto} title="Pick (P)"
+            onClick={() => activePhoto && patchMany(selectedIds.length ? selectedIds : [activePhoto.id], { flag: activePhoto.flag === "pick" ? "none" : "pick" })}><I d={icon.flag} size={15} /></button>
+          <button className={activePhoto?.flag === "reject" ? "on" : ""} disabled={!activePhoto} title="Reject (X)"
+            onClick={() => activePhoto && patchMany(selectedIds.length ? selectedIds : [activePhoto.id], { flag: activePhoto.flag === "reject" ? "none" : "reject" })}><I d={icon.x} size={15} /></button>
+        </span>
+        <span className="ct-group" role="group" aria-label="Rating">
+          {[1, 2, 3, 4, 5].map((n) => (
+            <button key={n} className={activePhoto && activePhoto.rating >= n ? "on" : ""} disabled={!activePhoto}
+              aria-label={`${n} star${n === 1 ? "" : "s"}`} title={`${n} star${n === 1 ? "" : "s"} (${n})`}
+              onClick={() => activePhoto && patchMany(selectedIds.length ? selectedIds : [activePhoto.id], { rating: activePhoto.rating === n ? 0 : n })}>
+              <I d={icon.star} size={14} fill={Boolean(activePhoto && activePhoto.rating >= n)} /></button>
+          ))}
+        </span>
+        <span className="ct-group" role="group" aria-label="Color label">
+          {LABELS.map(([name, color]) => (
+            <button key={name} className={`label-btn ${activePhoto && labelOf(activePhoto) === name ? "on" : ""}`} disabled={!activePhoto}
+              aria-label={`${name} label`} aria-pressed={Boolean(activePhoto && labelOf(activePhoto) === name)} title={`${name} label`}
+              onClick={() => activePhoto && patchMany(selectedIds.length ? selectedIds : [activePhoto.id],
+                { colorLabel: labelOf(activePhoto) === name ? "" : name } as any)}>
+              <span className="label-swatch" style={{ background: color }} /></button>
+          ))}
+        </span>
+        <span className="ct-sep" />
+        <button className={cullOriginal ? "on" : ""} disabled={!activePhoto} aria-pressed={cullOriginal}
+          title="Before / after — show original in single view"
+          onClick={() => { setCullView("single"); setCullOriginal(!cullOriginal); }}>
+          <I d={icon.compare} size={15} /><span className="ct-label">Before/after</span></button>
+        <span className="ct-zoom" title="Thumbnail size">
+          <I d={icon.search} size={13} />
+          <input type="range" min={130} max={340} step={10} value={gridZoom} aria-label="Thumbnail size"
+            onChange={(e) => setGridZoom(Number(e.target.value))} />
+        </span>
+      </div>
     </main>
   );
 
@@ -2465,6 +2507,17 @@ export default function Page() {
             filmstrip={visible.length ? visible : lib.photos}
             onSelectPhoto={setActiveId} settingsClipboard={settingsClipboard}
             onCopySettings={(edits) => { setSettingsClipboard(JSON.parse(JSON.stringify(edits))); say("Settings copied. Open another photo and paste them there."); }}
+            syncCount={selectedIds.filter((id) => id !== activePhoto.id).length}
+            onSyncSettings={(edits) => {
+              const ids = selectedIds.filter((id) => id !== activePhoto.id);
+              if (!ids.length) { say("Select photos in Cull first, then Sync applies this photo's settings to them."); return; }
+              setLib((l) => ({ ...l, photos: l.photos.map((ph) => ids.includes(ph.id)
+                ? { ...ph, edits: normalizeEdits({ ...JSON.parse(JSON.stringify(edits)),
+                    focalX: normalizeEdits(ph.edits).focalX, focalY: normalizeEdits(ph.edits).focalY,
+                    cropRect: normalizeEdits(ph.edits).cropRect, masks: normalizeEdits(ph.edits).masks,
+                    heals: normalizeEdits(ph.edits).heals, redeye: normalizeEdits(ph.edits).redeye }) } : ph) }));
+              say(`Settings synced to ${ids.length} photo${ids.length === 1 ? "" : "s"}. Masks, healing and crop stayed with each photo.`);
+            }}
             onSavePreset={savePreset} onDeletePreset={deletePreset} onImportPresets={importPresets}
             leftExtra={snapshotsHistory(activePhoto)}
             rightExtra={<>{isMobile && <Section title="Snapshots and History" defaultOpen={false}>{snapshotsHistory(activePhoto)}</Section>}{enhancePanel(activePhoto)}</>}
@@ -2527,7 +2580,7 @@ export default function Page() {
 
       {/* filter bar + filmstrip, present in every module */}
       {!layout.barsHide && (<div className="bottom-dock" style={{ flex: "none", background: "var(--dock-bg)", borderTop: "1px solid var(--line)", padding: "0 14px 10px", ["--film-h" as any]: `${layout.filmH}px` }}>
-        {winW >= 1400 && <div className="resize-handle horizontal" role="separator" aria-label="Resize filmstrip" title="Drag to resize filmstrip"
+        {!isMobile && <div className="resize-handle horizontal" role="separator" aria-label="Resize filmstrip" title="Drag to resize filmstrip"
           onPointerDown={dragLayout("filmH", 34, 120, true)}><span>—</span></div>}
         <div className="filters dock-filters" style={{ margin: 0, gap: 7 }}>
           {(["all", "pick", "reject", "none"] as const).map((f) => (
@@ -2572,6 +2625,7 @@ export default function Page() {
               {ph.flag === "pick" && <span className="film-flag pick" />}
               {ph.flag === "reject" && <span className="film-flag reject" />}
               {edited(ph.edits) && <span className="film-flag" style={{ left: "auto", right: 4, background: "var(--accent)" }} />}
+              {labelOf(ph) && <span className="film-flag" style={{ left: "auto", right: 16, background: LABELS.find(([n]) => n === labelOf(ph))?.[1] }} />}
               <span className="film-name">{ph.name}{ph.rating ? ` · ${"★".repeat(ph.rating)}` : ""}</span>
             </button>
           ))}
@@ -2690,7 +2744,7 @@ export default function Page() {
 /* ---------------- editor ---------------- */
 type EditorTool = "focal" | "compare" | "crop" | "brush" | "heal" | "redeye";
 function Editor({ photo, collections, activeCollection, presets, mode, publishPanel, filmstrip,
-  onSelectPhoto, settingsClipboard, onCopySettings,
+  onSelectPhoto, settingsClipboard, onCopySettings, syncCount, onSyncSettings,
   onClose, onPatch, onToggleCollection, onCopy, onDuplicate, onExport, onDelete,
   onSavePreset, onDeletePreset, onImportPresets, onSetCollectionCover, say, leftExtra, rightExtra, layout, setLayout, dragLayout, isMobile, winW, leftOpen, rightOpen, setLeftOpen, setRightOpen }: {
   layout: { leftW: number; rightW: number; filmH: number; leftHide: boolean; rightHide: boolean; barsHide: boolean; filmHide: boolean };
@@ -2703,6 +2757,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   presets: Preset[]; mode: "device" | "cloud"; publishPanel: React.ReactNode;
   filmstrip: Photo[]; onSelectPhoto: (id: string) => void;
   settingsClipboard: Edits | null; onCopySettings: (e: Edits) => void;
+  syncCount: number; onSyncSettings: (e: Edits) => void;
   onClose: () => void; onPatch: (p: Partial<Photo>) => void;
   onToggleCollection: (id: string, on: boolean) => void;
   onCopy: () => void; onDuplicate: () => void; onExport: () => void; onDelete: () => void;
@@ -2913,6 +2968,11 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           width: "min(320px,88vw)", boxShadow: "0 18px 50px rgba(0,0,0,.5)" } : undefined}>
         {leftOverlayE && <button className="icon-btn sheet-close" onClick={() => setLeftOpen(false)}>
           <I d={icon.x} size={15} /> Close panels</button>}
+        <div className="side-label">Navigator</div>
+        <div className="navigator-preview">
+          <EditedPreview photo={{ ...photo, edits: e }} alt={photo.name} fit="contain" maxDim={480} />
+          <span className="navigator-name">{photo.name}</span>
+        </div>
         <div className="side-label">Presets</div>
         {presets.length === 0
           ? <p className="side-note">No presets yet. Save one from the Presets section.</p>
@@ -2921,26 +2981,6 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
               <I d={icon.bookmark} size={15} /><span className="grow">{preset.name}</span>
             </button>
           ))}
-        <div className="side-label">Collections</div>
-        {collections.length === 0
-          ? <p className="side-note">No collections yet.</p>
-          : collections.map((c) => {
-              const on = photo.memberships.some((m) => m.collectionId === c.id);
-              return (
-                <button key={c.id} className={`side-item ${on ? "active" : ""}`} aria-pressed={on}
-                  onClick={() => onToggleCollection(c.id, !on)}>
-                  <I d={icon.layers} size={15} /><span className="grow">{c.name}</span>
-                  {on && <I d={icon.check} size={14} />}
-                </button>
-              );
-            })}
-        <div className="side-label">Settings</div>
-        <button className="side-item" onClick={() => onCopySettings(e)}><I d={icon.copy} size={15} /><span className="grow">Copy settings</span></button>
-        <button className="side-item" disabled={!settingsClipboard} onClick={() => {
-          if (!settingsClipboard) return;
-          onPatch({ edits: normalizeEdits({ ...settingsClipboard, focalX: e.focalX, focalY: e.focalY, cropRect: e.cropRect, masks: e.masks, heals: e.heals, redeye: e.redeye }) });
-          say("Settings pasted onto this photo. Masks, healing and crop position stayed with this photo.");
-        }}><I d={icon.paste} size={15} /><span className="grow">Paste settings</span></button>
         {leftExtra}
       </aside>)}
       {leftInlineE && winW >= 1400 && <div className="resize-handle vertical handle-left" role="separator" aria-label="Resize left panel" title="Drag to resize · double-click to hide/show"
@@ -2951,20 +2991,6 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         <div className="editor-head">
           <h3>{photo.name}</h3>
           <span className="exif-line">{[ (photo as any).exif?.iso ? `ISO ${(photo as any).exif.iso}` : "", (photo as any).exif?.fNumber ? `f/${(photo as any).exif.fNumber}` : "", (photo as any).exif?.focalLength ? `${(photo as any).exif.focalLength}mm` : "", (photo as any).width ? `${(photo as any).width}×${(photo as any).height}` : ""].filter(Boolean).join("  ")}</span>
-          <span className="zoom-seg" role="group" aria-label="Photo zoom">
-            {(["fit", "50", "100"] as const).map((z) => (
-              <button key={z} className={zoomMode === z ? "on" : ""} onClick={() => setZoomMode(z)}>{z === "fit" ? "Fit" : z + "%"}</button>))}
-          </span>
-          <button className="icon-btn" aria-label="Hold to show original" title="Hold to show original (or hold \ key)"
-            onPointerDown={() => setShowOriginal(true)} onPointerUp={() => setShowOriginal(false)}
-            onPointerLeave={() => setShowOriginal(false)}>
-            <I d={icon.eye} size={14} /><span className="btn-label">Original</span></button>
-          <button className="icon-btn copy-settings-btn" aria-label="Copy settings" onClick={() => onCopySettings(e)}><I d={icon.copy} size={14} /><span className="btn-label">Copy settings</span></button>
-          <button className="icon-btn" disabled={!settingsClipboard} onClick={() => {
-            if (!settingsClipboard) return;
-            onPatch({ edits: normalizeEdits({ ...settingsClipboard, focalX: e.focalX, focalY: e.focalY, cropRect: e.cropRect, masks: e.masks, heals: e.heals, redeye: e.redeye }) });
-            say("Settings pasted onto this photo.");
-          }}><I d={icon.paste} size={14} /> Paste</button>
           {winW < 1200 && <button className="icon-btn" aria-label="Panels"
             onClick={() => { setLeftOpen(!leftOpen); setRightOpen(false); }}>
             <I d={icon.panel} size={14} /><span className="btn-label">Panels</span></button>}
@@ -3084,11 +3110,6 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             {slider("Spot size", healSize, 1, 15, 0.5, (v) => v + "%", setHealSize)}
           </>
         )}
-        {edited(e) && <div className="chip-row reset-row" style={{ marginTop: 10 }}>
-          <button className="aspect-btn" onClick={() => { onPatch({ edits: defaultEdits() }); setActiveMaskId(null); setActiveHealId(null); say("All edits reset."); }}>Reset all edits</button>
-        </div>}
-
-
         {tool === "crop" && (
           <div className="chip-row" style={{ marginTop: 10 }} aria-label="Crop overlay grid">
             {([["thirds", "Rule of thirds"], ["golden", "Golden ratio"], ["diagonal", "Diagonal"], ["none", "No grid"]] as const).map(([g, label]) => (
@@ -3107,6 +3128,47 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           </div>
         )}
 
+        </div>
+        <div className="center-toolbar" role="toolbar" aria-label="Edit tools">
+          <span className="ct-group" role="group" aria-label="View mode">
+            <button className={tool !== "compare" ? "on" : ""} title="Single photo" aria-pressed={tool !== "compare"}
+              onClick={() => setTool("focal")}><I d={icon.image} size={15} /></button>
+            <button className={tool === "compare" ? "on" : ""} title="Before / after split" aria-pressed={tool === "compare"}
+              onClick={() => setTool(tool === "compare" ? "focal" : "compare")}><I d={icon.compare} size={15} /></button>
+          </span>
+          <span className="ct-sep" />
+          <span className="ct-group" role="group" aria-label="Flag">
+            <button className={photo.flag === "pick" ? "on" : ""} title="Pick (P)"
+              onClick={() => onPatch({ flag: photo.flag === "pick" ? "none" : "pick" })}><I d={icon.flag} size={15} /></button>
+            <button className={photo.flag === "reject" ? "on" : ""} title="Reject (X)"
+              onClick={() => onPatch({ flag: photo.flag === "reject" ? "none" : "reject" })}><I d={icon.x} size={15} /></button>
+          </span>
+          <span className="ct-group" role="group" aria-label="Rating">
+            {[1, 2, 3, 4, 5].map((n) => (
+              <button key={n} className={photo.rating >= n ? "on" : ""} aria-label={`${n} star${n === 1 ? "" : "s"}`}
+                title={`${n} star${n === 1 ? "" : "s"} (${n})`}
+                onClick={() => onPatch({ rating: photo.rating === n ? 0 : n })}>
+                <I d={icon.star} size={14} fill={photo.rating >= n} /></button>
+            ))}
+          </span>
+          <span className="ct-group" role="group" aria-label="Color label">
+            {LABELS.map(([name, color]) => (
+              <button key={name} className={`label-btn ${labelOf(photo) === name ? "on" : ""}`}
+                aria-label={`${name} label`} aria-pressed={labelOf(photo) === name} title={`${name} label`}
+                onClick={() => onPatch({ colorLabel: labelOf(photo) === name ? "" : name } as any)}>
+                <span className="label-swatch" style={{ background: color }} /></button>
+            ))}
+          </span>
+          <span className="ct-sep" />
+          <button className={showOriginal ? "on" : ""} aria-pressed={showOriginal}
+            title="Before / after — hold to show original (\\ key)"
+            onPointerDown={() => setShowOriginal(true)} onPointerUp={() => setShowOriginal(false)}
+            onPointerLeave={() => setShowOriginal(false)}>
+            <I d={icon.eye} size={15} /><span className="ct-label">Original</span></button>
+          <span className="zoom-seg ct-zoomseg" role="group" aria-label="Photo zoom">
+            {(["fit", "50", "100"] as const).map((z) => (
+              <button key={z} className={zoomMode === z ? "on" : ""} onClick={() => setZoomMode(z)}>{z === "fit" ? "Fit" : z + "%"}</button>))}
+          </span>
         </div>
       </main>
 
@@ -3427,7 +3489,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
 <Section title="Use This Photo" defaultOpen={true}>
 <div className="action-grid">
           <button className="btn" onClick={onExport}><I d={icon.download} size={15} /> Export edited JPEG</button>
-          <button className="btn ghost" onClick={onCopy}><I d={icon.copy} size={15} /> Copy</button>
+          <button className="btn ghost" onClick={onCopy}><I d={icon.copy} size={15} /> Copy photo</button>
           <button className="btn ghost" onClick={onDuplicate}><I d={icon.plus} size={15} /> Duplicate{activeCollection ? " here" : ""}</button>
           <button className="btn danger" onClick={() => confirming ? onDelete() : setConfirming(true)}>
             <I d={icon.trash} size={15} /> {confirming ? "Tap again to delete" : "Delete photo"}</button>
@@ -3435,6 +3497,26 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         <div style={{ height: 14 }} />
         {publishPanel}
 </Section>
+      {(rightInlineE || rightOverlayE || isMobile) && (
+        <div className="settings-row" role="toolbar" aria-label="Settings">
+          <button onClick={() => onCopySettings(e)} title="Copy this photo's settings">
+            <I d={icon.copy} size={14} /> Copy</button>
+          <button disabled={!settingsClipboard} title="Paste copied settings onto this photo"
+            onClick={() => {
+              if (!settingsClipboard) return;
+              onPatch({ edits: normalizeEdits({ ...settingsClipboard, focalX: e.focalX, focalY: e.focalY, cropRect: e.cropRect, masks: e.masks, heals: e.heals, redeye: e.redeye }) });
+              say("Settings pasted onto this photo. Masks, healing and crop position stayed with this photo.");
+            }}><I d={icon.paste} size={14} /> Paste</button>
+          <button disabled={!syncCount} title={syncCount
+              ? `Apply this photo's settings to ${syncCount} selected photo${syncCount === 1 ? "" : "s"}`
+              : "Select photos in Cull first, then Sync applies this photo's settings to them"}
+            onClick={() => onSyncSettings(e)}>
+            <I d={icon.layers} size={14} /> Sync{syncCount ? ` (${syncCount})` : ""}</button>
+          <button disabled={!edited(e)} title="Reset all edits on this photo"
+            onClick={() => { onPatch({ edits: defaultEdits() }); setActiveMaskId(null); setActiveHealId(null); say("All edits reset."); }}>
+            <I d={icon.undo} size={14} /> Reset</button>
+        </div>
+      )}
       </aside>)}
       </div>
     </div>
