@@ -197,6 +197,16 @@ const px = (p: Photo): any => p as any; // defensive access to newer fields
 const keywordsOf = (p: Photo): string[] => Array.isArray(px(p).keywords) ? px(p).keywords : [];
 const LABELS = [["red", "#C0392B"], ["yellow", "#D4AC0D"], ["green", "#229954"], ["blue", "#2471A3"], ["purple", "#7D3C98"]] as const;
 const labelOf = (p: Photo): string => (px(p).colorLabel as string) || "";
+const cameraOf = (p: Photo): string => { const e = px(p).exif || {};
+  return String(e.camera || [e.make, e.model].filter(Boolean).join(" ").replace(/^(\S+) \1\b/, "$1") || ""); };
+const lensOf = (p: Photo): string => { const e = px(p).exif || {}; return String(e.lensModel || e.lens || ""); };
+const takenOf = (p: Photo): number => { const e = px(p).exif || {};
+  const raw = e.dateTimeOriginal || e.dateTime || e.takenAt;
+  const t = typeof raw === "number" ? raw : raw ? Date.parse(String(raw).replace(/^(\d{4}):(\d{2}):(\d{2})/, "$1-$2-$3")) : NaN;
+  return Number.isFinite(t) && t > 0 ? t : p.createdAt; };
+const monthOf = (p: Photo): string => { const d = new Date(takenOf(p));
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`; };
+const stackOf = (p: Photo): string => (px(p).stackId as string) || "";
 const facesOf = (p: Photo): any[] => Array.isArray(px(p).faceTags) ? px(p).faceTags : Array.isArray(px(p).faces) ? px(p).faces : [];
 const gpsOf = (p: Photo): { lat: number; lon: number } | null => {
   const g = px(p).gps;
@@ -446,7 +456,18 @@ export default function Page() {
   const [flagFilter, setFlagFilter] = useState<"all" | Flag>("all");
   const [minRating, setMinRating] = useState(0);
   const [sortMode, setSortMode] = useState<"manual" | "newest" | "name" | "rating">("manual");
-  const [cullView, setCullView] = useState<"grid" | "single">("grid");
+  const [cullView, setCullView] = useState<"grid" | "single" | "compare" | "survey">("grid");
+  const [labelFilter, setLabelFilter] = useState("");
+  const [cameraFilter, setCameraFilter] = useState("");
+  const [lensFilter, setLensFilter] = useState("");
+  const [dateFilter, setDateFilter] = useState("");
+  const [keywordFilter, setKeywordFilter] = useState("");
+  const [autoAdvance, setAutoAdvance] = useState(false);
+  useEffect(() => { try { setAutoAdvance(localStorage.getItem("lr-auto-advance") === "1"); } catch {} }, []);
+  const [expandedStacks, setExpandedStacks] = useState<Set<string>>(new Set());
+  const [surveyHidden, setSurveyHidden] = useState<Set<string>>(new Set());
+  const [gridScroll, setGridScroll] = useState({ top: 0, height: 900, width: 1200, offset: 0 });
+  const gridScrollRaf = useRef(0);
   const [gridZoom, setGridZoom] = useState(210);
   const [cullOriginal, setCullOriginal] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -690,6 +711,11 @@ export default function Page() {
     if (folderFilter) list = list.filter((p) => px(p).folder === folderFilter);
     if (flagFilter !== "all") list = list.filter((p) => p.flag === flagFilter);
     if (minRating) list = list.filter((p) => p.rating >= minRating);
+    if (labelFilter) list = list.filter((p) => labelOf(p) === labelFilter);
+    if (cameraFilter) list = list.filter((p) => cameraOf(p) === cameraFilter);
+    if (lensFilter) list = list.filter((p) => lensOf(p) === lensFilter);
+    if (dateFilter) list = list.filter((p) => monthOf(p) === dateFilter);
+    if (keywordFilter) list = list.filter((p) => keywordsOf(p).some((k) => k.toLowerCase() === keywordFilter.toLowerCase()));
     if (query.trim()) { const q = query.toLowerCase();
       list = list.filter((p) => (p.name + " " + p.caption + " " + keywordsOf(p).join(" ") + " " +
         facesOf(p).map((f: any) => f.name).join(" ")).toLowerCase().includes(q)); }
@@ -699,13 +725,30 @@ export default function Page() {
       : sortMode === "name" ? a.name.localeCompare(b.name)
       : sortMode === "rating" ? b.rating - a.rating || manual(a) - manual(b)
       : manual(a) - manual(b) || a.createdAt - b.createdAt);
-  }, [lib.photos, view, folderFilter, flagFilter, minRating, query, sortMode, activeCollection]);
+  }, [lib.photos, view, folderFilter, flagFilter, minRating, labelFilter, cameraFilter, lensFilter, dateFilter, keywordFilter, query, sortMode, activeCollection]);
 
   const selectedIds = [...selected].filter((id) => lib.photos.some((p) => p.id === id));
   const activePhoto = lib.photos.find((p) => p.id === activeId)
     || lib.photos.find((p) => p.id === selectedIds[0]) || visible[0] || lib.photos[0] || null;
   const workingSet = selectedIds.length
     ? lib.photos.filter((p) => selectedIds.includes(p.id)) : visible;
+  const stackCounts = useMemo(() => { const m = new Map<string, number>();
+    lib.photos.forEach((p) => { const id = stackOf(p); if (id) m.set(id, (m.get(id) || 0) + 1); }); return m; }, [lib.photos]);
+  /* Collapsed stacks show only their top photo in the grid; filmstrip and
+     filters still see every photo. Top = stackTop flag, else first member. */
+  const gridVisible = useMemo(() => { const seen = new Set<string>();
+    return visible.filter((p) => { const id = stackOf(p);
+      if (!id || expandedStacks.has(id) || (stackCounts.get(id) || 0) < 2) return true;
+      const members = visible.filter((x) => stackOf(x) === id);
+      const top = members.find((x) => px(x).stackTop) || members[0];
+      if (seen.has(id)) return false; seen.add(id); return p.id === top?.id; }); },
+    [visible, expandedStacks, stackCounts]);
+  const filterOptions = useMemo(() => ({
+    cameras: [...new Set(lib.photos.map(cameraOf).filter(Boolean))].sort(),
+    lenses: [...new Set(lib.photos.map(lensOf).filter(Boolean))].sort(),
+    months: [...new Set(lib.photos.map(monthOf))].sort().reverse(),
+    keywords: [...new Set(lib.photos.flatMap(keywordsOf))].sort((a, b) => a.localeCompare(b)),
+  }), [lib.photos]);
   const viewTitle = view === "all" ? "All Photographs" : view === "pool" ? "Unassigned" : view === "picks" ? "Picks" : view === "rejects" ? "Rejected" : activeCollection?.name || "Collection";
   const syncLabel = mode === "cloud"
     ? "Stored in Darkroom and synced to your devices. Sharing here is a local marker — no public link is created."
@@ -749,6 +792,31 @@ export default function Page() {
     setLib((l) => ({ ...l, photos: l.photos.map((p) => (p.id === id ? { ...p, ...patch } : p)) }));
   const patchMany = (ids: string[], patch: Partial<Photo> & Record<string, any>) =>
     setLib((l) => ({ ...l, photos: l.photos.map((p) => (ids.includes(p.id) ? { ...p, ...patch } : p)) }));
+  const advanceAfterCull = useCallback((fromId: string) => {
+    if (!autoAdvance || cullView === "grid") return;
+    const idx = visible.findIndex((p) => p.id === fromId);
+    const next = visible[idx + 1];
+    if (next) { setActiveId(next.id); setSelected(new Set([next.id])); }
+  }, [autoAdvance, cullView, visible]);
+  const cullPatch = (ids: string[], patch: Partial<Photo> & Record<string, any>) => {
+    patchMany(ids, patch);
+    if (("rating" in patch || "flag" in patch) && activePhoto) advanceAfterCull(activePhoto.id);
+  };
+  const stackSelected = () => {
+    if (selectedIds.length < 2) { say("Select two or more photos to stack."); return; }
+    const id = uid(); const topId = activePhoto && selectedIds.includes(activePhoto.id) ? activePhoto.id : selectedIds[0];
+    setLib((l) => ({ ...l, photos: l.photos.map((p) => selectedIds.includes(p.id)
+      ? { ...p, stackId: id, stackTop: p.id === topId } as Photo : p) }));
+    setExpandedStacks((prev) => { const n = new Set(prev); n.delete(id); return n; });
+    say(`${selectedIds.length} photos stacked.`);
+  };
+  const unstackSelected = () => {
+    const ids = new Set(lib.photos.filter((p) => selectedIds.includes(p.id)).map(stackOf).filter(Boolean));
+    if (!ids.size) { say("Selected photos are not in a stack."); return; }
+    setLib((l) => ({ ...l, photos: l.photos.map((p) => ids.has(stackOf(p))
+      ? { ...p, stackId: "", stackTop: false } as Photo : p) }));
+    say("Stack removed.");
+  };
   const patchCollection = (id: string, patch: Record<string, any>) =>
     setLib((l) => ({ ...l, collections: l.collections.map((c) => (c.id === id ? { ...c, ...patch } : c)) }));
 
@@ -769,17 +837,20 @@ export default function Page() {
         ev.preventDefault();
         const next = visible[Math.min(visible.length - 1, Math.max(0, idx + (ev.key === "ArrowRight" ? 1 : -1)))];
         if (next) { setActiveId(next.id); setSelected(new Set([next.id])); }
-      } else if (/^[1-5]$/.test(ev.key) && activePhoto) {
-        patchPhoto(activePhoto.id, { rating: Number(ev.key) });
+      } else if (/^[0-5]$/.test(ev.key) && activePhoto) {
+        patchPhoto(activePhoto.id, { rating: Number(ev.key) }); advanceAfterCull(activePhoto.id);
       } else if ((ev.key.toLowerCase() === "p") && activePhoto) {
-        patchPhoto(activePhoto.id, { flag: activePhoto.flag === "pick" ? "none" : "pick" });
+        patchPhoto(activePhoto.id, { flag: activePhoto.flag === "pick" ? "none" : "pick" }); advanceAfterCull(activePhoto.id);
       } else if ((ev.key.toLowerCase() === "x") && activePhoto) {
-        patchPhoto(activePhoto.id, { flag: activePhoto.flag === "reject" ? "none" : "reject" });
-      }
+        patchPhoto(activePhoto.id, { flag: activePhoto.flag === "reject" ? "none" : "reject" }); advanceAfterCull(activePhoto.id);
+      } else if (ev.key.toLowerCase() === "g") setCullView("grid");
+      else if (ev.key.toLowerCase() === "e") setCullView("single");
+      else if (ev.key.toLowerCase() === "c") setCullView("compare");
+      else if (ev.key.toLowerCase() === "n") setCullView("survey");
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [visible, activeId, activePhoto]);
+  }, [visible, activeId, activePhoto, advanceAfterCull]);
 
   const addToCollection = (ids: string[], collectionId: string) => {
     setLib((l) => {
@@ -1651,13 +1722,13 @@ export default function Page() {
           <div className="flag-row">
             <span className="big-stars">{[1, 2, 3, 4, 5].map((n) => (
               <button key={n} className={photo.rating >= n ? "filled" : ""} aria-label={`${n} stars`}
-                onClick={() => patchMany(targets, { rating: photo.rating === n ? 0 : n })}>
+                onClick={() => cullPatch(targets, { rating: photo.rating === n ? 0 : n })}>
                 <I d={icon.star} size={22} fill={photo.rating >= n} /></button>))}
             </span>
             <button className={`flag-btn pick ${photo.flag === "pick" ? "on" : ""}`}
-              onClick={() => patchMany(targets, { flag: photo.flag === "pick" ? "none" : "pick" })}><I d={icon.flag} size={14} /> Pick</button>
+              onClick={() => cullPatch(targets, { flag: photo.flag === "pick" ? "none" : "pick" })}><I d={icon.flag} size={14} /> Pick</button>
             <button className={`flag-btn reject ${photo.flag === "reject" ? "on" : ""}`}
-              onClick={() => patchMany(targets, { flag: photo.flag === "reject" ? "none" : "reject" })}><I d={icon.x} size={14} /> Reject</button>
+              onClick={() => cullPatch(targets, { flag: photo.flag === "reject" ? "none" : "reject" })}><I d={icon.x} size={14} /> Reject</button>
           </div>
         </Section>
         <Section title="Keywording" defaultOpen={true}>
@@ -1973,7 +2044,13 @@ export default function Page() {
 
   /* ---------- centres ---------- */
   const libraryCenter = (
-    <main className="main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 24 }}>
+    <main className="main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 24 }}
+      onScroll={(e) => { const el = e.currentTarget;
+        if (gridScrollRaf.current) return;
+        gridScrollRaf.current = requestAnimationFrame(() => { gridScrollRaf.current = 0;
+          const grid = el.querySelector(".grid") as HTMLElement | null;
+          setGridScroll({ top: el.scrollTop, height: el.clientHeight, width: el.clientWidth,
+            offset: grid ? grid.offsetTop : 0 }); }); }}>
       <div className="main-head"><h2>{viewTitle}</h2>
         <span className="sub">{folderFilter ? `Folder: ${folderFilter} · ` : ""}{visible.length} photo{visible.length === 1 ? "" : "s"}
           </span></div>
@@ -2007,9 +2084,24 @@ export default function Page() {
               <I d={icon.paste} size={15} /> Paste {clipboard.length} copied here</button>}
           </div>
         </div>
-      ) : (
-        <div className="grid" style={{ gridTemplateColumns: `repeat(auto-fill,minmax(${gridZoom}px,1fr))` }}>
-          {visible.map((p) => (
+      ) : cullView !== "grid" ? null : (<>
+        {(() => {
+          /* Windowed grid: only rows near the viewport mount, so a
+             2,000-photo catalog keeps a small DOM. Row height is fixed by
+             the 4/3 thumb + meta block. */
+          const gap = 18, avail = Math.max(280, gridScroll.width - 36);
+          const cols = Math.max(1, Math.floor((avail + gap) / (gridZoom + gap)));
+          const colW = (avail - gap * (cols - 1)) / cols;
+          const rowH = colW * 0.75 + 78 + gap;
+          const rows = Math.ceil(gridVisible.length / cols);
+          const startRow = Math.max(0, Math.floor((gridScroll.top - gridScroll.offset) / rowH) - 2);
+          const endRow = Math.min(rows, Math.ceil((gridScroll.top - gridScroll.offset + gridScroll.height) / rowH) + 2);
+          const slice = cullView === "grid" ? gridVisible.slice(startRow * cols, endRow * cols) : [];
+          return (
+        <div className="grid" data-total={gridVisible.length} data-rendered={slice.length}
+          style={{ gridTemplateColumns: `repeat(${cols},1fr)` }}>
+          {startRow > 0 && <div aria-hidden="true" style={{ gridColumn: "1 / -1", height: startRow * rowH - gap }} />}
+          {slice.map((p) => (
             <article key={p.id}
               className={`card ${selected.has(p.id) ? "selected" : ""} ${dropTarget === "card-" + p.id ? "drag-over" : ""}`}
               style={activePhoto?.id === p.id ? { outline: "2px solid var(--copper)", outlineOffset: 1 } : undefined}
@@ -2032,6 +2124,14 @@ export default function Page() {
                 {edited(p.edits) && <span className="edited-badge">EDITED</span>}
                 {labelOf(p) && <span className="label-dot" style={{ background: LABELS.find(([n]) => n === labelOf(p))?.[1] }} title={`${labelOf(p)} label`} />}
                 {Boolean(px(p).virtualCopyOf) && <span className="edited-badge" style={{ right: "auto", left: 8 }}>VIRTUAL COPY</span>}
+                {stackOf(p) && (stackCounts.get(stackOf(p)) || 0) > 1 && (
+                  <button className="stack-badge" title={expandedStacks.has(stackOf(p)) ? "Collapse stack" : "Expand stack"}
+                    aria-label={`${stackCounts.get(stackOf(p))} photos in stack`}
+                    onClick={(e) => { e.stopPropagation();
+                      setExpandedStacks((prev) => { const n = new Set(prev);
+                        if (n.has(stackOf(p))) n.delete(stackOf(p)); else n.add(stackOf(p)); return n; }); }}>
+                    <I d={icon.layers} size={12} /> {stackCounts.get(stackOf(p))}
+                  </button>)}
                 <span className="card-quick">
                   <button aria-label={`Edit ${p.name}`} title="Edit"
                     onClick={(e) => { e.stopPropagation(); setActiveId(p.id); goModule("develop"); }}>
@@ -2062,8 +2162,69 @@ export default function Page() {
               </div>
             </article>
           ))}
+          {endRow < rows && <div aria-hidden="true" style={{ gridColumn: "1 / -1", height: (rows - endRow) * rowH - gap }} />}
         </div>
-      )}
+          );
+        })()}
+      </>)}
+      {cullView === "compare" && activePhoto && (() => {
+        const others = (selectedIds.length > 1 ? visible.filter((x) => selectedIds.includes(x.id) && x.id !== activePhoto.id)
+          : visible.filter((x) => x.id !== activePhoto.id));
+        const candidate = others[0] || null;
+        const pane = (photo: Photo, role: string) => (
+          <figure key={photo.id} className={`compare-pane ${photo.id === activePhoto.id ? "active" : ""}`}>
+            <button className="compare-img" onClick={() => { setActiveId(photo.id); setSelected(new Set([photo.id])); }}
+              aria-label={`Make ${photo.name} active`}>
+              <EditedPreview photo={photo} alt={photo.name} fit="contain" maxDim={1400} />
+            </button>
+            <figcaption>
+              <span className="compare-role">{role}</span>
+              <span className="compare-name">{photo.name}</span>
+              <span className="compare-actions">
+                <button className={photo.flag === "pick" ? "on" : ""} title="Pick (P)"
+                  onClick={() => { setActiveId(photo.id); cullPatch([photo.id], { flag: photo.flag === "pick" ? "none" : "pick" }); }}>
+                  <I d={icon.flag} size={14} /></button>
+                <button className={photo.flag === "reject" ? "on" : ""} title="Reject (X)"
+                  onClick={() => { setActiveId(photo.id); cullPatch([photo.id], { flag: photo.flag === "reject" ? "none" : "reject" }); }}>
+                  <I d={icon.x} size={14} /></button>
+                {[1,2,3,4,5].map((n) => (
+                  <button key={n} className={photo.rating >= n ? "on" : ""} aria-label={`${n} stars`}
+                    onClick={() => { setActiveId(photo.id); cullPatch([photo.id], { rating: photo.rating === n ? 0 : n }); }}>
+                    <I d={icon.star} size={13} fill={photo.rating >= n} /></button>))}
+              </span>
+            </figcaption>
+          </figure>
+        );
+        return <div className="cull-compare">
+          {pane(activePhoto, "Active")}
+          {candidate ? pane(candidate, "Candidate")
+            : <p className="hint-text">Select a second photo to compare.</p>}
+        </div>;
+      })()}
+      {cullView === "survey" && (() => {
+        const pool = (selectedIds.length > 1 ? visible.filter((x) => selectedIds.includes(x.id)) : visible)
+          .filter((x) => !surveyHidden.has(x.id)).slice(0, 24);
+        return <div className="cull-survey">
+          {pool.length === 0 && <p className="hint-text">Survey is empty. <button className="filter-btn"
+            onClick={() => setSurveyHidden(new Set())}>Show all again</button></p>}
+          {pool.map((photo) => (
+            <figure key={photo.id} className={`survey-cell ${photo.id === activePhoto?.id ? "active" : ""}`}>
+              <button className="compare-img" onClick={() => { setActiveId(photo.id); setSelected(new Set([photo.id])); }}
+                aria-label={`Make ${photo.name} active`}>
+                <EditedPreview photo={photo} alt={photo.name} fit="contain" maxDim={800} />
+              </button>
+              <figcaption>
+                <span className="compare-name">{photo.name}</span>
+                <span className="compare-actions">
+                  <button title="Pick" className={photo.flag === "pick" ? "on" : ""}
+                    onClick={() => cullPatch([photo.id], { flag: photo.flag === "pick" ? "none" : "pick" })}><I d={icon.flag} size={13} /></button>
+                  <button title="Remove from survey"
+                    onClick={() => setSurveyHidden((prev) => new Set(prev).add(photo.id))}><I d={icon.x} size={13} /></button>
+                </span>
+              </figcaption>
+            </figure>))}
+        </div>;
+      })()}
       {cullView === "single" && activePhoto && (
         <div className="cull-single">
           {cullOriginal
@@ -2075,20 +2236,22 @@ export default function Page() {
       <div className="center-toolbar" role="toolbar" aria-label="Cull tools">
         <span className="ct-group" role="group" aria-label="View mode">
           <button className={cullView === "grid" ? "on" : ""} aria-pressed={cullView === "grid"} title="Grid view (G)" onClick={() => setCullView("grid")}><I d={icon.grid} size={15} /></button>
-          <button className={cullView === "single" ? "on" : ""} aria-pressed={cullView === "single"} title="Single photo" onClick={() => setCullView("single")}><I d={icon.image} size={15} /></button>
+          <button className={cullView === "single" ? "on" : ""} aria-pressed={cullView === "single"} title="Single photo (E)" onClick={() => setCullView("single")}><I d={icon.image} size={15} /></button>
+          <button className={cullView === "compare" ? "on" : ""} aria-pressed={cullView === "compare"} title="Compare two photos (C)" onClick={() => setCullView("compare")}><I d={icon.compare} size={15} /></button>
+          <button className={cullView === "survey" ? "on" : ""} aria-pressed={cullView === "survey"} title="Survey (N)" onClick={() => { setSurveyHidden(new Set()); setCullView("survey"); }}><I d={icon.layers} size={15} /></button>
         </span>
         <span className="ct-sep" />
         <span className="ct-group" role="group" aria-label="Flag">
           <button className={activePhoto?.flag === "pick" ? "on" : ""} disabled={!activePhoto} title="Pick (P)"
-            onClick={() => activePhoto && patchMany(selectedIds.length ? selectedIds : [activePhoto.id], { flag: activePhoto.flag === "pick" ? "none" : "pick" })}><I d={icon.flag} size={15} /></button>
+            onClick={() => activePhoto && cullPatch(selectedIds.length ? selectedIds : [activePhoto.id], { flag: activePhoto.flag === "pick" ? "none" : "pick" })}><I d={icon.flag} size={15} /></button>
           <button className={activePhoto?.flag === "reject" ? "on" : ""} disabled={!activePhoto} title="Reject (X)"
-            onClick={() => activePhoto && patchMany(selectedIds.length ? selectedIds : [activePhoto.id], { flag: activePhoto.flag === "reject" ? "none" : "reject" })}><I d={icon.x} size={15} /></button>
+            onClick={() => activePhoto && cullPatch(selectedIds.length ? selectedIds : [activePhoto.id], { flag: activePhoto.flag === "reject" ? "none" : "reject" })}><I d={icon.x} size={15} /></button>
         </span>
         <span className="ct-group" role="group" aria-label="Rating">
           {[1, 2, 3, 4, 5].map((n) => (
             <button key={n} className={activePhoto && activePhoto.rating >= n ? "on" : ""} disabled={!activePhoto}
               aria-label={`${n} star${n === 1 ? "" : "s"}`} title={`${n} star${n === 1 ? "" : "s"} (${n})`}
-              onClick={() => activePhoto && patchMany(selectedIds.length ? selectedIds : [activePhoto.id], { rating: activePhoto.rating === n ? 0 : n })}>
+              onClick={() => activePhoto && cullPatch(selectedIds.length ? selectedIds : [activePhoto.id], { rating: activePhoto.rating === n ? 0 : n })}>
               <I d={icon.star} size={14} fill={Boolean(activePhoto && activePhoto.rating >= n)} /></button>
           ))}
         </span>
@@ -2106,6 +2269,11 @@ export default function Page() {
           title="Before / after — show original in single view"
           onClick={() => { setCullView("single"); setCullOriginal(!cullOriginal); }}>
           <I d={icon.compare} size={15} /><span className="ct-label">Before/after</span></button>
+        <button className={autoAdvance ? "on" : ""} aria-pressed={autoAdvance}
+          title="Auto-advance after rating or flagging"
+          onClick={() => { const v = !autoAdvance; setAutoAdvance(v);
+            try { localStorage.setItem("lr-auto-advance", v ? "1" : "0"); } catch {} }}>
+          <span className="ct-label">Auto-advance</span></button>
         <span className="ct-zoom" title="Thumbnail size">
           <I d={icon.search} size={13} />
           <input type="range" min={130} max={340} step={10} value={gridZoom} aria-label="Thumbnail size"
@@ -2622,6 +2790,22 @@ export default function Page() {
           <div className="select-wrap"><select value={minRating} onChange={(e) => setMinRating(Number(e.target.value))} aria-label="Minimum rating">
             <option value={0}>Any rating</option><option value={1}>1 star and up</option><option value={3}>3 stars and up</option>
             <option value={4}>4 stars and up</option><option value={5}>5 stars only</option></select></div>
+          <div className="select-wrap"><select value={labelFilter} onChange={(e) => setLabelFilter(e.target.value)} aria-label="Color label">
+            <option value="">Any label</option>
+            {LABELS.map(([name]) => <option key={name} value={name}>{name[0].toUpperCase() + name.slice(1)}</option>)}
+            </select></div>
+          {filterOptions.cameras.length > 0 && <div className="select-wrap"><select value={cameraFilter} onChange={(e) => setCameraFilter(e.target.value)} aria-label="Camera">
+            <option value="">Any camera</option>
+            {filterOptions.cameras.map((c) => <option key={c} value={c}>{c}</option>)}</select></div>}
+          {filterOptions.lenses.length > 0 && <div className="select-wrap"><select value={lensFilter} onChange={(e) => setLensFilter(e.target.value)} aria-label="Lens">
+            <option value="">Any lens</option>
+            {filterOptions.lenses.map((c) => <option key={c} value={c}>{c}</option>)}</select></div>}
+          <div className="select-wrap"><select value={dateFilter} onChange={(e) => setDateFilter(e.target.value)} aria-label="Date">
+            <option value="">Any date</option>
+            {filterOptions.months.map((m) => <option key={m} value={m}>{m}</option>)}</select></div>
+          {filterOptions.keywords.length > 0 && <div className="select-wrap"><select value={keywordFilter} onChange={(e) => setKeywordFilter(e.target.value)} aria-label="Keyword">
+            <option value="">Any keyword</option>
+            {filterOptions.keywords.map((k) => <option key={k} value={k}>{k}</option>)}</select></div>}
           <div className="select-wrap"><select value={sortMode} onChange={(e) => setSortMode(e.target.value as any)} aria-label="Sort photos">
             <option value="manual">My order</option><option value="newest">Newest first</option>
             <option value="name">Name</option><option value="rating">Highest rated</option></select></div>
@@ -2685,6 +2869,8 @@ export default function Page() {
               {lib.presets.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
             </select>
           )}
+          {selectedIds.length > 1 && <button onClick={stackSelected}><I d={icon.layers} size={14} /> Stack</button>}
+          <button onClick={unstackSelected}>Unstack</button>
           <button onClick={() => patchMany(selectedIds, { flag: "pick" })}><I d={icon.flag} size={14} /> Pick</button>
           <button onClick={() => patchMany(selectedIds, { flag: "reject" })}>Reject</button>
           <button onClick={() => patchMany(selectedIds, { rating: 5 })}><I d={icon.star} size={14} fill /> 5</button>
@@ -2752,7 +2938,7 @@ export default function Page() {
             <h3>Keyboard shortcuts</h3>
             <dl>
               <div><dt>← →</dt><dd>Previous / next photo</dd></div>
-              <div><dt>1–5</dt><dd>Star rating</dd></div>
+              <div><dt>1–5</dt><dd>Star rating</dd></div><div><dt>G / E / C / N</dt><dd>Grid / Single / Compare / Survey</dd></div>
               <div><dt>P / X</dt><dd>Pick / reject</dd></div>
               <div><dt>\ (hold)</dt><dd>Show original in Edit</dd></div>
               <div><dt>Tab</dt><dd>Hide / show side panels</dd></div>

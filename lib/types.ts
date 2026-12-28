@@ -498,6 +498,9 @@ export type Photo = {
   comments?: PhotoComment[];
   smartPreview?: string; // small data URL preview for offline/quick browsing
   folder?: string; // folder path label, e.g. "2026/California"
+  colorLabel?: string; // red/yellow/green/blue/purple or ""
+  stackId?: string; // photos sharing a stackId form one stack
+  stackTop?: boolean; // shown when the stack is collapsed
 };
 export type Collection = { id: string; name: string; sort: number };
 export type SharedAlbum = {
@@ -616,6 +619,9 @@ export function normalizePhoto(raw: any, i = 0): Photo {
         p.smartPreview.length <= PHOTO_CAPS.smartPreviewChars
       ? { smartPreview: p.smartPreview } : { smartPreview: undefined }),
     folder: str(p.folder, "", 200),
+    colorLabel: ["red","yellow","green","blue","purple"].includes(p.colorLabel) ? p.colorLabel : "",
+    stackId: typeof p.stackId === "string" ? p.stackId.slice(0, 120) : "",
+    stackTop: Boolean(p.stackTop),
   };
 }
 /** A virtual copy: same src/metadata, its own edits, pointing back at the original. */
