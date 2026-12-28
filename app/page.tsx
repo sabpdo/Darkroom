@@ -1714,6 +1714,7 @@ export default function Page() {
               onDragOver={(e) => { if (dragId && dragId !== p.id) { e.preventDefault(); setDropTarget("card-" + p.id); } }}
               onDrop={(e) => { e.preventDefault(); if (dragId) reorder(dragId, p.id); setDragId(null); setDropTarget(null); }}
               onClick={(e) => {
+                if (isMobile && activePhoto?.id === p.id && selected.has(p.id)) { goModule("develop"); return; }
                 setActiveId(p.id);
                 if (e.metaKey || e.ctrlKey) toggleSelect(p.id);
                 else setSelected(new Set([p.id]));
@@ -2012,10 +2013,12 @@ export default function Page() {
   };
 
   const panelStyle = (side: "left" | "right"): React.CSSProperties => isMobile ? {
-    position: "fixed", top: 0, bottom: 0, [side]: 0, width: "min(320px, 88vw)", zIndex: 55,
-    overflow: "auto", padding: "16px 14px 30px",
+    position: "fixed", left: 0, right: 0, bottom: 0, top: "auto", width: "100%",
+    maxHeight: "86dvh", zIndex: 56, overflow: "auto",
+    padding: "10px 16px calc(26px + env(safe-area-inset-bottom))",
     background: side === "left" ? "#212121" : "#232323",
-    boxShadow: "0 0 60px rgba(0,0,0,.55)",
+    borderTop: "1px solid #4d4d4d", borderRadius: "22px 22px 0 0",
+    boxShadow: "0 -18px 50px rgba(0,0,0,.6)",
   } as React.CSSProperties : {
     overflow: "auto", minHeight: 0, padding: "16px 14px 30px",
     background: side === "left" ? "#212121" : "#232323",
@@ -2024,34 +2027,34 @@ export default function Page() {
   };
 
   return (
-    <div className="shell" style={{ height: "100dvh", overflow: "hidden" }}>
+    <div className={`shell ${isMobile ? "is-mobile" : ""}`} style={{ height: "100dvh", overflow: "hidden" }}>
       {/* module bar: identity plate left, modules right (Classic arrangement) */}
       <header className="topbar" style={{ flex: "none", padding: "10px 16px" }}>
         <div className="brand"><div className="brand-mark"><span /></div>
           <div><h1 style={{ fontSize: 19 }}>Sabrina</h1><small>Private library</small></div></div>
         {isMobile && <>
-          <button className="icon-btn" onClick={() => { setLeftOpen(!leftOpen); setRightOpen(false); }}>
-            <I d={icon.panel} size={14} /> Panels</button>
-          {module !== "develop" && <button className="icon-btn" onClick={() => { setRightOpen(!rightOpen); setLeftOpen(false); }}>
-            <I d={icon.sliders} size={14} /> Adjust</button>}
+          <button className="icon-btn top-icon" aria-label="Panels" onClick={() => { setLeftOpen(!leftOpen); setRightOpen(false); }}>
+            <I d={icon.panel} size={16} /><span className="btn-label">Panels</span></button>
+          {module !== "develop" && <button className="icon-btn top-icon" aria-label="Adjust" onClick={() => { setRightOpen(!rightOpen); setLeftOpen(false); }}>
+            <I d={icon.sliders} size={16} /><span className="btn-label">Adjust</span></button>}
         </>}
         <div className="top-actions" style={{ marginLeft: "auto" }}>
-          <span className={`chip ${mode === "cloud" ? "cloud" : ""}`}
+          <span className={`chip save-chip ${mode === "cloud" ? "cloud" : ""}`}
             title={mode === "cloud" ? "Photos are stored privately and sync to your library." : "Photos are saved only in this browser on this device."}>
             <span className="dot" />{!online ? "Offline" : mode === "cloud" ? (saveState || "Private library") : "On this device only"}
           </span>
           {clipboard.length > 0 && (
-            <button className="icon-btn" onClick={() => duplicateInto(clipboard, activeCollection?.id || null)}>
-              <I d={icon.paste} size={14} /> Paste {clipboard.length}</button>
+            <button className="icon-btn top-icon" aria-label={`Paste ${clipboard.length}`} onClick={() => duplicateInto(clipboard, activeCollection?.id || null)}>
+              <I d={icon.paste} size={14} /><span className="btn-label">Paste {clipboard.length}</span></button>
           )}
-          <button className="btn small" onClick={() => fileRef.current?.click()} disabled={Boolean(busy)}>
-            <I d={icon.upload} size={14} /> {busy || "Import"}</button>
-          <button className="icon-btn" onClick={lock}><I d={icon.lock} size={14} /> Lock</button>
+          <button className="btn small import-btn" onClick={() => fileRef.current?.click()} disabled={Boolean(busy)}>
+            <I d={icon.upload} size={15} /><span className="btn-label">{busy || "Import"}</span></button>
+          <button className="icon-btn top-icon" aria-label="Lock" onClick={lock}><I d={icon.lock} size={15} /><span className="btn-label">Lock</span></button>
         </div>
-        <nav className="module-picker" aria-label="Module" style={{ margin: 0, order: isMobile ? 5 : undefined, flexWrap: "wrap" }}>
+        <nav className="module-picker" aria-label="Module" style={{ margin: 0 }}>
           {MODULES.map((m) => (
             <button key={m.id} className={module === m.id ? "on" : ""} aria-current={module === m.id}
-              style={{ padding: isMobile ? "6px 10px" : "7px 14px" }}
+              style={isMobile ? undefined : { padding: "7px 14px" }}
               onClick={() => goModule(m.id)}>{m.label}</button>
           ))}
         </nav>
@@ -2064,6 +2067,10 @@ export default function Page() {
           onChange={(e) => { if (e.target.files?.[0]) importCatalog(e.target.files[0]); e.target.value = ""; }} />
       </header>
 
+      {isMobile && (leftOpen || rightOpen) && (
+        <div className="sheet-scrim" aria-hidden="true"
+          onClick={() => { setLeftOpen(false); setRightOpen(false); }} />
+      )}
       {/* middle: left panel / centre / right panel */}
       {module === "develop" && activePhoto ? (
         <div style={{ flex: 1, minHeight: 0, display: "flex" }}>
@@ -2096,10 +2103,11 @@ export default function Page() {
         <div style={{ flex: 1, minHeight: 0, display: "grid",
           gridTemplateColumns: isMobile ? "1fr" : "248px minmax(0,1fr) 312px" }}>
           {(!isMobile || leftOpen) && (
-            <aside className="sidebar" style={{ ...panelStyle("left"), position: isMobile ? "fixed" : "static", maxHeight: "none" }}
+            <aside className="sidebar" style={{ ...panelStyle("left"), position: isMobile ? "fixed" : "static", maxHeight: isMobile ? "86dvh" : "none" }}
               aria-label={`${module} panels`}>
-              {isMobile && <button className="icon-btn" style={{ marginBottom: 10 }}
-                onClick={() => setLeftOpen(false)}><I d={icon.x} size={14} /> Close panels</button>}
+              {isMobile && <><span className="sheet-grab" aria-hidden="true" />
+                <button className="icon-btn sheet-close" onClick={() => setLeftOpen(false)}>
+                  <I d={icon.x} size={15} /> Close panels</button></>}
               {leftPanel()}
             </aside>
           )}
@@ -2115,8 +2123,9 @@ export default function Page() {
               </div></main>}
           {(!isMobile || rightOpen) && (
             <aside style={panelStyle("right")} aria-label={`${module} adjustments`}>
-              {isMobile && <button className="icon-btn" style={{ marginBottom: 10 }}
-                onClick={() => setRightOpen(false)}><I d={icon.x} size={14} /> Close</button>}
+              {isMobile && <><span className="sheet-grab" aria-hidden="true" />
+                <button className="icon-btn sheet-close" onClick={() => setRightOpen(false)}>
+                  <I d={icon.x} size={15} /> Close</button></>}
               {moduleRight()}
             </aside>
           )}
@@ -2124,8 +2133,8 @@ export default function Page() {
       )}
 
       {/* filter bar + filmstrip, present in every module */}
-      <div style={{ flex: "none", background: "#1E1E1E", borderTop: "1px solid var(--line)", padding: "8px 14px 10px" }}>
-        <div className="filters" style={{ margin: 0, gap: 7 }}>
+      <div className="bottom-dock" style={{ flex: "none", background: "#1E1E1E", borderTop: "1px solid var(--line)", padding: "8px 14px 10px" }}>
+        <div className="filters dock-filters" style={{ margin: 0, gap: 7 }}>
           {(["all", "pick", "reject", "none"] as const).map((f) => (
             <button key={f} className={`filter-btn ${flagFilter === f ? "on" : ""}`} onClick={() => setFlagFilter(f)}>
               {f === "all" ? "Every flag" : f === "pick" ? "Picks" : f === "reject" ? "Rejected" : "Unflagged"}</button>
@@ -2145,7 +2154,7 @@ export default function Page() {
               onClick={() => setSelected(selected.size === visible.length ? new Set() : new Set(visible.map((p) => p.id)))}>
               {selected.size === visible.length ? "Clear selection" : "Select all"}</button>
           )}
-          <span className="hint-text" style={{ marginLeft: "auto" }}>
+          <span className="hint-text dock-count" style={{ marginLeft: "auto" }}>
             {visible.length} shown{selectedIds.length ? ` · ${selectedIds.length} selected` : ""}
             {activePhoto ? ` · ${activePhoto.name}` : ""}</span>
         </div>
@@ -2169,7 +2178,7 @@ export default function Page() {
       </div>
 
       {selectedIds.length > 0 && module === "library" && (
-        <div className="bulk-bar" style={{ bottom: 158 }}>
+        <div className="bulk-bar">
           <span className="n">{selectedIds.length} selected</span>
           <button onClick={() => { setClipboard(selectedIds); say(`${selectedIds.length} copied. Open a collection and paste to place copies there.`); }}>
             <I d={icon.copy} size={14} /> Copy</button>
@@ -2246,7 +2255,7 @@ export default function Page() {
           </div>
         </div>
       )}
-      {toast && <div className="toast" role="status" style={{ bottom: 170 }}>{toast}</div>}
+      {toast && <div className="toast" role="status">{toast}</div>}
     </div>
   );
 }
@@ -2441,7 +2450,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
       <main className="develop-center">
         <div className="editor-head">
           <h3>{photo.name}</h3>
-          <button className="icon-btn" onClick={() => onCopySettings(e)}><I d={icon.copy} size={14} /> Copy settings</button>
+          <button className="icon-btn copy-settings-btn" aria-label="Copy settings" onClick={() => onCopySettings(e)}><I d={icon.copy} size={14} /><span className="btn-label">Copy settings</span></button>
           <button className="icon-btn" disabled={!settingsClipboard} onClick={() => {
             if (!settingsClipboard) return;
             onPatch({ edits: normalizeEdits({ ...settingsClipboard, focalX: e.focalX, focalY: e.focalY, cropRect: e.cropRect, masks: e.masks, heals: e.heals, redeye: e.redeye }) });
@@ -2450,7 +2459,9 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           <button className="icon-btn" onClick={onClose}><I d={icon.x} size={15} /> Library</button>
         </div>
         <div className="develop-canvas">
-        <div ref={previewRef} className={`preview tool-${tool}`} style={{ aspectRatio: String(tool === "crop" ? ratio : previewAspect) }}
+        <div ref={previewRef} className={`preview tool-${tool}`}
+          style={{ aspectRatio: String(tool === "crop" ? ratio : previewAspect),
+            ["--ar" as any]: String(tool === "crop" ? ratio : previewAspect) }}
           onPointerDown={(ev) => { ev.currentTarget.setPointerCapture(ev.pointerId); onPreviewPointer(ev, true); }}
           onPointerMove={(ev) => { if (ev.buttons) onPreviewPointer(ev, false); }}>
           <img src={photo.src} alt={photo.name} draggable={false}
@@ -2526,7 +2537,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             {slider("Spot size", healSize, 1, 15, 0.5, (v) => v + "%", setHealSize)}
           </>
         )}
-        <div className="chip-row" style={{ marginTop: 10 }}>
+        <div className="chip-row reset-row" style={{ marginTop: 10 }}>
           <button className="aspect-btn" onClick={() => { onPatch({ edits: defaultEdits() }); setActiveMaskId(null); setActiveHealId(null); say("All edits reset, including masks, healing, lens and grading."); }}>Reset all edits</button>
         </div>
 

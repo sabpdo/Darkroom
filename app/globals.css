@@ -805,3 +805,155 @@ button,input,select,textarea{max-width:100%;min-width:0}
   .filmstrip .film-thumb{width:58px;height:44px}
   .history-item,.snapshot-item{padding:7px}
 }
+
+/* =====================================================================
+   Mobile redesign (Dec 27, 2026): photo-first phone layout.
+   Slim one-row top bar, modules as a bottom tab bar, one-line
+   scrolling filter row, slim filmstrip, panels as bottom sheets,
+   Develop = photo on top, adjustments sheet below. Desktop untouched.
+   ===================================================================== */
+.sheet-scrim{position:fixed;inset:0;background:rgba(8,8,8,.55);z-index:54}
+.sheet-grab{display:block;width:44px;height:5px;border-radius:99px;background:#5a5a5a;margin:2px auto 12px}
+.sheet-close{margin-bottom:12px;min-height:40px}
+.bulk-bar{bottom:158px}
+.toast{bottom:170px}
+
+@media (max-width:900px){
+  :root{--tabbar-h:calc(58px + env(safe-area-inset-bottom))}
+
+  /* slim one-row top bar */
+  .shell .topbar{flex-wrap:nowrap;gap:8px;padding:8px 12px;min-height:54px}
+  .shell .brand{gap:8px}
+  .shell .brand-mark{width:30px;height:30px}
+  .shell .brand h1{font-size:17px}
+  .shell .brand small{display:none}
+  .shell .top-actions{margin-left:auto;flex-wrap:nowrap;gap:7px}
+  .shell .save-chip{display:none}
+  .shell .top-icon{width:40px;height:40px;padding:0;justify-content:center;border-radius:50%}
+  .shell .top-icon .btn-label{display:none}
+  .shell .import-btn{height:40px;padding:0 15px}
+
+  /* modules become a bottom tab bar */
+  .shell .module-picker{position:fixed;left:0;right:0;bottom:0;z-index:45;
+    display:grid;grid-template-columns:repeat(6,1fr);gap:0;margin:0;padding:6px 6px calc(6px + env(safe-area-inset-bottom));
+    background:rgba(24,24,24,.97);border:none;border-top:1px solid var(--line);border-radius:0;overflow:visible}
+  .shell .module-picker button{padding:9px 2px;font-size:11.5px;border-radius:10px;min-height:44px}
+
+  /* bottom dock: one scrolling filter line + slim filmstrip, above tab bar */
+  .shell .bottom-dock{padding:7px 10px 8px!important;margin-bottom:var(--tabbar-h)}
+  .shell .dock-filters{flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;
+    scrollbar-width:none;-webkit-overflow-scrolling:touch;padding-bottom:2px}
+  .shell .dock-filters::-webkit-scrollbar{display:none}
+  .shell .dock-filters>*{flex:none}
+  .shell .dock-filters .filter-btn{min-height:36px;padding:7px 13px}
+  .shell .dock-filters .select-wrap select{min-height:36px;font-size:13px}
+  .shell .dock-filters .search input{width:132px!important;min-height:36px;font-size:16px}
+  .shell .dock-count{display:none}
+  .shell .filmstrip{padding:7px 0 0!important;gap:6px}
+  .shell .filmstrip .film-thumb{width:56px;height:42px;border-radius:7px}
+
+  /* library centre: title compact, photos are the hero */
+  .shell .main{padding:14px 12px 20px}
+  .shell .main-head{gap:8px;margin-bottom:2px}
+  .shell .main-head h2{font-size:25px}
+  .shell .main-head .sub{font-size:12.5px;padding-bottom:3px;white-space:nowrap;
+    overflow:hidden;text-overflow:ellipsis;max-width:100%}
+  .shell .dropzone{padding:11px 14px;font-size:12.5px;margin-bottom:12px;border-radius:14px}
+  .shell .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .shell .card{padding:6px 6px 8px;border-radius:14px}
+  .shell .card-meta{padding:8px 2px 0}
+  .shell .card-name{font-size:13px}
+  .shell .select-dot{width:30px;height:30px}
+  .shell .empty{padding:38px 18px}
+  .shell .panel-box{margin-bottom:12px;border-radius:14px}
+
+  /* panels as bottom sheets */
+  .shell .sidebar{border-right:none}
+  .shell .side-item{min-height:44px;font-size:14.5px}
+  .shell .side-label{margin:18px 4px 8px}
+
+  /* develop: photo first, adjustments below */
+  .shell .develop{grid-template-rows:auto minmax(0,1fr);grid-template-columns:1fr}
+  .shell .develop-left{display:none}
+  .shell .develop-center{padding:10px 12px 4px;min-height:0}
+  .shell .editor-head{gap:8px;margin-bottom:8px;flex-wrap:nowrap}
+  .shell .editor-head h3{font-size:19px}
+  .shell .editor-head .icon-btn{min-height:38px;padding:8px 12px;flex:none}
+  .shell .develop-canvas{overflow:hidden;justify-content:flex-start;padding:0}
+  .shell .develop-canvas .preview{width:min(100%,calc(40dvh * var(--ar,1.5)));
+    max-height:40dvh;margin:0 auto;border-radius:14px}
+  .shell .preview-hint{font-size:11.5px;margin:7px 2px 0;line-height:1.45;
+    display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .shell .develop-right{border-left:none;border-top:1px solid #4d4d4d;
+    border-radius:20px 20px 0 0;box-shadow:0 -14px 38px rgba(0,0,0,.5);
+    padding:12px 16px calc(30px + env(safe-area-inset-bottom));overflow-y:auto}
+  .shell .develop-right::before{content:"";display:block;width:44px;height:5px;
+    border-radius:99px;background:#5a5a5a;margin:0 auto 12px}
+  .shell .histogram{padding:8px}
+  .shell .tool-strip{gap:5px;margin:12px 0 4px}
+  .shell .tool-btn{min-height:52px;border-radius:12px}
+  .shell .tool-btn span{font-size:10px}
+
+  /* sliders and controls: real touch targets */
+  .shell .slider-row{grid-template-columns:84px minmax(0,1fr) 40px;gap:10px;margin-bottom:4px}
+  .shell .slider-row label{font-size:13px}
+  .shell input[type=range]{height:38px}
+  .shell input[type=range]::-webkit-slider-thumb{width:27px;height:27px;margin-top:-11.5px}
+  .shell input[type=range]::-moz-range-thumb{width:23px;height:23px}
+  .shell .aspect-btn,.shell .flag-btn{min-height:40px;padding:9px 15px}
+  .shell .check-row{min-height:46px}
+  .shell .dev-section-toggle{padding:13px 2px;font-size:13.5px}
+  .shell .compact-btn{min-height:40px}
+  .shell .tree-item,.shell .history-item,.shell .snapshot-item{min-height:42px}
+  .shell input[type=text],.shell input[type=password],.shell input:not([type]),
+  .shell textarea,.shell .text-input,.shell .compact-input{font-size:16px}
+  .shell .wheels{gap:8px}
+
+  /* floating bars sit above the tab bar */
+  .shell .bulk-bar{bottom:calc(var(--tabbar-h) + 118px);border-radius:20px;
+    padding:10px 12px;max-height:38dvh;overflow-y:auto}
+  .shell .bulk-bar button,.shell .bulk-bar select{min-height:38px}
+  .shell .toast{bottom:calc(var(--tabbar-h) + 126px)}
+
+  /* login */
+  .login-wrap{padding:18px 14px calc(18px + env(safe-area-inset-bottom))}
+  .login-card{padding:34px 24px 28px;border-radius:22px}
+  .login-card h1{font-size:30px}
+  .field input{font-size:16px;padding:14px}
+  .login-card .btn{min-height:50px;font-size:15px}
+}
+@media (max-width:420px){
+  .shell .brand h1{font-size:16px}
+  .shell .import-btn{padding:0 12px}
+  .shell .module-picker button{font-size:10.5px;padding:9px 1px}
+  .shell .grid{gap:8px}
+  .shell .slider-row{grid-template-columns:76px minmax(0,1fr) 36px;gap:8px}
+  .shell .develop-canvas .preview{width:min(100%,calc(38dvh * var(--ar,1.5)));max-height:38dvh}
+  .shell .editor-head .icon-btn{padding:8px 10px;font-size:12.5px}
+}
+@media (max-width:900px){
+  .shell .topbar{backdrop-filter:none;-webkit-backdrop-filter:none;background:#1e1e1e}
+  .shell .editor-head .copy-settings-btn .btn-label{display:none}
+  .shell .editor-head .copy-settings-btn{width:38px;padding:0;justify-content:center}
+  .shell .develop-canvas .preview{width:min(100%,calc(36dvh * var(--ar,1.5)));max-height:36dvh}
+}
+@media (max-width:420px){
+  .shell .develop-canvas .preview{width:min(100%,calc(34dvh * var(--ar,1.5)));max-height:34dvh}
+}
+@media (max-width:900px){
+  .shell .develop-right{display:flex;flex-direction:column}
+  .shell .develop-right::before{order:-2;flex:none}
+  .shell .develop-right .tool-strip{order:-1;flex:none;margin:0 0 10px}
+  .shell .histogram canvas{height:82px;object-fit:cover}
+  .shell .histogram-meta{font-size:10.5px;margin-top:5px}
+  .shell .develop-canvas .reset-row{display:none}
+  .shell .preview-hint{-webkit-line-clamp:1}
+}
+@media (max-width:900px){
+  .shell .sidebar{flex-direction:column;flex-wrap:nowrap;align-items:stretch}
+  .shell .sidebar .side-label{width:auto}
+  .shell .sidebar .side-item{width:100%;background:transparent;border:1px solid transparent;border-radius:12px;color:var(--cream)}
+  .shell .sidebar .side-item.active{background:#333;border-color:var(--line)}
+  .shell .sidebar .side-item .count{margin-left:auto}
+  .shell .sidebar .new-collection{flex:none;min-width:0}
+}
