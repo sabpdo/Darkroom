@@ -220,7 +220,7 @@ const STATUS_LABEL: Record<QueueItem["status"], string> = {
 export function PublishQueuePanel({ candidates, candidateLabel, queue, publishInfo, mode, busy, photos,
   coverFor, onSaveCover, onQueue, onProcess, onSyncCover, onRemove, onClearPublished, say, compact }: {
   candidates: Photo[]; candidateLabel: string; queue: QueueItem[];
-  publishInfo: { configured: boolean; sections: Section[]; reason?: string } | null;
+  publishInfo: { configured: boolean; sections: Section[]; reason?: string; portfolio?: { total: number; pool: number; hidden: number } } | null;
   mode: "device" | "cloud"; busy: string; photos: Photo[];
   coverFor: (t: "collection" | "section", id: string, name: string) => CoverCrop | null;
   onSaveCover: (c: CoverCrop) => void;
@@ -236,7 +236,7 @@ export function PublishQueuePanel({ candidates, candidateLabel, queue, publishIn
   const sections = publishInfo?.sections || [];
   const configured = Boolean(publishInfo?.configured);
   useEffect(() => { if (!sectionId && sections[0]) setSectionId(sections[0].id); }, [sections, sectionId]);
-  const chosen = sections.find((s) => s.id === sectionId) || null;
+  const chosen = sectionId === "pool" ? { id: "pool", title: "Pool (private)" } : sections.find((s) => s.id === sectionId) || null;
   const targetTitle = configured ? (chosen?.title || "") : sectionName.trim();
   const waiting = queue.filter((q) => q.status !== "published").length;
   const coverTargetId = configured ? (chosen?.id || "") : "";
@@ -273,9 +273,12 @@ export function PublishQueuePanel({ candidates, candidateLabel, queue, publishIn
                         ? " The portfolio database could not be reached just now — this panel rechecks when you come back to the tab."
                         : ""}`}
           </p>
+          {publishInfo?.portfolio && <p className="hint-text">Portfolio: {publishInfo.portfolio.total} photos · {publishInfo.portfolio.pool} in pool · {publishInfo.portfolio.hidden} hidden.{" "}
+            <a href="https://sabrina-photography.vercel.app/admin" target="_blank" rel="noreferrer">Open portfolio admin</a></p>}
           <div className="row wrap">
             {configured ? (
               <div className="select-wrap grow"><select value={sectionId} onChange={(e) => setSectionId(e.target.value)} aria-label="Portfolio section">
+                <option value="pool">Pool (private, unassigned)</option>
                 {sections.map((s) => <option key={s.id} value={s.id}>{s.title}</option>)}
               </select></div>
             ) : (

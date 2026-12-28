@@ -362,11 +362,15 @@ export default function Page() {
   const [fileOver, setFileOver] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [busy, setBusy] = useState("");
+  const [importPreview, setImportPreview] = useState<{ file: File; url: string; checked: boolean; dup: boolean }[] | null>(null);
+  const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
+  const importCancel = useRef(false);
+  const [importScroll, setImportScroll] = useState(0);
   const [settingsClipboard, setSettingsClipboard] = useState<Edits | null>(null);
-  const [publishInfo, setPublishInfo] = useState<{ configured: boolean; sections: PortfolioSection[]; reason?: string } | null>(null);
+  const [publishInfo, setPublishInfo] = useState<{ configured: boolean; sections: PortfolioSection[]; reason?: string; portfolio?: { total: number; pool: number; hidden: number } } | null>(null);
   const [isMobile, setIsMobile] = useState(false);
   const [leftOpen, setLeftOpen] = useState(false);
-  const [layout, setLayout] = useState({ leftW: 232, rightW: 324, filmH: 58, leftHide: false, rightHide: false, barsHide: false });
+  const [layout, setLayout] = useState({ leftW: 240, rightW: 320, filmH: 96, leftHide: false, rightHide: false, barsHide: false, filmHide: false });
   useEffect(() => { try { const raw = localStorage.getItem("lr-layout-v1"); if (raw) setLayout((l) => ({ ...l, ...JSON.parse(raw) })); } catch {} }, []);
   useEffect(() => { try { localStorage.setItem("lr-layout-v1", JSON.stringify(layout)); } catch {} }, [layout]);
   const [themePref, setThemePref] = useState<ThemePref>("dark");
@@ -708,6 +712,20 @@ export default function Page() {
     setConfirmDelete(null); say(ids.length === 1 ? "Photo deleted." : `${ids.length} photos deleted.`);
   };
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Delete" && e.key !== "Backspace") return;
+      const t = e.target as HTMLElement;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+      const ids = selectedIds.length ? selectedIds : activePhoto ? [activePhoto.id] : [];
+      if (!ids.length) return;
+      e.preventDefault();
+      if (confirmDelete === "keyboard") deletePhotos(ids);
+      else { setConfirmDelete("keyboard"); say(`Press Delete again to delete ${ids.length} photo${ids.length===1?"":"s"}.`); }
+    };
+    window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey);
+  });
+
   const createCollection = () => {
     const name = newName.trim(); if (!name) return;
     const c: Collection = { id: uid(), name, sort: Math.max(0, ...collections.map((x) => x.sort)) + 10 };
@@ -738,19 +756,33 @@ export default function Page() {
   };
 
   /* ---------- import (images + RAW, EXIF/GPS, folders) ---------- */
-  const addFiles = async (files: FileList | File[], folderName?: string) => {
+  const addFiles = async (files: FileList | File[], folderName?: string, direct = false) => {
     const incoming = [...files].filter((f) => f.type.startsWith("image/") || isRaw(f.name));
-    if (!incoming.length) { say("Choose image or RAW files (.dng, .cr3, .nef, .arw) to add."); return; }
+    if (!incoming.length) { say("Choose image files to add."); return; }
+    if (!direct && incoming.length > 3) {
+      const existing = new Set(lib.photos.map((p: any) => `${p.fileName || p.name}`.toLowerCase()));
+      const seen = new Set<string>();
+      setImportScroll(0);
+      setImportPreview(incoming.map((file) => {
+        const key = `${file.name}:${file.size}`.toLowerCase();
+        const dup = existing.has(file.name.toLowerCase()) || seen.has(key); seen.add(key);
+        return { file, url: file.type.startsWith("image/") ? URL.createObjectURL(file) : "", checked: !dup, dup };
+      }));
+      return;
+    }
+    importCancel.current = false;
+    setImportProgress({ done: 0, total: incoming.length });
     setBusy(`Importing ${incoming.length} photo${incoming.length === 1 ? "" : "s"}…`);
     const added: Photo[] = []; let rawNotes = 0;
     let base = Math.max(0, ...lib.photos.map((p) => p.sort));
     let memberBase = activeCollection
       ? Math.max(0, ...lib.photos.flatMap((p) => p.memberships.filter((m) => m.collectionId === activeCollection.id).map((m) => m.sort))) : 0;
-    for (const file of incoming) {
+    let importDone = 0;
+    const processOne = async (file: File, idx: number) => {
       try {
         const rel = (file as any).webkitRelativePath as string | undefined;
         const folder = folderName || (rel ? rel.split("/").slice(0, -1).join("/") : undefined);
-        const buffer = await file.arrayBuffer().catch(() => null);
+        const buffer = isRaw(file.name) ? await file.arrayBuffer().catch(() => null) : null;
         const auditExif = buffer ? await auditCall(["parseExif"], buffer) : undefined;
         const localExif = auditExif ? null : await readExif(file);
         const exifData: any = auditExif || localExif;
@@ -785,18 +817,26 @@ export default function Page() {
           });
         }
         let dims: any = {};
-        try { const img = await loadImage(src); dims = { width: img.naturalWidth, height: img.naturalHeight }; } catch { /* placeholder */ }
+        if (incoming.length <= 20) { try { const img = await loadImage(src); dims = { width: img.naturalWidth, height: img.naturalHeight }; } catch { /* placeholder */ } }
         added.push({
           id: uid(), name: file.name.replace(/\.[^.]+$/, ""), caption: "", src, pathname,
-          rating: 0, flag: "none", edits: defaultEdits(), sort: base += 10,
+          rating: 0, flag: "none", edits: defaultEdits(), sort: base + (idx + 1) * 10,
           createdAt: file.lastModified || Date.now(),
-          memberships: activeCollection ? [{ collectionId: activeCollection.id, sort: memberBase += 10 }] : [],
+          memberships: activeCollection ? [{ collectionId: activeCollection.id, sort: memberBase + (idx + 1) * 10 }] : [],
           ...( { folder, exif: exifRecord, gps, raw: rawInfo,
             keywords: [], faceTags: [], comments: [], snapshots: [], history: [],
             fileName: file.name, ...dims } as any),
         } as Photo);
       } catch (err: any) { say(err?.message || "One photo could not be added."); }
-    }
+      importDone++; setImportProgress({ done: importDone, total: incoming.length });
+    };
+    let nextIdx = 0;
+    await Promise.all(Array.from({ length: Math.min(6, incoming.length) }, async () => {
+      while (!importCancel.current && nextIdx < incoming.length) {
+        const i = nextIdx++; await processOne(incoming[i], i);
+      }
+    }));
+    added.sort((a, b) => a.sort - b.sort);
     if (added.length) {
       setLib((l) => ({ ...l, photos: [...l.photos, ...added] }));
       setActiveId(added[0].id);
@@ -804,7 +844,7 @@ export default function Page() {
         ? `Imported ${added.length}. ${rawNotes} RAW file${rawNotes === 1 ? "" : "s"} had no readable embedded preview in this browser, so a labelled placeholder stands in — the RAW file itself was not developed.`
         : activeCollection ? `Added to ${activeCollection.name}.` : "Added to your Unassigned pool.");
     }
-    setBusy("");
+    setBusy(""); setImportProgress(null);
   };
 
   /* watched folder via File System Access (Chromium); polls for new files */
@@ -832,7 +872,7 @@ export default function Page() {
           const key = `${entry.name}:${file.size}:${file.lastModified}`;
           if (!watchSeen.current.has(key)) { watchSeen.current.add(key); fresh.push(file); }
         }
-        if (alive && fresh.length) addFiles(fresh, watchName);
+        if (alive && fresh.length) addFiles(fresh, watchName, true);
       } catch { if (alive) { setWatchName(""); say("Watched-folder access ended (permission or folder moved). Pick the folder again to resume."); } }
     };
     poll();
@@ -1022,7 +1062,8 @@ export default function Page() {
     let done = 0, failed = 0;
     for (const item of pending) {
       const photo = lib.photos.find((ph) => ph.id === item.photoId);
-      const section = publishInfo.sections.find((sec) => sec.id === item.sectionId)
+      const section = item.sectionId === "pool" ? { id: "pool", title: "Pool (private)" }
+        : publishInfo.sections.find((sec) => sec.id === item.sectionId)
         || publishInfo.sections.find((sec) => sec.title.toLowerCase() === item.sectionTitle.toLowerCase());
       if (!photo) { setQueueItem(item.id, { status: "failed", message: "This photo is no longer in your library." }); failed++; continue; }
       if (!section) { setQueueItem(item.id, { status: "waiting-setup", message: `No portfolio section called “${item.sectionTitle}” yet.` }); failed++; continue; }
@@ -1325,14 +1366,13 @@ export default function Page() {
     <>
       <div className="side-label"><span>Import</span></div>
       <button className="side-item" onClick={() => fileRef.current?.click()} disabled={Boolean(busy)}>
-        <I d={icon.upload} size={15} /><span className="grow">{busy || "Import photos / RAW"}</span></button>
+        <I d={icon.upload} size={15} /><span className="grow">{busy || "Import photos"}</span></button>
       <button className="side-item" onClick={() => cameraRef.current?.click()}>
         <I d={icon.camera} size={15} /><span className="grow">Camera capture</span></button>
       <button className="side-item" onClick={watchFolder}>
         <I d={icon.folder} size={15} /><span className="grow">{watchName ? `Watching: ${watchName}` : "Watch a folder…"}</span></button>
       {watchName && <button className="side-item" onClick={() => { watchHandle.current = null; setWatchName(""); say("Stopped watching that folder."); }}>
         <I d={icon.x} size={15} /><span className="grow">Stop watching</span></button>}
-      <p className="side-note">RAW (.dng .cr3 .nef .arw) imports use the embedded preview when the browser can read one; the RAW data itself is not developed here. Tethered capture is not available in a browser — shoot to a watched folder instead and new frames import automatically.</p>
       <div className="side-label"><span>Catalog</span></div>
       <button className="side-item" onClick={exportCatalog}>
         <I d={icon.download} size={15} /><span className="grow">Back up catalog (JSON)</span></button>
@@ -1849,6 +1889,11 @@ export default function Page() {
                   <button aria-label={`${p.flag === "pick" ? "Unpick" : "Pick"} ${p.name}`} title="Pick (P)"
                     onClick={(e) => { e.stopPropagation(); patchPhoto(p.id, { flag: p.flag === "pick" ? "none" : "pick" }); }}>
                     <I d={icon.flag} size={14} /></button>
+                  <button aria-label={`Delete ${p.name}`} title={confirmDelete===p.id?"Click again to delete":"Delete"}
+                    className={confirmDelete===p.id?"confirm-delete":""}
+                    onClick={(e) => { e.stopPropagation(); if (confirmDelete===p.id) deletePhotos([p.id]);
+                      else { setConfirmDelete(p.id); say(`Click the bin again to delete “${p.name}”.`); } }}>
+                    <I d={icon.trash} size={14} /></button>
                 </span>
                 <button className={`select-dot ${selected.has(p.id) ? "on" : ""}`} aria-label={selected.has(p.id) ? "Deselect photo" : "Select photo"}
                   onClick={(e) => { e.stopPropagation(); setActiveId(p.id); toggleSelect(p.id); }}>
@@ -2155,13 +2200,15 @@ export default function Page() {
       {/* module bar: identity plate left, modules right (Classic arrangement) */}
       {!layout.barsHide && (<header className="topbar lr-topbar" style={{ flex: "none", padding: "6px 14px" }}>
         <div className="brand"><div className="brand-mark"><LogoMark size={34} /></div>
-          <div><h1 style={{ fontSize: 19 }}>Sabrina</h1><small>Private library</small></div></div>
+          <div><h1 style={{ fontSize: 13 }}>Sabrina</h1></div></div>
         {isMobile && <>
           <button className="icon-btn top-icon" aria-label="Panels" onClick={() => { setLeftOpen(!leftOpen); setRightOpen(false); }}>
             <I d={icon.panel} size={16} /><span className="btn-label">Panels</span></button>
           {module !== "develop" && <button className="icon-btn top-icon" aria-label="Adjust" onClick={() => { setRightOpen(!rightOpen); setLeftOpen(false); }}>
             <I d={icon.sliders} size={16} /><span className="btn-label">Adjust</span></button>}
         </>}
+        {!isMobile && <div className="search top-search"><I d={icon.search} size={16} />
+          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search" aria-label="Search photos" /></div>}
         <div className="top-actions" style={{ marginLeft: "auto" }}>
           <span className={`chip save-chip ${mode === "cloud" ? "cloud" : ""}`}
             title={mode === "cloud" ? "Photos are stored privately and sync to your library." : "Photos are saved only in this browser on this device."}>
@@ -2171,20 +2218,29 @@ export default function Page() {
             <button className="icon-btn top-icon" aria-label={`Paste ${clipboard.length}`} onClick={() => duplicateInto(clipboard, activeCollection?.id || null)}>
               <I d={icon.paste} size={14} /><span className="btn-label">Paste {clipboard.length}</span></button>
           )}
-          <button className="btn small import-btn" onClick={() => fileRef.current?.click()} disabled={Boolean(busy)}>
-            <I d={icon.upload} size={15} /><span className="btn-label">{busy || "Import"}</span></button>
+          <button className="btn small import-btn" onClick={() => fileRef.current?.click()} disabled={Boolean(busy)} title="Import (I)">
+            <I d={icon.upload} size={16} /><span className="btn-label">{busy || "Import"}</span></button>
+          <button className="icon-btn top-icon" onClick={() => setExportOpen(true)} disabled={!lib.photos.length} title="Export (Ctrl/Cmd+E)" aria-label="Export">
+            <I d={icon.download} size={16} /><span className="btn-label">Export</span></button>
           {!isMobile && <button className="icon-btn top-icon" aria-label="Reset layout" title="Reset panel sizes (Tab hides panels, T hides bars)"
-            onClick={() => setLayout({ leftW: 232, rightW: 324, filmH: 58, leftHide: false, rightHide: false, barsHide: false })}>
+            onClick={() => setLayout({ leftW: 240, rightW: 320, filmH: 96, leftHide: false, rightHide: false, barsHide: false, filmHide: false })}>
             <I d={icon.panel} size={15} /><span className="btn-label">Layout</span></button>}
           {themeToggle}
+          <a className="icon-btn top-icon" href="https://sabrina-photography.vercel.app/admin" target="_blank" rel="noreferrer"
+            title="Photography portfolio admin" aria-label="Photography portfolio admin" style={{ textDecoration: "none" }}>
+            <I d={icon.image} size={16} /><span className="btn-label">Portfolio</span></a>
           <button className="icon-btn top-icon" aria-label="Lock" onClick={lock}><I d={icon.lock} size={15} /><span className="btn-label">Lock</span></button>
         </div>
-        <nav className="module-picker" aria-label="Module" style={{ margin: 0 }}>
-          {MODULES.map((m) => (
-            <button key={m.id} className={module === m.id ? "on" : ""} aria-current={module === m.id}
-              style={isMobile ? undefined : { padding: "7px 14px" }}
-              onClick={() => goModule(m.id)}>{m.label}</button>
+        <nav className="module-picker stage-switch" aria-label="Workspace" style={{ margin: 0 }}>
+          {([["library","Cull","G"],["develop","Edit","D"],["print","Deliver",""]] as const).map(([id,label,key]) => (
+            <button key={id} className={(id==="print" ? ["print","book","slideshow","map"].includes(module) : module===id) ? "on" : ""}
+              aria-current={module===id} title={key?`${label} (${key})`:label}
+              onClick={() => goModule(id as Module)}>{label}</button>
           ))}
+          {!isMobile && <span className="stage-secondary">
+            {([["map","Map"],["book","Book"],["slideshow","Slideshow"]] as const).map(([id,label])=>(
+              <button key={id} className={module===id?"on":""} onClick={()=>goModule(id as Module)}>{label}</button>))}
+          </span>}
         </nav>
         <input ref={fileRef} type="file" multiple hidden
           accept="image/*,.dng,.cr3,.cr2,.nef,.arw,.raf,.orf,.rw2"
@@ -2280,10 +2336,10 @@ export default function Page() {
           <div className="select-wrap"><select value={minRating} onChange={(e) => setMinRating(Number(e.target.value))} aria-label="Minimum rating">
             <option value={0}>Any rating</option><option value={1}>1 star and up</option><option value={3}>3 stars and up</option>
             <option value={4}>4 stars and up</option><option value={5}>5 stars only</option></select></div>
-          <div className="search"><I d={icon.search} size={15} />
+          {isMobile && <div className="search"><I d={icon.search} size={16} />
             <input value={query} onChange={(e) => setQuery(e.target.value)}
               placeholder="Search name, keyword, person" aria-label="Search photos"
-              style={{ width: isMobile ? 150 : 210 }} /></div>
+              style={{ width: 150 }} /></div>}
           <div className="select-wrap"><select value={sortMode} onChange={(e) => setSortMode(e.target.value as any)} aria-label="Sort photos">
             <option value="manual">My order</option><option value="newest">Newest first</option>
             <option value="name">Name</option><option value="rating">Highest rated</option></select></div>
@@ -2292,11 +2348,18 @@ export default function Page() {
               onClick={() => setSelected(selected.size === visible.length ? new Set() : new Set(visible.map((p) => p.id)))}>
               {selected.size === visible.length ? "Clear selection" : "Select all"}</button>
           )}
+          {activePhoto && <button className="filter-btn" title="Delete (Delete key, press twice)"
+              onClick={() => { const ids=selectedIds.length?selectedIds:[activePhoto.id];
+                if (confirmDelete==="dock") deletePhotos(ids);
+                else { setConfirmDelete("dock"); say(`Click Delete again to delete ${ids.length} photo${ids.length===1?"":"s"}.`); } }}>
+              <I d={icon.trash} size={14} /> {confirmDelete==="dock"?"Delete again?":"Delete"}</button>}
+          <button className="filter-btn" aria-pressed={layout.filmHide} title="Filmstrip (F)"
+              onClick={() => setLayout((l)=>({...l,filmHide:!l.filmHide}))}>{layout.filmHide?"Show filmstrip":"Hide filmstrip"}</button>
           <span className="hint-text dock-count" style={{ marginLeft: "auto" }}>
             {visible.length} shown{selectedIds.length ? ` · ${selectedIds.length} selected` : ""}
             {activePhoto ? ` · ${activePhoto.name}` : ""}</span>
         </div>
-        <div className="filmstrip" aria-label="Filmstrip" style={{ borderTop: "none", padding: "8px 0 0" }}>
+        {!layout.filmHide && <div className="filmstrip" aria-label="Filmstrip" style={{ borderTop: "none", padding: "8px 0 0" }}>
           {visible.length === 0 && <span className="hint-text" style={{ padding: "14px 2px" }}>
             Filmstrip is empty for this filter.</span>}
           {visible.map((ph) => (
@@ -2314,7 +2377,7 @@ export default function Page() {
               <span className="film-name">{ph.name}{ph.rating ? ` · ${"★".repeat(ph.rating)}` : ""}</span>
             </button>
           ))}
-        </div>
+        </div>}
       </div>)}
 
       {selectedIds.length > 0 && module === "library" && (
@@ -2350,6 +2413,55 @@ export default function Page() {
         </div>
       )}
 
+
+      {importPreview && (() => {
+        const cols = isMobile ? 3 : 6, cell = isMobile ? 112 : 148, rowH = cell + 34;
+        const rows = Math.ceil(importPreview.length / cols);
+        const startRow = Math.max(0, Math.floor(importScroll / rowH) - 2);
+        const endRow = Math.min(rows, startRow + Math.ceil(520 / rowH) + 4);
+        const checked = importPreview.filter((x) => x.checked).length;
+        const close = () => { importPreview.forEach((x) => x.url && URL.revokeObjectURL(x.url)); setImportPreview(null); };
+        return (
+        <div className="import-scrim" role="dialog" aria-label="Import photos">
+          <div className="import-dialog">
+            <div className="import-head">
+              <h3>Import {importPreview.length} photos</h3>
+              <span>{checked} selected</span>
+              <button className="filter-btn" onClick={() => setImportPreview(importPreview.map((x) => ({ ...x, checked: true })))}>Check All</button>
+              <button className="filter-btn" onClick={() => setImportPreview(importPreview.map((x) => ({ ...x, checked: false })))}>Uncheck All</button>
+              <button className="mini-btn" aria-label="Close import" onClick={close}><I d={icon.x} size={16} /></button>
+            </div>
+            <div className="import-grid" onScroll={(e) => setImportScroll((e.target as HTMLDivElement).scrollTop)}>
+              <div style={{ height: rows * rowH, position: "relative" }}>
+                {importPreview.slice(startRow * cols, endRow * cols).map((x, i) => {
+                  const idx = startRow * cols + i;
+                  return (
+                  <label key={idx} className={`import-cell ${x.checked ? "on" : ""}`}
+                    style={{ left: (idx % cols) * (100 / cols) + "%", top: Math.floor(idx / cols) * rowH, width: 100 / cols + "%", height: rowH }}>
+                    <span className="import-thumb">{x.url
+                      ? <img src={x.url} alt="" loading="lazy" decoding="async" />
+                      : <span className="import-raw">{x.file.name.split(".").pop()?.toUpperCase()}</span>}</span>
+                    <span className="import-name"><input type="checkbox" checked={x.checked}
+                      onChange={() => setImportPreview(importPreview.map((y, j) => j === idx ? { ...y, checked: !y.checked } : y))} />
+                      {x.file.name}{x.dup ? " · duplicate" : ""}</span>
+                  </label> ); })}
+              </div>
+            </div>
+            <div className="import-foot">
+              <button className="btn ghost" onClick={close}>Cancel</button>
+              <button className="btn" disabled={!checked}
+                onClick={() => { const files = importPreview.filter((x) => x.checked).map((x) => x.file); close(); addFiles(files, undefined, true); }}>
+                Import {checked} selected</button>
+            </div>
+          </div>
+        </div> ); })()}
+      {importProgress && (
+        <div className="import-progress" role="status">
+          <span>Importing {importProgress.done} / {importProgress.total}</span>
+          <span className="import-bar"><span style={{ width: (importProgress.total ? importProgress.done / importProgress.total * 100 : 0) + "%" }} /></span>
+          <button className="filter-btn" onClick={() => { importCancel.current = true; }}>Cancel</button>
+        </div>
+      )}
       {exportOpen && (
         <div style={{ position: "fixed", inset: 0, zIndex: 70, background: "rgba(10,10,10,.62)",
           display: "grid", placeItems: "center", padding: 16 }} role="dialog" aria-label="Export photos"
@@ -2428,8 +2540,8 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   onSelectPhoto, settingsClipboard, onCopySettings,
   onClose, onPatch, onToggleCollection, onCopy, onDuplicate, onExport, onDelete,
   onSavePreset, onDeletePreset, onImportPresets, onSetCollectionCover, say, leftExtra, rightExtra, layout, setLayout, dragLayout, isMobile }: {
-  layout: { leftW: number; rightW: number; filmH: number; leftHide: boolean; rightHide: boolean; barsHide: boolean };
-  setLayout: React.Dispatch<React.SetStateAction<{ leftW: number; rightW: number; filmH: number; leftHide: boolean; rightHide: boolean; barsHide: boolean }>>;
+  layout: { leftW: number; rightW: number; filmH: number; leftHide: boolean; rightHide: boolean; barsHide: boolean; filmHide: boolean };
+  setLayout: React.Dispatch<React.SetStateAction<{ leftW: number; rightW: number; filmH: number; leftHide: boolean; rightHide: boolean; barsHide: boolean; filmHide: boolean }>>;
   dragLayout: (key: "leftW" | "rightW" | "filmH", min: number, max: number, invert?: boolean) => (ev: React.PointerEvent) => void;
   isMobile: boolean;
   photo: Photo; collections: Collection[]; activeCollection: Collection | null;
@@ -2856,7 +2968,6 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         </div>
         <Section title="Light" defaultOpen={true} onReset={() => setEdit({ basic: defaultEdits().basic, exposure: 0, contrast: 0, saturation: 0 })}>
 
-        <p className="hint-text" style={{ marginTop: 0 }}>Profile: Color · White balance and tone. Canvas approximations on your JPEG/PNG, not RAW development.</p>
         {slider("Temp", e.basic.temp, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, temp: v } }))}
         {slider("Tint", e.basic.tint, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, tint: v } }))}
         {slider("Exposure", e.exposure, -100, 100, 1, signed, (v) => setEdit({ exposure: v }))}
@@ -3153,10 +3264,6 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           <button className="btn danger" onClick={() => confirming ? onDelete() : setConfirming(true)}>
             <I d={icon.trash} size={15} /> {confirming ? "Tap again to delete" : "Delete photo"}</button>
         </div>
-        <p className="hint-text" style={{ marginTop: 12 }}>Export and publish bake in the whole edit stack — crop, light,
-          masks, healing, lens and grading — as a JPEG. Honest limits: this edits the JPEG or PNG you uploaded.
-          RAW imports edit the embedded preview, not the raw sensor data, and lens/camera profiles and
-          subject masks are editable approximations, not automatic AI segmentation. Your original stays untouched either way.</p>
         <div style={{ height: 14 }} />
         {publishPanel}
 </Section>

@@ -42,7 +42,10 @@ export async function GET() {
     const s = await sql();
     await ensureCoverColumns(s);
     const rows = await s`SELECT id,title,cover_x,cover_y,cover_zoom FROM sabrina_photo_sections ORDER BY sort`;
-    return NextResponse.json({ configured: true, sections: rows.map((r: any) => ({
+    const counts = await s`SELECT count(*)::int AS total,
+      count(*) FILTER (WHERE section_id IS NULL)::int AS pool,
+      count(*) FILTER (WHERE hidden)::int AS hidden FROM sabrina_photo_photos`;
+    return NextResponse.json({ configured: true, portfolio: counts[0], sections: rows.map((r: any) => ({
       id: r.id, title: r.title,
       coverX: r.cover_x ?? 50, coverY: r.cover_y ?? 50, coverZoom: r.cover_zoom ?? 1,
     })) });
@@ -65,9 +68,14 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Choose a portfolio section and at least one photo." }, { status: 400 });
   try {
     const s = await sql();
-    const secs = await s`SELECT id FROM sabrina_photo_sections WHERE id=${sectionId}`;
-    if (!secs.length) return NextResponse.json({ error: "That portfolio section was not found." }, { status: 404 });
-    const mx = await s`SELECT COALESCE(MAX(sort),0) AS m FROM sabrina_photo_photos WHERE section_id=${sectionId}`;
+    const isPool = sectionId === "pool";
+    if (!isPool) {
+      const secs = await s`SELECT id FROM sabrina_photo_sections WHERE id=${sectionId}`;
+      if (!secs.length) return NextResponse.json({ error: "That portfolio section was not found." }, { status: 404 });
+    }
+    const mx = isPool
+      ? await s`SELECT COALESCE(MAX(sort),0) AS m FROM sabrina_photo_photos WHERE section_id IS NULL`
+      : await s`SELECT COALESCE(MAX(sort),0) AS m FROM sabrina_photo_photos WHERE section_id=${sectionId}`;
     let sort = Number(mx[0].m) + 1;
     const published: string[] = [];
     for (const item of items) {
@@ -85,14 +93,14 @@ export async function POST(req: Request) {
       });
       const id = crypto.randomUUID();
       await s`INSERT INTO sabrina_photo_photos(id,section_id,url,caption,location,date,sort,favorite,hidden)
-              VALUES(${id},${sectionId},${blob.url},${String(item.caption || item.name || "").slice(0, 240)},'', '',${sort++},false,false)`;
+              VALUES(${id},${isPool ? null : sectionId},${blob.url},${String(item.caption || item.name || "").slice(0, 240)},'', '',${sort++},false,false)`;
       published.push(id);
     }
     if (!published.length && !body?.coverCrop)
       return NextResponse.json({ error: "Nothing was published. The edited photos may be too large." }, { status: 400 });
     // Cover crop syncs to the portfolio section on publish when provided.
     let coverSynced = false;
-    if (body?.coverCrop) { try { coverSynced = await syncCoverCrop(s, sectionId, body.coverCrop); } catch { coverSynced = false; } }
+    if (body?.coverCrop && !isPool) { try { coverSynced = await syncCoverCrop(s, sectionId, body.coverCrop); } catch { coverSynced = false; } }
     return NextResponse.json({ ok: true, count: published.length, coverSynced });
   } catch {
     return NextResponse.json({ error: "Publishing failed. Nothing in your portfolio was changed for the photos that did not finish." }, { status: 500 });
