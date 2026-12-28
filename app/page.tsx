@@ -791,6 +791,7 @@ export default function Page() {
   }, [lib, mode, phase, user, guestDemo]);
 
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [filterPopPos, setFilterPopPos] = useState<{ left: number; bottom: number } | null>(null);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -929,6 +930,17 @@ export default function Page() {
     keywords: [...new Set(lib.photos.flatMap(keywordsOf))].sort((a, b) => a.localeCompare(b)),
   }), [lib.photos]);
   const viewTitle = view === "all" ? "All Photographs" : view === "pool" ? "Unassigned" : view === "picks" ? "Picks" : view === "rejects" ? "Rejected" : activeCollection?.name || "Collection";
+  const baseViewCount = folderFilter
+    ? lib.photos.filter((p) => px(p).folder === folderFilter).length
+    : countFor(view);
+  const activeFilterCount = [flagFilter !== "all", minRating > 0, Boolean(labelFilter),
+    Boolean(cameraFilter), Boolean(lensFilter), Boolean(dateFilter), Boolean(keywordFilter),
+    Boolean(query.trim())].filter(Boolean).length;
+  const clearPhotoFilters = () => {
+    setFlagFilter("all"); setMinRating(0); setLabelFilter(""); setCameraFilter("");
+    setLensFilter(""); setDateFilter(""); setKeywordFilter(""); setQuery("");
+    setSortMode("manual"); setFiltersOpen(false);
+  };
   const syncLabel = mode === "cloud"
     ? "Stored in Darkroom and synced to your devices. Sharing here is a local marker — no public link is created."
     : "Stored on this device only. Sharing and comments stay on this device until private cloud storage is connected.";
@@ -1861,7 +1873,7 @@ export default function Page() {
 
   const sideItem = (v: View, label: string, ic: string) => (
     <button key={v} className={`side-item ${view === v && !folderFilter ? "active" : ""} ${dropTarget === v ? "drop-over" : ""}`}
-      onClick={() => { setView(v); setFolderFilter(null); setSelected(new Set()); }}
+      onClick={() => { setView(v); setFolderFilter(null); setSelected(new Set()); clearPhotoFilters(); }}
       onDragOver={(e) => { if (dragId) { e.preventDefault(); setDropTarget(v); } }}
       onDragLeave={() => setDropTarget(null)}
       onDrop={(e) => {
@@ -1896,7 +1908,7 @@ export default function Page() {
         </div>
       ) : (
         <button key={c.id} className={`side-item ${view === c.id && !folderFilter ? "active" : ""} ${dropTarget === c.id ? "drop-over" : ""}`}
-          onClick={() => { setView(c.id); setFolderFilter(null); setSelected(new Set()); }}
+          onClick={() => { setView(c.id); setFolderFilter(null); setSelected(new Set()); clearPhotoFilters(); }}
           onDragOver={(e) => { if (dragId) { e.preventDefault(); setDropTarget(c.id); } }}
           onDragLeave={() => setDropTarget(null)}
           onDrop={(e) => {
@@ -1963,7 +1975,7 @@ export default function Page() {
           ? <p className="side-note">Folders appear when you import from a watched folder or a folder upload.</p>
           : folders.map(([name, count]) => (
             <button key={name} className={`side-item ${folderFilter === name ? "active" : ""}`}
-              onClick={() => { setFolderFilter(folderFilter === name ? null : name); setView("all"); }}>
+              onClick={() => { setFolderFilter(folderFilter === name ? null : name); setView("all"); clearPhotoFilters(); }}>
               <I d={icon.folder} size={15} /><span className="grow">{name}</span>
               <span className="count">{count}</span></button>
           ))}
@@ -2478,7 +2490,9 @@ export default function Page() {
           setGridScroll({ top: el.scrollTop, height: el.clientHeight, width: el.clientWidth,
             offset: grid ? grid.offsetTop : 0 }); }); }}>
       <div className="main-head"><h2>{viewTitle}</h2>
-        <span className="sub">{folderFilter ? `Folder: ${folderFilter} · ` : ""}{visible.length} photo{visible.length === 1 ? "" : "s"}
+        <span className="sub">{folderFilter ? `Folder: ${folderFilter} · ` : ""}{visible.length === baseViewCount
+            ? `${visible.length} photo${visible.length === 1 ? "" : "s"}`
+            : `${visible.length} of ${baseViewCount} photos shown`}
           </span></div>
       <div className={`dropzone ${fileOver ? "over" : ""}`}
         onDragOver={(e) => { e.preventDefault(); setFileOver(true); }}
@@ -2496,12 +2510,18 @@ export default function Page() {
       {visible.length === 0 ? (
         <div className="empty">
           <I d={icon.image} size={34} />
-          <h3>{lib.photos.length === 0 ? "Your private pool is empty" : "Nothing here yet"}</h3>
+          <h3>{lib.photos.length === 0 ? "Your private pool is empty"
+            : baseViewCount > 0 && activeFilterCount > 0 ? "Hidden by search or filters"
+            : "Nothing here yet"}</h3>
           <p>{lib.photos.length === 0
             ? "Import photos to get started."
+            : baseViewCount > 0 && activeFilterCount > 0
+              ? `${baseViewCount} photo${baseViewCount === 1 ? " is" : "s are"} in ${viewTitle}, but the current search or filters hide ${baseViewCount === 1 ? "it" : "them"}.`
             : activeCollection ? "Drag photos onto this collection, or add them from a photo."
             : "Try a different search or filter, or import more photos."}</p>
           <div className="row">
+            {baseViewCount > 0 && activeFilterCount > 0 && (
+              <button className="btn" onClick={clearPhotoFilters}>Clear search and filters</button>)}
             <button className="btn" onClick={() => fileRef.current?.click()}><I d={icon.upload} size={15} /> Import photos</button>
             {lib.photos.length === 0 && <button className="btn ghost" onClick={addSamples}>Try sample photos</button>}
             {clipboard.length > 0 && <button className="btn soft" onClick={() => duplicateInto(clipboard, activeCollection?.id || null)}>
@@ -2547,7 +2567,7 @@ export default function Page() {
                 {p.flag !== "none" && <span className={`pick-badge ${p.flag}`}><I d={icon.flag} size={11} />{p.flag === "pick" ? "Pick" : "Reject"}</span>}
                 {edited(p.edits) && <span className="edited-badge">EDITED</span>}
                 {labelOf(p) && <span className="label-dot" style={{ background: LABELS.find(([n]) => n === labelOf(p))?.[1] }} title={`${labelOf(p)} label`} />}
-                {Boolean(px(p).virtualCopyOf) && <span className="edited-badge" style={{ right: "auto", left: 8 }}>VIRTUAL COPY</span>}
+                {Boolean(px(p).virtualCopyOf) && <span className="edited-badge virtual-badge">VIRTUAL COPY</span>}
                 {stackOf(p) && (stackCounts.get(stackOf(p)) || 0) > 1 && (
                   <button className="stack-badge" title={expandedStacks.has(stackOf(p)) ? "Collapse stack" : "Expand stack"}
                     aria-label={`${stackCounts.get(stackOf(p))} photos in stack`}
@@ -3233,9 +3253,15 @@ export default function Page() {
           ))}
           <span className="filter-pop-wrap">
           <button className={`filter-btn ${filtersOpen ? "on" : ""}`} aria-expanded={filtersOpen}
-            aria-haspopup="true" onClick={() => setFiltersOpen(!filtersOpen)}>
-            <I d={icon.sliders} size={13} /> Filter{(minRating || labelFilter || cameraFilter || lensFilter || dateFilter || keywordFilter) ? " •" : ""}</button>
-          {filtersOpen && <span className="filter-pop" role="group" aria-label="Photo filters">
+            aria-haspopup="true" onClick={(ev) => {
+              const r = ev.currentTarget.getBoundingClientRect();
+              setFilterPopPos({ left: Math.max(8, Math.min(r.left, window.innerWidth - 222)),
+                bottom: Math.max(8, window.innerHeight - r.top + 6) });
+              setFiltersOpen(!filtersOpen);
+            }}>
+            <I d={icon.sliders} size={13} /> Filter{activeFilterCount ? ` (${activeFilterCount})` : ""}</button>
+          {filtersOpen && <span className="filter-pop" role="group" aria-label="Photo filters"
+            style={filterPopPos ? { left: filterPopPos.left, bottom: filterPopPos.bottom } : undefined}>
           <div className="select-wrap"><select value={minRating} onChange={(e) => setMinRating(Number(e.target.value))} aria-label="Minimum rating">
             <option value={0}>Any rating</option><option value={1}>1 star and up</option><option value={3}>3 stars and up</option>
             <option value={4}>4 stars and up</option><option value={5}>5 stars only</option></select></div>
@@ -3258,8 +3284,7 @@ export default function Page() {
           <div className="select-wrap"><select value={sortMode} onChange={(e) => setSortMode(e.target.value as any)} aria-label="Sort photos">
             <option value="manual">My order</option><option value="newest">Newest first</option>
             <option value="name">Name</option><option value="rating">Highest rated</option></select></div>
-          <button className="filter-btn" onClick={() => { setMinRating(0); setLabelFilter(""); setCameraFilter("");
-            setLensFilter(""); setDateFilter(""); setKeywordFilter(""); setSortMode("manual"); }}>Clear filters</button>
+          <button className="filter-btn" onClick={clearPhotoFilters}>Clear all</button>
           </span>}
           </span>
           {visible.length > 0 && (
@@ -3432,6 +3457,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
 }) {
   const [ratio, setRatio] = useState(4 / 3);
   const [tool, setTool] = useState<EditorTool>("none");
+  const cropStartEdits = useRef<Edits | null>(null);
   const [compareOpen, setCompareOpen] = useState(false);
   const [zoomMode, setZoomMode] = useState<"fit" | "50" | "100">("fit");
   const [sheetH, setSheetH] = useState(52);
@@ -3492,6 +3518,11 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
       if (ev.key === "Escape" && compareOpen) {
         ev.preventDefault(); ev.stopPropagation(); setCompareOpen(false); return;
       }
+      if (ev.key === "Escape" && tool !== "none") {
+        ev.preventDefault(); ev.stopPropagation();
+        if (tool === "crop" && cropStartEdits.current) onPatch({ edits: cropStartEdits.current });
+        cropStartEdits.current = null; setTool("none"); return;
+      }
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
       if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       if (ev.key === "\\") setShowOriginal(true);
@@ -3507,7 +3538,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
     window.addEventListener("keydown", down, true); window.addEventListener("keyup", up);
     return () => { window.removeEventListener("keydown", down, true); window.removeEventListener("keyup", up); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [baMode, pinned, photo, syncOpen, compareOpen]);
+  }, [baMode, pinned, photo, syncOpen, compareOpen, tool]);
   const [confirming, setConfirming] = useState(false);
   const [advancedUrl, setAdvancedUrl] = useState("");
   const [activeMaskId, setActiveMaskId] = useState<string | null>(null);
@@ -3531,6 +3562,27 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   const cropDrag = useRef<{ corner: string; startX: number; startY: number; rect: { x: number; y: number; w: number; h: number } } | null>(null);
   const e = normalizeEdits(photo.edits);
   const setEdit = (patch: Partial<Edits>) => onPatch({ edits: { ...e, ...patch } });
+  const activateTool = (next: EditorTool) => {
+    if (next === tool) {
+      if (tool === "crop" && cropStartEdits.current) onPatch({ edits: cropStartEdits.current });
+      cropStartEdits.current = null; setTool("none"); return;
+    }
+    if (tool === "crop" && cropStartEdits.current) onPatch({ edits: cropStartEdits.current });
+    cropStartEdits.current = next === "crop" ? JSON.parse(JSON.stringify(e)) : null;
+    setTool(next);
+  };
+  const finishTool = () => {
+    if (tool === "crop" && e.aspect === "free" && e.cropRect
+      && e.cropRect.x <= 0.1 && e.cropRect.y <= 0.1
+      && e.cropRect.w >= 99.9 && e.cropRect.h >= 99.9) {
+      setEdit({ aspect: "original", cropRect: null, zoom: 1 });
+    }
+    cropStartEdits.current = null; setTool("none");
+  };
+  const cancelCrop = () => {
+    if (cropStartEdits.current) onPatch({ edits: cropStartEdits.current });
+    cropStartEdits.current = null; setTool("none");
+  };
   /* The frame every view shows: a free cropRect has its own aspect
      (rect % of a ratio-shaped image), otherwise the chosen aspect. */
   const previewAspect = e.aspect === "free" && e.cropRect
@@ -3555,13 +3607,18 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
     if (!editedNow) { setAdvancedUrl(""); return; }
     let alive = true;
     const t = setTimeout(() => {
-      renderEdited({ ...photo, edits: e }, 1100)
+      /* Crop shows the whole frame with every non-crop edit applied, so
+         the frame can be placed over the finished-looking photo. */
+      const renderEdits = tool === "crop"
+        ? { ...e, aspect: "original" as const, zoom: 1, cropRect: null, straighten: 0 }
+        : e;
+      renderEdited({ ...photo, edits: renderEdits }, 1100)
         .then(({ dataUrl }) => { if (alive) setAdvancedUrl(dataUrl); })
         .catch(() => { if (alive) setAdvancedUrl(""); });
     }, 160);
     return () => { alive = false; clearTimeout(t); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [photo.src, editsKey]);
+  }, [photo.src, editsKey, tool]);
 
   /* Clipping warnings painted on the photo: red = clipped highlights,
      blue = clipped shadows (any channel at the rail). */
@@ -3614,7 +3671,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
       ...(type === "color" ? { angle: 240, rx: 25 } : {}) };
     setEdit({ masks: [...e.masks, mask] });
     setActiveMaskId(mask.id); setActiveComponentId(null); setShowMaskOverlay(true);
-    if (type === "brush") setTool("brush");
+    if (type === "brush") activateTool("brush");
     say(type === "brush" ? "Brush mask added. Paint on the photo where the adjustment should apply."
       : `${mask.name} added. Adjust its position and strength below.`);
   };
@@ -3630,7 +3687,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
       cx: 50, cy: 50, rx: 28, ry: 28, angle: 90 };
     patchMask(activeMask.id, { components: [...(activeMask.components || []), comp] });
     setActiveComponentId(comp.id); setShowMaskOverlay(true);
-    if (type === "brush") setTool("brush");
+    if (type === "brush") activateTool("brush");
     say(type === "brush"
       ? `${mode === "add" ? "Add" : "Subtract"} brush ready. Paint on the photo.`
       : `${mode === "add" ? "Added" : "Subtracted"} ${type} shape. Adjust it below.`);
@@ -3709,7 +3766,19 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
     }
   };
 
-  const cropRect = e.cropRect || { x: 8, y: 8, w: 84, h: 84 };
+  const cropRect = (() => {
+    if (e.aspect === "free") return e.cropRect || { x: 0, y: 0, w: 100, h: 100 };
+    const target = aspectValue(e.aspect);
+    if (!target) return { x: 0, y: 0, w: 100, h: 100 };
+    let w = 100, h = 100;
+    if (target >= ratio) h = Math.min(100, 100 * ratio / target);
+    else w = Math.min(100, 100 * target / ratio);
+    w /= e.zoom; h /= e.zoom;
+    return {
+      x: Math.min(100 - w, Math.max(0, e.focalX - w / 2)),
+      y: Math.min(100 - h, Math.max(0, e.focalY - h / 2)), w, h,
+    };
+  })();
   const startCropDrag = (corner: string) => (ev: React.PointerEvent) => {
     ev.stopPropagation(); (ev.target as HTMLElement).setPointerCapture(ev.pointerId);
     cropDrag.current = { corner, startX: ev.clientX, startY: ev.clientY, rect: { ...cropRect } };
@@ -3799,11 +3868,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             </button>
           ))}
 
-        <div className="side-label">Name and Caption</div>
-<div className="field"><label htmlFor="pname">Name</label>
-          <input id="pname" value={photo.name} onChange={(ev) => onPatch({ name: ev.target.value })} /></div>
-        <div className="field"><label htmlFor="pcap">Caption (used when publishing)</label>
-          <input id="pcap" value={photo.caption} onChange={(ev) => onPatch({ caption: ev.target.value })} placeholder="A short caption" /></div>
+        {leftExtra}
         <div className="side-label">Collections</div>
 {collections.length === 0
           ? <p style={{ color: "var(--muted)", fontSize: 13.5, lineHeight: 1.55, margin: 0 }}>No collections yet. Make one in the list, then tick it here — or drag this photo onto it.</p>
@@ -3822,14 +3887,18 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
               );
             })}
         {photo.memberships.length === 0 && <p style={{ color: "var(--muted)", fontSize: 13, margin: "4px 2px 0" }}>Currently in your Unassigned pool.</p>}
-        <div className="side-label">Use This Photo</div>
+        <div className="side-label">Name and Caption</div>
+<div className="field"><label htmlFor="pname">Name</label>
+          <input id="pname" value={photo.name} onChange={(ev) => onPatch({ name: ev.target.value })} /></div>
+        <div className="field"><label htmlFor="pcap">Caption (used when publishing)</label>
+          <input id="pcap" value={photo.caption} onChange={(ev) => onPatch({ caption: ev.target.value })} placeholder="A short caption" /></div>
+        <div className="side-label">Photo actions</div>
 <div className="action-grid">
           <button className="btn ghost" onClick={onCopy}><I d={icon.copy} size={15} /> Copy photo</button>
           <button className="btn ghost" onClick={onDuplicate}><I d={icon.plus} size={15} /> Duplicate{activeCollection ? " here" : ""}</button>
           <button className="btn danger" onClick={() => confirming ? onDelete() : setConfirming(true)}>
             <I d={icon.trash} size={15} /> {confirming ? "Tap again to delete" : "Delete photo"}</button>
         </div>
-        {leftExtra}
       </aside>)}
       {leftInlineE && winW >= 1400 && <div className="resize-handle vertical handle-left" role="separator" aria-label="Resize left panel" title="Drag to resize · double-click to hide/show"
         onPointerDown={dragLayout("leftW", 180, 400)}
@@ -3896,8 +3965,13 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           onPointerUp={endPan}>
           <img key={photo.id} className="photo-fade" src={photo.src} alt={photo.name} draggable={false}
             onLoad={(ev) => setRatio(ev.currentTarget.naturalWidth / ev.currentTarget.naturalHeight)}
-            style={tool === "crop" ? {} : imgStyle} />
-          {advancedUrl && tool !== "crop" && <img src={advancedUrl} alt="" draggable={false} className="advanced-layer" />}
+            style={tool === "crop"
+              ? { transform: `rotate(${e.straighten}deg) scale(${1 + Math.abs(e.straighten) / 90})` }
+              : imgStyle} />
+          {advancedUrl && <img src={advancedUrl} alt="" draggable={false} className="advanced-layer"
+            style={tool === "crop"
+              ? { transform: `rotate(${e.straighten}deg) scale(${1 + Math.abs(e.straighten) / 90})` }
+              : undefined} />}
           {showMaskOverlay && maskOverlay && tool !== "crop" && (
             <img src={maskOverlay} alt="" draggable={false} className="advanced-layer mask-overlay-img" />)}
           {showClipping && clipUrl && tool !== "crop" && (
@@ -3927,20 +4001,18 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             <span key={spot.id} className="heal-ring on" style={{ left: `${spot.x}%`, top: `${spot.y}%`, width: `${spot.r * 2}%` }} />
           ))}
           {tool === "crop" && (
-            <>
+            <div className="crop-rect" style={{ left: `${cropRect.x}%`, top: `${cropRect.y}%`, width: `${cropRect.w}%`, height: `${cropRect.h}%` }}
+              onPointerDown={startCropDrag("move")} onPointerMove={moveCropDrag}>
               <svg className="crop-grid" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
                 {gridMode === "thirds" && [33.33, 66.66].map((v) => <g key={v}><line x1={v} y1="0" x2={v} y2="100" /><line x1="0" y1={v} x2="100" y2={v} /></g>)}
                 {gridMode === "golden" && [38.2, 61.8].map((v) => <g key={v}><line x1={v} y1="0" x2={v} y2="100" /><line x1="0" y1={v} x2="100" y2={v} /></g>)}
                 {gridMode === "diagonal" && <g><line x1="0" y1="0" x2="100" y2="100" /><line x1="100" y1="0" x2="0" y2="100" /></g>}
               </svg>
-              <div className="crop-rect" style={{ left: `${cropRect.x}%`, top: `${cropRect.y}%`, width: `${cropRect.w}%`, height: `${cropRect.h}%` }}
-                onPointerDown={startCropDrag("move")} onPointerMove={moveCropDrag}>
-                {["nw", "ne", "sw", "se"].map((corner) => (
-                  <span key={corner} className={`crop-handle ${corner}`} role="slider" aria-label={`Crop handle ${corner}`}
-                    onPointerDown={startCropDrag(corner)} onPointerMove={moveCropDrag} />
-                ))}
-              </div>
-            </>
+              {["nw", "n", "ne", "e", "se", "s", "sw", "w"].map((corner) => (
+                <span key={corner} className={`crop-handle ${corner}`} role="slider" aria-label={`Crop handle ${corner}`}
+                  onPointerDown={startCropDrag(corner)} onPointerMove={moveCropDrag} />
+              ))}
+            </div>
           )}
           {tool === "focal" && <span className="focal-dot" style={{ left: `${e.focalX}%`, top: `${e.focalY}%` }} />}
           {tool === "heal" && e.heals.map((h) => (
@@ -3973,7 +4045,12 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             : tool === "focal" ? "Tap or drag to set the focal point." : "Drag to pan when zoomed. Double-click to zoom."}
         </p>
         {tool === "compare" && slider("Compare", comparePos, 0, 100, 1, (v) => v + "%", setComparePos)}
-        {tool === "brush" && slider("Brush size", brushSize, 1, 25, 0.5, (v) => v + "%", setBrushSize)}
+        {tool === "brush" && (<>
+          {slider("Brush size", brushSize, 1, 25, 0.5, (v) => v + "%", setBrushSize)}
+          <div className="tool-actions"><button className="btn small" onClick={finishTool}>Done</button></div>
+        </>)}
+        {(tool === "focal" || tool === "redeye") && (
+          <div className="tool-actions"><button className="btn small" onClick={finishTool}>Done</button></div>)}
         {tool === "heal" && (
           <>
             <div className="chip-row" style={{ margin: "10px 0" }}>
@@ -3982,18 +4059,33 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
               <button className={`aspect-btn ${healMode === "content" ? "on" : ""}`} onClick={() => setHealMode("content")}>Content-aware</button>
             </div>
             {slider("Spot size", healSize, 1, 15, 0.5, (v) => v + "%", setHealSize)}
+            <div className="tool-actions"><button className="btn small" onClick={finishTool}>Done</button></div>
           </>
         )}
-        {tool === "crop" && (
-          <div className="chip-row" style={{ marginTop: 10 }} aria-label="Crop overlay grid">
+        {tool === "crop" && (<>
+          <div className="chip-row" style={{ marginTop: 10 }} aria-label="Crop shape">
+            {([["original", "Original"], ["1:1", "1:1"], ["4:5", "4:5"], ["3:2", "3:2"], ["16:9", "16:9"], ["free", "Free"]] as const).map(([a, label]) => (
+              <button key={a} className={`aspect-btn ${e.aspect === a ? "on" : ""}`}
+                onClick={() => setEdit(a === "free"
+                  ? { aspect: "free", cropRect: { ...cropRect } }
+                  : { aspect: a, cropRect: null })}>{label}</button>
+            ))}
+          </div>
+          <div className="chip-row" style={{ marginTop: 8 }} aria-label="Crop overlay grid">
             {([["thirds", "Rule of thirds"], ["golden", "Golden ratio"], ["diagonal", "Diagonal"], ["none", "No grid"]] as const).map(([g, label]) => (
               <button key={g} className={`aspect-btn ${gridMode === g ? "on" : ""}`} onClick={() => setGridMode(g)}>{label}</button>
             ))}
             <button className="aspect-btn" onClick={() => setEdit({ flipH: !e.flipH })}><I d={icon.flip} size={14} /> Flip</button>
             <button className="aspect-btn" onClick={() => setEdit({ rotate: (e.rotate + 90) % 360 })}><I d={icon.rotate} size={14} /> Rotate</button>
           </div>
-        )}
-        {tool === "crop" && slider("Straighten", e.straighten, -45, 45, 0.1, (v) => v.toFixed(1) + "°", (v) => setEdit({ straighten: v }))}
+          <div className="crop-straighten-row">
+            {slider("Straighten", e.straighten, -45, 45, 0.1, (v) => v.toFixed(1) + "°", (v) => setEdit({ straighten: v }))}
+          </div>
+          <div className="tool-actions">
+            <button className="btn ghost small" onClick={cancelCrop}>Cancel</button>
+            <button className="btn small" onClick={finishTool}>Done</button>
+          </div>
+        </>)}
         {tool === "redeye" && e.redeye.length > 0 && (
           <div className="row wrap" style={{ marginTop: 8 }}>
             <span className="hint-text grow">{e.redeye.length} red-eye spot{e.redeye.length === 1 ? "" : "s"} marked.</span>
@@ -4005,7 +4097,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         </div>
         <div className="center-toolbar" role="toolbar" aria-label="Edit tools">
           <span className="compare-menu-wrap">
-            <button className={baMode !== "off" || pinned || showOriginal ? "on" : ""} aria-haspopup="menu"
+            <button className={`ct-btn ${baMode !== "off" || pinned || showOriginal ? "on" : ""}`} aria-haspopup="menu"
               aria-expanded={compareOpen} title="Compare (Y cycles modes)"
               onClick={() => setCompareOpen(!compareOpen)}>
               <I d={icon.compare} size={15} /><span className="ct-label">Compare</span></button>
@@ -4101,7 +4193,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
              ["brush", "Mask", icon.brush], ["heal", "Heal", icon.heal], ["redeye", "Red-eye", icon.redeye]] as const).map(([t, label, ic]) => (
             <button key={t} role="tab" aria-selected={tool === t} title={label}
               className={`tool-btn ${tool === t ? "on" : ""}`}
-              onClick={() => setTool(t)}>
+              onClick={() => activateTool(t)}>
               <I d={ic} size={18} /><span>{label}</span>
             </button>
           ))}
@@ -4236,7 +4328,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             {e.masks.map((m) => (
               <button key={m.id} className={`aspect-btn ${activeMask?.id === m.id ? "on" : ""}`}
                 onClick={() => { setActiveMaskId(m.id); setActiveComponentId(null); setShowMaskOverlay(true);
-                  if (m.type === "brush") setTool("brush"); }}>{m.name}</button>
+                  if (m.type === "brush") activateTool("brush"); }}>{m.name}</button>
             ))}
           </div>
         )}
@@ -4315,7 +4407,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
                 {activeMask.components!.map((c, i) => (
                   <button key={c.id} className={`aspect-btn ${activeComponent?.id === c.id ? "on" : ""}`}
                     onClick={() => { setActiveComponentId(c.id); setShowMaskOverlay(true);
-                      if (c.type === "brush") setTool("brush"); }}>
+                      if (c.type === "brush") activateTool("brush"); }}>
                     {c.mode === "add" ? "+" : "−"} {c.type} {i + 1}</button>
                 ))}
               </div>
@@ -4366,7 +4458,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             <div className="chip-row" style={{ marginBottom: 10 }}>
               {e.heals.map((h, i) => (
                 <button key={h.id} className={`aspect-btn ${activeHeal?.id === h.id ? "on" : ""}`}
-                  onClick={() => { setActiveHealId(h.id); setTool("heal"); }}>
+                  onClick={() => { setActiveHealId(h.id); activateTool("heal"); }}>
                   {h.mode === "heal" ? "Heal" : h.mode === "content" ? "Content-aware" : "Clone"}</button>
               ))}
             </div>
@@ -4403,7 +4495,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         {slider("Focal down", e.focalY, 0, 100, 1, (v) => v + "%", (v) => setEdit({ focalY: v }), 50)}
         {slider("Straighten", e.straighten, -45, 45, 0.1, (v) => v.toFixed(1) + "°", (v) => setEdit({ straighten: v }))}
         <div className="chip-row">
-          <button className="aspect-btn" onClick={() => setTool("crop")}><I d={icon.crop} size={14} /> Crop overlay and handles</button>
+          <button className="aspect-btn" onClick={() => activateTool("crop")}><I d={icon.crop} size={14} /> Crop overlay and handles</button>
           <button className={`aspect-btn ${e.flipH ? "on" : ""}`} onClick={() => setEdit({ flipH: !e.flipH })}>Flip</button>
           <button className="aspect-btn" onClick={() => setEdit({ rotate: (e.rotate + 90) % 360 })}>Rotate 90°</button>
         </div>

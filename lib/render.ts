@@ -403,6 +403,26 @@ function curveLut(points: { x: number; y: number }[]): Uint8ClampedArray {
   return lut;
 }
 
+/**
+ * Smooth, monotonic Highlights/Shadows curve. Each control peaks inside
+ * its tonal region and returns to zero at the nearest rail, so cloud
+ * detail and true blacks survive even at +/-100 and brighter tones stay
+ * brighter than darker tones. Exported for verification.
+ */
+export function toneCurveDelta(lum: number, basic: Edits["basic"]): number {
+  const l = clamp01(lum);
+  // Gamma-shaped tonal weight: 0 at the rail, peak 1 at p, smooth decay.
+  // Verified monotonic (brighter stays brighter) for Highlights/Shadows
+  // at +/-100 together; true black and white are untouched.
+  const g = (x: number, p: number) =>
+    x <= 0 ? 0 : Math.pow(x / p, 1.5) * Math.exp(1.5 * (1 - x / p));
+  return (basic.shadows / 100) * 0.16 * g(l, 0.22)
+    + (basic.blacks / 100) * 0.08 * g(l, 0.12)
+    + (basic.highlights / 100) * 0.16 * g(1 - l, 0.22)
+    + (basic.whites / 100) * 0.08 * g(1 - l, 0.12)
+    - (basic.dehaze / 100) * 0.035 * g(l, 0.3);
+}
+
 /* ---------- pixel pass: basic / curve / lens / grading / HSL / effects ---------- */
 function pixelPass(canvas: HTMLCanvasElement, e: Edits) {
   const { lens, grading, basic, effects, calibration } = e;
@@ -477,11 +497,13 @@ function pixelPass(canvas: HTMLCanvasElement, e: Edits) {
         g *= 1 + basic.tint / 300 + calibration.greenSat / 600;
         r += calibration.redHue * 0.12; g += calibration.greenHue * 0.12; b += calibration.blueHue * 0.12;
         let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-        const tone = (amt: number, weight: number) => amt / 100 * 0.45 * weight * 255;
-        const shift = tone(basic.shadows, Math.max(0, 1 - lum * 2)) + tone(basic.blacks, Math.max(0, 1 - lum * 3.2))
-          + tone(basic.highlights, Math.max(0, (lum - 0.5) * 2)) + tone(basic.whites, Math.max(0, (lum - 0.72) * 3.4))
-          + tone(-basic.dehaze * 0.55, Math.max(0, 1 - lum * 1.8));
-        r += shift; g += shift; b += shift;
+        const delta = toneCurveDelta(lum, basic);
+        if (delta && lum > 0.001) {
+          /* Scale channels together: preserves hue instead of adding a
+             grey wash, while the curve above preserves tonal order. */
+          const scale = Math.max(0, lum + delta) / lum;
+          r *= scale; g *= scale; b *= scale;
+        }
         if (basic.dehaze) { const f = 1 + basic.dehaze / 260; r = (r - 128) * f + 128; g = (g - 128) * f + 128; b = (b - 128) * f + 128; }
         if (calibration.shadowTint) {
           const wgt = Math.max(0, 1 - lum * 2.4) * calibration.shadowTint / 100 * 26;

@@ -746,7 +746,13 @@ export function normalizeLibrary(raw: any): Library {
         name: str(c.name, "Untitled collection", 120),
         sort: num(c.sort, i * 10, -1e9, 1e9),
       })),
-    photos: (Array.isArray(raw.photos) ? raw.photos : []).slice(0, 10000).map(normalizePhoto),
+    photos: (() => {
+      const collectionIds = new Set((Array.isArray(raw.collections) ? raw.collections : [])
+        .map((c: any) => String(c?.id || "")));
+      return (Array.isArray(raw.photos) ? raw.photos : []).slice(0, 10000).map(normalizePhoto)
+        .map((photo: Photo) => ({ ...photo,
+          memberships: photo.memberships.filter((m: Membership) => collectionIds.has(m.collectionId)) }));
+    })(),
     presets: (Array.isArray(raw.presets) ? raw.presets : []).slice(0, 500)
       .map(normalizePreset).filter(Boolean) as Preset[],
     publishQueue: (Array.isArray(raw.publishQueue) ? raw.publishQueue : []).slice(-1000).map((q: any, i: number) => ({
