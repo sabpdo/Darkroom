@@ -470,11 +470,23 @@ export default function Page() {
       if (d.configured && d.library) { setMode("cloud"); setLib(normalizeLibrary(d.library)); }
       else { setMode("device"); setLib(normalizeLibrary(await idbGet())); }
     } catch { setMode("device"); setLib(normalizeLibrary(await idbGet())); }
-    fetch("/api/publish").then((r) => r.json())
-      .then((d) => setPublishInfo({ configured: Boolean(d.configured), sections: d.sections || [] }))
-      .catch(() => setPublishInfo({ configured: false, sections: [] }));
+    refreshPublishInfo();
     loadedRef.current = true; setPhase("open");
   }, []);
+
+  // Publish status can change while the tab stays open (token added,
+  // redeploy). Refetch on focus/visibility so "Setup needed" never goes stale.
+  const refreshPublishInfo = useCallback(() => {
+    fetch("/api/publish", { cache: "no-store" }).then((r) => r.json())
+      .then((d) => setPublishInfo({ configured: Boolean(d.configured), sections: d.sections || [] }))
+      .catch(() => setPublishInfo({ configured: false, sections: [] }));
+  }, []);
+  useEffect(() => {
+    const onWake = () => { if (loadedRef.current && document.visibilityState === "visible") refreshPublishInfo(); };
+    window.addEventListener("focus", onWake);
+    document.addEventListener("visibilitychange", onWake);
+    return () => { window.removeEventListener("focus", onWake); document.removeEventListener("visibilitychange", onWake); };
+  }, [refreshPublishInfo]);
 
   useEffect(() => {
     fetch("/api/session").then((r) => r.json()).then((d) => {
