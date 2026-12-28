@@ -191,7 +191,7 @@ export function Histogram({ photo }: { photo: Photo }) {
   );
 }
 
-/* ---------------- colour wheel (hue + saturation) ---------------- */
+/* ---------------- color wheel (hue + saturation) ---------------- */
 export function ColorWheel({ label, hue, saturation, onChange }: {
   label: string; hue: number; saturation: number;
   onChange: (hue: number, saturation: number) => void;
@@ -207,7 +207,7 @@ export function ColorWheel({ label, hue, saturation, onChange }: {
   const rad = (hue * Math.PI) / 180, dist = (saturation / 100) * 50;
   return (
     <div className="wheel-wrap">
-      <div ref={ref} className="wheel" role="slider" aria-label={`${label} colour wheel`}
+      <div ref={ref} className="wheel" role="slider" aria-label={`${label} color wheel`}
         aria-valuetext={`hue ${hue}, saturation ${saturation}`} tabIndex={0}
         onPointerDown={(ev) => { ev.currentTarget.setPointerCapture(ev.pointerId); pick(ev); }}
         onPointerMove={(ev) => { if (ev.buttons) pick(ev); }}
@@ -976,7 +976,7 @@ export function BatchExportPanel(props: any) {
         <option value={4000}>4000 px — maximum</option>
         <option value={0}>Original size (canvas permitting)</option>
       </select>
-      <label className="compact-label" htmlFor="batch-space">Colour space</label>
+      <label className="compact-label" htmlFor="batch-space">Color space</label>
       <select id="batch-space" className="compact-select" value={colorSpace}
         onChange={(e) => { setColorSpace(e.target.value); change("colorSpace", e.target.value); }}>
         <option value="srgb">sRGB</option>

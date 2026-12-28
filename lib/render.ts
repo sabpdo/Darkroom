@@ -1,12 +1,12 @@
 "use client";
 /* Canvas rendering of the non-destructive edit stack.
- * Order: crop + light/colour, healing/clone, local masks, then a pixel pass
- * for lens distortion / chromatic shift / vignette / colour grading / HSL.
+ * Order: crop + light/color, healing/clone, local masks, then a pixel pass
+ * for lens distortion / chromatic shift / vignette / color grading / HSL.
  * This works on the JPEG/PNG you uploaded — it is not Adobe Camera Raw and
  * does not develop RAW files (RAW imports show their embedded JPEG preview;
  * see lib/audit.ts). Subject/sky/background/people masks, content-aware
  * fill, denoise/sharpen/upscale are labelled approximations built from
- * colour/position heuristics and blur blends, not AI models.
+ * color/position heuristics and blur blends, not AI models.
  * Originals are never modified. */
 import {
   Edits, HSL_BANDS, Mask, MaskComponent, Photo, RenderOptions, aspectValue, filterCss, hasAdvancedEdits,
@@ -23,7 +23,7 @@ const makeCanvas = (w: number, h: number) => {
   const c = document.createElement("canvas"); c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h)); return c;
 };
 
-/* ---------- colour helpers ---------- */
+/* ---------- color helpers ---------- */
 function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
   r /= 255; g /= 255; b /= 255;
   const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2;
@@ -57,11 +57,11 @@ const smoothstep = (a: number, b: number, v: number) => {
 };
 /**
  * Approximate subject/sky/background/people masks. NOT AI segmentation:
- * each pixel of a downscaled copy is scored with colour/luminance/position
+ * each pixel of a downscaled copy is scored with color/luminance/position
  * heuristics, then thresholded (mask.threshold, higher = stricter) with a
  * feather-wide soft edge, and the small alpha map is scaled back up.
  * - sky: blue/cyan-dominant or bright pale pixels, weighted toward the top
- * - subject: centre-weighted pixels whose colour differs from the frame edges
+ * - subject: centre-weighted pixels whose color differs from the frame edges
  * - background: the inverse of the subject score
  * - people: user ellipse zones (mask.zones, else points, else cx/cy/rx/ry),
  *   boosted where the hue looks skin-like; zones carry most of the weight
@@ -72,7 +72,7 @@ function approxMaskAlpha(mask: Mask, base: HTMLCanvasElement): HTMLCanvasElement
   const small = makeCanvas(sw, sh), sx = small.getContext("2d")!;
   sx.drawImage(base, 0, 0, sw, sh);
   const data = sx.getImageData(0, 0, sw, sh).data;
-  // Average colour of the frame border: the "background" reference.
+  // Average color of the frame border: the "background" reference.
   let br = 0, bg = 0, bb = 0, bn = 0;
   for (let x = 0; x < sw; x++) for (const y of [0, sh - 1]) {
     const i = (y * sw + x) * 4; br += data[i]; bg += data[i + 1]; bb += data[i + 2]; bn++;
@@ -110,7 +110,7 @@ function approxMaskAlpha(mask: Mask, base: HTMLCanvasElement): HTMLCanvasElement
         const target = mask.cx / 100, range = Math.max(0.04, mask.rx / 100);
         score = clamp01(1 - Math.abs(lum - target) / range);
       } else if (mask.type === "color") {
-        // angle = target hue, rx = hue range; grey pixels never match.
+        // angle = target hue, rx = hue range; gray pixels never match.
         const range = Math.max(8, mask.rx * 2.2);
         score = clamp01(1 - hueDistance(hue, mask.angle) / range) * clamp01(sat * 2.4);
       } else { // people
@@ -215,7 +215,7 @@ function applyMask(base: HTMLCanvasElement, mask: Mask) {
 /**
  * Content fill (approximation, not generative AI): sample the ring of
  * pixels just outside the spot, average it into angular sectors, then fill
- * the disc by interpolating those sector colours toward the ring average
+ * the disc by interpolating those sector colors toward the ring average
  * at the centre, with a whisper of deterministic noise so it is not flat.
  */
 function contentPatch(snapshot: HTMLCanvasElement, dx: number, dy: number, r: number): HTMLCanvasElement {
@@ -239,14 +239,14 @@ function contentPatch(snapshot: HTMLCanvasElement, dx: number, dy: number, r: nu
     ar += ring.data[i]; ag += ring.data[i + 1]; ab += ring.data[i + 2]; an++;
   }
   if (an) { ar /= an; ag /= an; ab /= an; } else { ar = ag = ab = 128; }
-  const sectorColour = sums.map((s) => s[3] ? [s[0] / s[3], s[1] / s[3], s[2] / s[3]] : [ar, ag, ab]);
+  const sectorColor = sums.map((s) => s[3] ? [s[0] / s[3], s[1] / s[3], s[2] / s[3]] : [ar, ag, ab]);
   const img = px.createImageData(size, size), od = img.data;
   for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
     const nx = (x - size / 2) / (size / 2), ny = (y - size / 2) / (size / 2);
     const dist = Math.min(1, Math.hypot(nx, ny));
     const angle = ((Math.atan2(ny, nx) + Math.PI) / (2 * Math.PI)) * SECTORS;
     const s0 = Math.floor(angle) % SECTORS, s1 = (s0 + 1) % SECTORS, f = angle - Math.floor(angle);
-    const edge = [0, 1, 2].map((ch) => sectorColour[s0][ch] * (1 - f) + sectorColour[s1][ch] * f);
+    const edge = [0, 1, 2].map((ch) => sectorColor[s0][ch] * (1 - f) + sectorColor[s1][ch] * f);
     const avg = [ar, ag, ab];
     const noise = (Math.sin(x * 12.9898 + y * 78.233) * 43758.5453 % 1) * 7;
     const o = (y * size + x) * 4;
@@ -529,7 +529,7 @@ function pixelPass(canvas: HTMLCanvasElement, e: Edits) {
 /* ---------- full render (preview / export / publish) ---------- */
 /**
  * Render the edited photo. Existing callers pass (photo) or (photo, maxDim);
- * the optional third argument adds export-time watermark / colour-space /
+ * the optional third argument adds export-time watermark / color-space /
  * upscale / quality without changing stored edits. Upscale (from options,
  * else edits.enhance.upscale) draws the finished canvas at 2x with smooth
  * interpolation — larger file, no invented detail.

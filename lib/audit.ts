@@ -6,10 +6,10 @@
  * - RAW support is preview-only: DNG/CR3/NEF/ARW (and friends) are scanned
  *   for their largest embedded JPEG, and that preview is what gets edited.
  *   The RAW sensor data is never developed here — this is not Camera Raw.
- * - Colour-space conversion is a matrix approximation on sRGB values;
+ * - Color-space conversion is a matrix approximation on sRGB values;
  *   exported JPEGs are not tagged with a real ICC profile.
  * - The PDF builder embeds JPEGs as-is (DCTDecode) in a minimal PDF 1.4
- *   file assembled client-side; no print colour management is performed.
+ *   file assembled client-side; no print color management is performed.
  */
 import {
   BackupMeta, ColorSpace, Library, Photo, RawInfo,
@@ -593,10 +593,10 @@ export function drawWatermark(
   ctx.restore();
 }
 
-/* ================= colour space (approximation) ================= */
+/* ================= color space (approximation) ================= */
 
 export const COLOR_SPACE_NOTE =
-  "Colour-space export is a matrix approximation on sRGB values. sRGB is " +
+  "Color-space export is a matrix approximation on sRGB values. sRGB is " +
   "identity; Display P3 / Adobe RGB values are converted with an approximate " +
   "matrix but the JPEG is not tagged with a real ICC profile, so other apps " +
   "may still display it as sRGB.";
@@ -623,7 +623,7 @@ export function srgbToAdobeRgb(r: number, g: number, b: number): [number, number
   const [lr, lg, lb] = applyMatrix(SRGB_TO_ADOBE, srgbToLinear(r), srgbToLinear(g), srgbToLinear(b));
   return [linearToSrgb(lr), linearToSrgb(lg), linearToSrgb(lb)];
 }
-/** In-place approximate colour-space conversion of a canvas. "srgb" is identity. */
+/** In-place approximate color-space conversion of a canvas. "srgb" is identity. */
 export function applyColorSpaceApprox(canvas: HTMLCanvasElement, space: ColorSpace): void {
   if (space === "srgb") return;
   const ctx = canvas.getContext("2d");

@@ -4,7 +4,7 @@ export type Aspect = "free" | "original" | "1:1" | "4:5" | "3:2" | "16:9";
 /* ---------- local masks ---------- */
 /**
  * "subject" | "sky" | "background" | "people" are APPROXIMATIONS, not AI
- * segmentation: render.ts scores each pixel with colour / luminance /
+ * segmentation: render.ts scores each pixel with color / luminance /
  * position heuristics (sky = blue + bright + near the top, subject =
  * centre-weighted and unlike the frame edges, background = inverse of
  * subject, people = user-placed ellipse zones boosted by skin-tone hues).
@@ -50,7 +50,7 @@ const MASK_LABELS: Record<MaskType, string> = {
   brush: "Brush", radial: "Radial", linear: "Linear",
   subject: "Subject", sky: "Sky",
   background: "Background", people: "People",
-  luminance: "Luminance", color: "Colour range",
+  luminance: "Luminance", color: "Color range",
 };
 export const newMask = (type: MaskType, id: string, n: number): Mask => ({
   id, name: `${MASK_LABELS[type]} mask ${n}`,
@@ -139,7 +139,7 @@ export const LENS_PROFILES: LensProfile[] = [
     note: "135mm telephoto." },
 ];
 
-/* ---------- colour grading + HSL ---------- */
+/* ---------- color grading + HSL ---------- */
 export type GradeZone = { hue: number; saturation: number }; // hue 0..360, saturation 0..100
 export type HslBand = { hue: number; saturation: number; luminance: number }; // each -100..100
 export const HSL_BANDS = ["red", "orange", "yellow", "green", "aqua", "blue", "purple", "magenta"] as const;
@@ -345,7 +345,7 @@ export const hasAdvancedEdits = (raw: Edits) => { const e = normalizeEdits(raw);
   HSL_BANDS.some((b) => { const h = e.grading.hsl[b]; return h.hue !== 0 || h.saturation !== 0 || h.luminance !== 0; })); };
 
 /* ---------- presets ---------- */
-/** A preset stores light / colour / crop / lens / grading settings.
+/** A preset stores light / color / crop / lens / grading settings.
  *  Masks and healing stay with their own photo, since their positions
  *  belong to that photo. */
 export type PresetSettings = Omit<Edits, "masks" | "heals" | "redeye" | "cropRect" | "focalX" | "focalY">;
@@ -370,7 +370,7 @@ export const SYNC_GROUPS: { id: SyncGroupId; label: string; hint: string; defaul
   { id: "presence", label: "Presence", hint: "Texture, clarity, dehaze, vibrance, saturation", defaultOn: true },
   { id: "curve", label: "Curve", hint: "Tone curves (RGB and channels)", defaultOn: true },
   { id: "colorMixer", label: "Color mixer", hint: "HSL bands", defaultOn: true },
-  { id: "grading", label: "Grading", hint: "Shadow, midtone and highlight colour, blending, balance", defaultOn: true },
+  { id: "grading", label: "Grading", hint: "Shadow, midtone and highlight color, blending, balance", defaultOn: true },
   { id: "detail", label: "Detail", hint: "Sharpening, noise, enhance", defaultOn: true },
   { id: "lens", label: "Lens", hint: "Distortion, lens vignette, chromatic fringe", defaultOn: true },
   { id: "geometry", label: "Geometry", hint: "Transform, straighten, flip, rotate", defaultOn: true },
@@ -430,15 +430,15 @@ export function normalizePreset(raw: any, i: number): Preset | null {
 /* ---------- built-in camera profiles + calibration presets ---------- */
 /**
  * Camera profiles are starting-point looks (partial preset settings), not
- * measured camera colour profiles. Applying one merges its settings over
+ * measured camera color profiles. Applying one merges its settings over
  * the photo's current edits, keeping masks/heals/crop like a preset does.
  */
 export type CameraProfile = { id: string; name: string; note: string; settings: Partial<PresetSettings> };
 export const CAMERA_PROFILES: CameraProfile[] = [
-  { id: "neutral", name: "Neutral", note: "Flat, faithful starting point; minimal colour push.",
+  { id: "neutral", name: "Neutral", note: "Flat, faithful starting point; minimal color push.",
     settings: { exposure: 0, contrast: -6, saturation: -8,
       basic: { ...defaultBasic(), highlights: -10, shadows: 8, vibrance: 4 } } },
-  { id: "vivid", name: "Vivid", note: "Punchy colour and contrast for landscapes.",
+  { id: "vivid", name: "Vivid", note: "Punchy color and contrast for landscapes.",
     settings: { contrast: 14, saturation: 16,
       basic: { ...defaultBasic(), clarity: 12, vibrance: 22, dehaze: 8 } } },
   { id: "portrait", name: "Portrait", note: "Softer contrast, gentler skin tones.",
