@@ -30,12 +30,14 @@ async function syncCoverCrop(s: any, sectionId: string, cover: any): Promise<boo
 // Publish writes PUBLIC copies, so it must use the portfolio's public store
 // token only. The Lightroom private store (OIDC BLOB_STORE_ID or
 // BLOB_READ_WRITE_TOKEN) is never used for publishing.
-const publishToken = () => process.env.PORTFOLIO_BLOB_READ_WRITE_TOKEN || "";
+const publishToken = () => (process.env.PORTFOLIO_BLOB_READ_WRITE_TOKEN || "").trim();
 const publishConfigured = () => Boolean(dbUrl() && publishToken());
 
 export async function GET() {
   if (!(await isAuthed())) return NextResponse.json({ error: "Locked." }, { status: 401 });
-  if (!publishConfigured()) return NextResponse.json({ configured: false, sections: [] });
+  if (!publishConfigured())
+    return NextResponse.json({ configured: false, sections: [],
+      reason: !publishToken() ? "portfolio-token-missing" : "database-missing" });
   try {
     const s = await sql();
     await ensureCoverColumns(s);
@@ -44,8 +46,9 @@ export async function GET() {
       id: r.id, title: r.title,
       coverX: r.cover_x ?? 50, coverY: r.cover_y ?? 50, coverZoom: r.cover_zoom ?? 1,
     })) });
-  } catch {
-    return NextResponse.json({ configured: false, sections: [] });
+  } catch (e) {
+    console.error("publish status check failed", e);
+    return NextResponse.json({ configured: false, sections: [], reason: "portfolio-database-error" });
   }
 }
 

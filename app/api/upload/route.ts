@@ -24,7 +24,8 @@ export async function POST(req: Request) {
       ...(process.env.BLOB_READ_WRITE_TOKEN ? { token: process.env.BLOB_READ_WRITE_TOKEN } : {}),
     });
     return NextResponse.json({ pathname: blob.pathname, src: `/api/photo?path=${encodeURIComponent(blob.pathname)}` });
-  } catch {
+  } catch (e) {
+    console.error("private blob upload failed", e);
     return NextResponse.json({ error: "Upload failed. Check that private photo storage is connected, then try again." }, { status: 500 });
   }
 }
