@@ -192,6 +192,36 @@ const historyLabel = (prev: any, next: any): string => {
   if (!parts.length) return "Edit";
   return parts.length > 2 ? `${parts[0]}, ${parts[1]} and ${parts.length - 2} more` : parts.join(", ");
 };
+/* Leaf paths that changed between two edit stacks (arrays count as one
+   leaf). History grouping uses these: dragging one slider keeps updating
+   its pending step, but touching a different slider commits the pending
+   step first -- one slider change is always one history step. */
+const changedPaths = (prev: any, next: any, base = ""): string[] => {
+  if (JSON.stringify(prev) === JSON.stringify(next)) return [];
+  const plain = (v: any) => v && typeof v === "object" && !Array.isArray(v);
+  if (!plain(prev) || !plain(next)) return [base];
+  const keys = new Set([...Object.keys(prev), ...Object.keys(next)]);
+  return [...keys].flatMap((k) => changedPaths(prev[k], next[k], base ? `${base}.${k}` : k));
+};
+/* A change that only returns values to their defaults is a Reset, and is
+   named as one ("Reset all edits", "Reset Light and color", ...). */
+const resetStepLabel = (prev: any, next: any): string | null => {
+  const dflt: any = defaultEdits();
+  if (JSON.stringify(next) === JSON.stringify(dflt)) return "Reset all edits";
+  const paths = changedPaths(prev, next);
+  if (!paths.length) return null;
+  const at = (o: any, path: string) => path.split(".").reduce((v, k) => v?.[k], o);
+  if (!paths.every((path) => JSON.stringify(at(next, path)) === JSON.stringify(at(dflt, path))))
+    return null;
+  const section: Record<string, string> = { basic: "Light and color", curves: "Curve",
+    grading: "Color grading", detail: "Detail", lens: "Lens", transform: "Geometry",
+    effects: "Effects", calibration: "Calibration", masks: "Masking", heals: "Healing",
+    redeye: "Red-eye", cropRect: "Crop", aspect: "Crop", zoom: "Crop", enhance: "Enhance" };
+  const tops = [...new Set(paths.map((path) => path.split(".")[0]))];
+  return tops.length === 1 && section[tops[0]] ? `Reset ${section[tops[0]]}` : "Reset";
+};
+/* Explicit name for the next recorded step (preset, snapshot, sync...). */
+let nextHistoryLabel: string | null = null;
 const RAW_EXT = [".dng", ".cr3", ".cr2", ".nef", ".arw", ".raf", ".orf", ".rw2"];
 const isRaw = (name: string) => RAW_EXT.some((x) => name.toLowerCase().endsWith(x));
 const px = (p: Photo): any => p as any; // defensive access to newer fields
@@ -665,8 +695,16 @@ export default function Page() {
   const watchHandle = useRef<any>(null);
   const watchSeen = useRef<Set<string>>(new Set());
   const stageRef = useRef<HTMLDivElement>(null);
-  const historySuppress = useRef(0);
+  /* Exact edit-stack key to not record (the state undo/redo/history just
+     restored). Keyed, not timed: a real edit a split second after an
+     undo must still become its own step. */
+  const historySuppress = useRef<{ id: string; key: string } | null>(null);
   const historySeen = useRef<Record<string, string>>({});
+  /* The not-yet-committed history step for the active photo. It commits
+     after a short pause, immediately when a different slider is touched,
+     and before undo/redo -- so quick changes never merge into one step. */
+  const pendingHistory = useRef<null | { id: string; prev: any; edits: any;
+    paths: string[]; label: string | null; timer: any }>(null);
 
   const say = useCallback((msg: string) => {
     setToast(msg); clearTimeout(toastTimer.current);
@@ -752,12 +790,19 @@ export default function Page() {
     return () => clearTimeout(t);
   }, [lib, mode, phase, user, guestDemo]);
 
+  const [filtersOpen, setFiltersOpen] = useState(false);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        setMoreOpen(false);
+        /* Escape closes only the topmost menu/dialog. It never leaves
+           Edit (or any module); the module tabs are how you move. */
         if (showShortcuts) setShowShortcuts(false);
-        else if (module === "develop") setModule("library");
+        else if (moreOpen) setMoreOpen(false);
+        else if (filtersOpen) setFiltersOpen(false);
+        else if (importPreview) {
+          importPreview.forEach((x) => x.url && URL.revokeObjectURL(x.url));
+          setImportPreview(null);
+        }
       }
       if (module === "slideshow") {
         if (e.key === "ArrowRight") setShowIndex((i) => i + 1);
@@ -766,9 +811,8 @@ export default function Page() {
       }
     };
     window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey);
-  }, [module, showShortcuts]);
+  }, [module, showShortcuts, moreOpen, filtersOpen, importPreview]);
 
-  const [filtersOpen, setFiltersOpen] = useState(false);
   const startGuestDemo = () => {
     const guest = { id: "guest-demo", email: "Guest demo", isOwner: false, legacy: false };
     setUser(guest); setGuestDemo(true); setMode("device");
@@ -889,7 +933,31 @@ export default function Page() {
     ? "Stored in Darkroom and synced to your devices. Sharing here is a local marker — no public link is created."
     : "Stored on this device only. Sharing and comments stay on this device until private cloud storage is connected.";
 
-  /* history: record edit changes (debounced) for the active photo */
+  /* History: one slider change = one named step. A pending step commits
+     after 700ms, immediately when a different control is touched, and
+     before undo/redo, so five quick sliders are five steps. */
+  const flushHistory = useCallback(() => {
+    const pend = pendingHistory.current;
+    if (!pend) return;
+    pendingHistory.current = null;
+    clearTimeout(pend.timer);
+    const label = pend.label || resetStepLabel(pend.prev, pend.edits)
+      || historyLabel(pend.prev, pend.edits);
+    const editsKey = JSON.stringify(pend.edits);
+    setLib((l) => ({ ...l, photos: l.photos.map((p) => {
+      if (p.id !== pend.id) return p;
+      const hist: any[] = Array.isArray(px(p).history) ? px(p).history : [];
+      const idx = Math.min(hist.length - 1, px(p).historyIndex ?? hist.length - 1);
+      if (idx >= 0 && JSON.stringify(normalizeEdits(hist[idx].edits)) === editsKey) return p;
+      let kept = hist.slice(0, idx + 1); // a new step drops the redo tail
+      kept = [...kept, { id: uid(), label, at: Date.now(), time: Date.now(), edits: pend.edits }];
+      /* Cap at 100, but never trim away a virtual copy's floor step. */
+      if (kept.length > 100)
+        kept = px(p).virtualCopyOf && kept[0]?.label === "Copied settings"
+          ? [kept[0], ...kept.slice(-99)] : kept.slice(-100);
+      return { ...p, history: kept, historyIndex: kept.length - 1 } as Photo;
+    }) }));
+  }, []);
   const activeEditsKey = activePhoto ? JSON.stringify(normalizeEdits(activePhoto.edits)) : "";
   useEffect(() => {
     if (!activePhoto || phase !== "open") return;
@@ -898,20 +966,27 @@ export default function Page() {
     const first = historySeen.current[id] === undefined;
     const prevKey = historySeen.current[id];
     historySeen.current[id] = activeEditsKey;
-    if (first || Date.now() < historySuppress.current) return;
+    if (first) return;
+    if (historySuppress.current?.id === id && historySuppress.current.key === activeEditsKey) {
+      historySuppress.current = null; return;
+    }
     const edits = JSON.parse(activeEditsKey);
-    const t = setTimeout(() => {
-      setLib((l) => ({ ...l, photos: l.photos.map((p) => {
-        if (p.id !== id) return p;
-        const hist: any[] = Array.isArray(px(p).history) ? px(p).history : [];
-        if (hist.length && JSON.stringify(hist[hist.length - 1].edits) === activeEditsKey) return p;
-        let label = "Edit";
-        try { label = historyLabel(prevKey ? JSON.parse(prevKey) : null, edits); } catch { /* keep Edit */ }
-        return { ...p, history: [...hist.slice(-29),
-          { id: uid(), label, at: Date.now(), time: Date.now(), edits }] } as Photo;
-      }) }));
-    }, 900);
-    return () => clearTimeout(t);
+    const prev = prevKey ? JSON.parse(prevKey) : null;
+    const paths = changedPaths(prev, edits);
+    const pend = pendingHistory.current;
+    if (pend && pend.id !== id) flushHistory();
+    const cur = pendingHistory.current;
+    if (cur && paths.some((path) => !cur.paths.includes(path))) flushHistory();
+    const open = pendingHistory.current;
+    if (open) {
+      open.edits = edits;
+      clearTimeout(open.timer);
+      open.timer = setTimeout(flushHistory, 700);
+    } else {
+      pendingHistory.current = { id, prev, edits, paths,
+        label: nextHistoryLabel, timer: setTimeout(flushHistory, 700) };
+      nextHistoryLabel = null;
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activePhoto?.id, activeEditsKey, phase]);
 
@@ -963,6 +1038,14 @@ export default function Page() {
     const onKey = (ev: KeyboardEvent) => {
       const t = ev.target as HTMLElement;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "z" && activePhoto) {
+        ev.preventDefault();
+        if (ev.shiftKey) redoStep(activePhoto); else undoStep(activePhoto);
+        return;
+      }
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "y" && activePhoto) {
+        ev.preventDefault(); redoStep(activePhoto); return;
+      }
       if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       if (ev.key === "?") { setShowShortcuts((v) => !v); return; }
       if (ev.key === "Escape") { setShowShortcuts(false); return; }
@@ -1002,33 +1085,38 @@ export default function Page() {
   const unassign = (ids: string[]) => { patchMany(ids, { memberships: [] }); say("Moved back to Unassigned."); };
 
   const duplicateInto = (ids: string[], collectionId: string | null, virtual = false) => {
-    const newIds: string[] = [];
+    const newIds: string[] = ids.map(() => uid());
     setLib((l) => {
       let sort = Math.max(0, ...l.photos.map((p) => p.sort)) + 10;
       let memberSort = collectionId
         ? Math.max(0, ...l.photos.flatMap((p) => p.memberships.filter((m) => m.collectionId === collectionId).map((m) => m.sort))) + 10 : 0;
       const copies: Photo[] = [];
-      for (const id of ids) {
-        const src = l.photos.find((p) => p.id === id); if (!src) continue;
+      ids.forEach((id, i) => {
+        const src = l.photos.find((p) => p.id === id); if (!src) return;
         const copyCount = l.photos.filter((p) => px(p).virtualCopyOf === src.id).length + 1;
         const copy: any = {
-          ...src, id: uid(),
+          ...src, id: newIds[i],
           name: virtual ? `${src.name.replace(/ Copy \d+$/, "")} Copy ${copyCount}`
             : src.name.replace(/ copy$/, "") + " copy",
           edits: JSON.parse(JSON.stringify(src.edits)), sort: sort += 10, createdAt: Date.now(),
           memberships: collectionId ? [{ collectionId, sort: memberSort += 10 }]
             : virtual ? src.memberships.map((m) => ({ ...m })) : [],
-          history: [], snapshots: [],
+          /* A virtual copy's history starts at "Copied settings" and
+             undo never goes past it. A plain duplicate starts fresh. */
+          history: virtual ? [{ id: uid(), label: "Copied settings", at: Date.now(),
+            time: Date.now(), edits: JSON.parse(JSON.stringify(normalizeEdits(src.edits))) }] : [],
+          historyIndex: virtual ? 0 : -1,
+          snapshots: [],
         };
         if (virtual) copy.virtualCopyOf = px(src).virtualCopyOf || src.id;
-        newIds.push(copy.id); copies.push(copy);
-      }
+        copies.push(copy);
+      });
       return { ...l, photos: [...l.photos, ...copies] };
     });
     say(virtual
       ? "Virtual copy created — same original file, its own edit stack."
       : ids.length === 1 ? "Copy made." : `${ids.length} copies made.`);
-    if (newIds[0]) setActiveId(newIds[0]);
+    if (newIds[0]) { setActiveId(newIds[0]); setSelected(new Set([newIds[0]])); }
   };
 
   const deletePhotos = (ids: string[]) => {
@@ -1508,11 +1596,41 @@ export default function Page() {
   );
 
   /* ---------- snapshots / history / enhance (shared by panels) ---------- */
-  const restoreEdits = (photo: Photo, edits: any, label: string) => {
-    historySuppress.current = Date.now() + 2500;
+  const restoreEdits = (photo: Photo, edits: any, label: string, historyIndex?: number) => {
+    if (pendingHistory.current?.id === photo.id) {
+      clearTimeout(pendingHistory.current.timer); pendingHistory.current = null;
+    }
+    historySuppress.current = { id: photo.id, key: JSON.stringify(normalizeEdits(edits)) };
     historySeen.current[photo.id] = JSON.stringify(normalizeEdits(edits));
-    patchPhoto(photo.id, { edits: normalizeEdits(JSON.parse(JSON.stringify(edits))) });
+    patchPhoto(photo.id, { edits: normalizeEdits(JSON.parse(JSON.stringify(edits))),
+      ...(historyIndex !== undefined ? { historyIndex } : {}) });
     say(label);
+  };
+  /* Undo/redo walk the history entries. The floor is the "Copied
+     settings" entry on a virtual copy (index 0); on other photos undo
+     can step back past the first entry to the unedited original (-1). */
+  const historyFloor = (photo: Photo) => (px(photo).virtualCopyOf ? 0 : -1);
+  const undoStep = (photo: Photo) => {
+    flushHistory();
+    const hist: any[] = Array.isArray(px(photo).history) ? px(photo).history : [];
+    const idx = Math.min(hist.length - 1, px(photo).historyIndex ?? hist.length - 1);
+    if (idx <= historyFloor(photo)) {
+      say(px(photo).virtualCopyOf
+        ? "Copied settings is where this virtual copy starts — undo stops there."
+        : "Nothing to undo.");
+      return;
+    }
+    const target = idx - 1;
+    if (target < 0) restoreEdits(photo, defaultEdits(), "Back to the unedited original.", -1);
+    else restoreEdits(photo, hist[target].edits, `Undid to: ${hist[target].label || "Edit"}`, target);
+  };
+  const redoStep = (photo: Photo) => {
+    flushHistory();
+    const hist: any[] = Array.isArray(px(photo).history) ? px(photo).history : [];
+    const idx = Math.min(hist.length - 1, px(photo).historyIndex ?? hist.length - 1);
+    if (idx >= hist.length - 1) { say("Nothing to redo."); return; }
+    const target = idx + 1;
+    restoreEdits(photo, hist[target].edits, `Redid: ${hist[target].label || "Edit"}`, target);
   };
   const snapshotsHistory = (photo: Photo) => {
     const snaps: any[] = Array.isArray(px(photo).snapshots) ? px(photo).snapshots : [];
@@ -1532,7 +1650,11 @@ export default function Page() {
             <div key={s.id} className="side-item" style={{ cursor: "default" }}>
               <I d={icon.camera} size={15} />
               <span className="grow" title={fmtDate(s.createdAt || s.time)}>{s.name}</span>
-              <button className="mini-link" onClick={() => restoreEdits(photo, s.edits, `Snapshot “${s.name}” restored.`)}>Restore</button>
+              <button className="mini-link" onClick={() => { nextHistoryLabel = `Snapshot “${s.name}” restored`;
+                historySuppress.current = null;
+                historySeen.current[photo.id] = JSON.stringify(normalizeEdits(photo.edits));
+                patchPhoto(photo.id, { edits: normalizeEdits(JSON.parse(JSON.stringify(s.edits))) });
+                say(`Snapshot “${s.name}” restored.`); }}>Restore</button>
               <button className="mini-btn" aria-label={`Delete snapshot ${s.name}`}
                 onClick={() => patchPhoto(photo.id, { snapshots: snaps.filter((x) => x.id !== s.id) })}>
                 <I d={icon.trash} size={13} /></button>
@@ -1541,21 +1663,34 @@ export default function Page() {
         <div className="side-label"><span>History</span></div>
         {hist.length === 0
           ? <p className="side-note">Edit steps appear here as you work. Tap a step to go back to it.</p>
-          : [...hist].reverse().slice(0, 20).map((h, i) => (
-            <button key={h.id} className="side-item"
-              onClick={() => restoreEdits(photo, h.edits, `Back to the edit from ${new Date(h.at || h.time).toLocaleTimeString()}.`)}>
+          : [...hist].map((h, i) => ({ h, i })).reverse().slice(0, 30).map(({ h, i }) => {
+            const curIdx = Math.min(hist.length - 1, px(photo).historyIndex ?? hist.length - 1);
+            return (
+            <button key={h.id} className={`side-item ${i === curIdx ? "active" : ""}`}
+              aria-current={i === curIdx ? "true" : undefined}
+              style={i > curIdx ? { opacity: 0.55 } : undefined}
+              onClick={() => restoreEdits(photo, h.edits,
+                i === 0 && px(photo).virtualCopyOf ? "Back to the copied settings."
+                : `Back to: ${h.label || "Edit"}`, i)}>
               <I d={icon.history} size={15} />
               <span className="grow">{h.label || "Edit"}</span>
               <span className="count">{new Date(h.at || h.time).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</span>
-            </button>
-          ))}
-        {hist.length > 0 && (
-          <button className="side-item" onClick={() => {
-            const prev = hist.length > 1 ? hist[hist.length - 2] : null;
-            if (prev) restoreEdits(photo, prev.edits, "Undid the last recorded edit step.");
-            else restoreEdits(photo, defaultEdits(), "Back to the unedited original.");
-          }}><I d={icon.undo} size={15} /><span className="grow">Undo last step</span></button>
-        )}
+            </button> );
+          })}
+        {hist.length > 0 && (() => {
+          const curIdx = Math.min(hist.length - 1, px(photo).historyIndex ?? hist.length - 1);
+          const canUndo = curIdx > historyFloor(photo);
+          const canRedo = curIdx < hist.length - 1;
+          return (
+            <div className="row" style={{ gap: 8 }}>
+              <button className="side-item grow" disabled={!canUndo} onClick={() => undoStep(photo)}
+                title="Undo one step (Ctrl+Z)">
+                <I d={icon.undo} size={15} /><span className="grow">Undo</span></button>
+              <button className="side-item grow" disabled={!canRedo} onClick={() => redoStep(photo)}
+                title="Redo one step (Ctrl+Shift+Z)">
+                <I d={icon.undo} size={15} /><span className="grow">Redo</span></button>
+            </div> );
+        })()}
       </>
     );
   };
@@ -3354,6 +3489,9 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
       if (ev.key === "Escape" && syncOpen) {
         ev.preventDefault(); ev.stopPropagation(); setSyncOpen(false); return;
       }
+      if (ev.key === "Escape" && compareOpen) {
+        ev.preventDefault(); ev.stopPropagation(); setCompareOpen(false); return;
+      }
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
       if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       if (ev.key === "\\") setShowOriginal(true);
@@ -3369,7 +3507,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
     window.addEventListener("keydown", down, true); window.addEventListener("keyup", up);
     return () => { window.removeEventListener("keydown", down, true); window.removeEventListener("keyup", up); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [baMode, pinned, photo, syncOpen]);
+  }, [baMode, pinned, photo, syncOpen, compareOpen]);
   const [confirming, setConfirming] = useState(false);
   const [advancedUrl, setAdvancedUrl] = useState("");
   const [activeMaskId, setActiveMaskId] = useState<string | null>(null);
@@ -3393,20 +3531,31 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   const cropDrag = useRef<{ corner: string; startX: number; startY: number; rect: { x: number; y: number; w: number; h: number } } | null>(null);
   const e = normalizeEdits(photo.edits);
   const setEdit = (patch: Partial<Edits>) => onPatch({ edits: { ...e, ...patch } });
-  const previewAspect = aspectValue(e.aspect) || ratio;
+  /* The frame every view shows: a free cropRect has its own aspect
+     (rect % of a ratio-shaped image), otherwise the chosen aspect. */
+  const previewAspect = e.aspect === "free" && e.cropRect
+    ? (e.cropRect.w / Math.max(1, e.cropRect.h)) * ratio
+    : aspectValue(e.aspect) || ratio;
   const activeMask = e.masks.find((m) => m.id === activeMaskId) || e.masks[0] || null;
   const activeHeal = e.heals.find((h) => h.id === activeHealId) || e.heals[e.heals.length - 1] || null;
   const activeComponent: MaskComponent | null =
     activeMask?.components?.find((c) => c.id === activeComponentId) || null;
   const editsKey = JSON.stringify(e);
 
-  /* Live canvas preview once masks / healing / lens / grading are in play,
-     so what you see is what export and publish will bake in. */
+  /* One shared renderer: Edit's main preview is renderEdited -- the same
+     function Cull, filmstrip, Print, Book, Slideshow and export use --
+     whenever the photo is edited at all, so crop and color match in
+     every view. The CSS-filtered original underneath is only the instant
+     placeholder while the canvas render lands (and the full frame the
+     crop tool draws on). */
   useEffect(() => {
-    if (!hasAdvancedEdits(e)) { setAdvancedUrl(""); return; }
+    const editedNow = e.exposure !== 0 || e.contrast !== 0 || e.saturation !== 0
+      || e.zoom !== 1 || e.aspect !== "original" || Boolean(e.cropRect)
+      || hasAdvancedEdits(e);
+    if (!editedNow) { setAdvancedUrl(""); return; }
     let alive = true;
     const t = setTimeout(() => {
-      renderEdited({ ...photo, edits: e }, 900)
+      renderEdited({ ...photo, edits: e }, 1100)
         .then(({ dataUrl }) => { if (alive) setAdvancedUrl(dataUrl); })
         .catch(() => { if (alive) setAdvancedUrl(""); });
     }, 160);
@@ -3641,7 +3790,8 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         {presets.length === 0
           ? <p className="side-note">No presets yet. Save one from the Presets section.</p>
           : presets.map((preset) => (
-            <button key={preset.id} className="side-item" onClick={() => { onPatch({ edits: applyPreset(e, preset) }); say(`Preset \u201c${preset.name}\u201d applied.`); }}>
+            <button key={preset.id} className="side-item" onClick={() => { nextHistoryLabel = `Preset \u201c${preset.name}\u201d applied`;
+              onPatch({ edits: applyPreset(e, preset) }); say(`Preset \u201c${preset.name}\u201d applied.`); }}>
               <I d={icon.bookmark} size={15} /><span className="grow">{preset.name}</span>
               <span className="mini-btn" role="button" aria-label={`Delete preset ${preset.name}`} title="Delete preset"
                 onClick={(ev) => { ev.stopPropagation(); onDeletePreset(preset.id); say(`Preset \u201c${preset.name}\u201d deleted.`); }}>
@@ -4295,7 +4445,8 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             }}>
             <I d={icon.layers} size={14} /> Sync{syncCount ? ` (${syncCount})` : ""}</button>
           <button disabled={!edited(e)} title="Reset all edits on this photo"
-            onClick={() => { onPatch({ edits: defaultEdits() }); setActiveMaskId(null); setActiveHealId(null); say("All edits reset."); }}>
+            onClick={() => { nextHistoryLabel = "Reset all edits";
+              onPatch({ edits: defaultEdits() }); setActiveMaskId(null); setActiveHealId(null); say("All edits reset."); }}>
             <I d={icon.undo} size={14} /> Reset</button>
         </div>
       )}

@@ -559,6 +559,8 @@ export type Photo = {
   virtualCopyOf?: string | null; // id of the photo this is a virtual copy of
   snapshots?: Snapshot[];
   history?: HistoryEntry[]; // newest last, capped at PHOTO_CAPS.history
+  historyIndex?: number; // entry the current edits match; -1 = before first entry (original).
+  // For a virtual copy, entry 0 is the "Copied settings" floor: undo never goes past it.
   comments?: PhotoComment[];
   smartPreview?: string; // small data URL preview for offline/quick browsing
   folder?: string; // folder path label, e.g. "2026/California"
@@ -671,12 +673,28 @@ export function normalizePhoto(raw: any, i = 0): Photo {
       createdAt: num(s?.createdAt, 0, 0, Number.MAX_SAFE_INTEGER),
       edits: normalizeEdits(s?.edits),
     })) : [],
-    history: Array.isArray(p.history) ? p.history.slice(-PHOTO_CAPS.history).map((h: any, j: number) => ({
-      id: str(h?.id, `history-${j}`, 80) || `history-${j}`,
-      label: str(h?.label, "Edit", 120),
-      at: num(h?.at, 0, 0, Number.MAX_SAFE_INTEGER),
-      edits: normalizeEdits(h?.edits),
-    })) : [],
+    history: (() => {
+      const hist = Array.isArray(p.history) ? p.history.slice(-PHOTO_CAPS.history).map((h: any, j: number) => ({
+        id: str(h?.id, `history-${j}`, 80) || `history-${j}`,
+        label: str(h?.label, "Edit", 120),
+        at: num(h?.at, 0, 0, Number.MAX_SAFE_INTEGER),
+        edits: normalizeEdits(h?.edits),
+      })) : [];
+      // A virtual copy always starts from a "Copied settings" floor step.
+      // Older copies saved before the floor existed get one seeded from
+      // their current edits when they have no history yet.
+      if (typeof p.virtualCopyOf === "string" && p.virtualCopyOf && hist.length === 0)
+        hist.push({ id: "history-copied-settings", label: "Copied settings",
+          at: num(p.createdAt, 0, 0, Number.MAX_SAFE_INTEGER), edits: normalizeEdits(p.edits) });
+      return hist;
+    })(),
+    historyIndex: (() => {
+      const len = Array.isArray(p.history) ? Math.min(p.history.length, PHOTO_CAPS.history)
+        : (typeof p.virtualCopyOf === "string" && p.virtualCopyOf ? 1 : 0);
+      const idx = typeof p.historyIndex === "number" && Number.isFinite(p.historyIndex)
+        ? Math.round(p.historyIndex) : len - 1;
+      return Math.min(len - 1, Math.max(-1, idx));
+    })(),
     comments: normalizeComments(p.comments, PHOTO_CAPS.comments),
     // Keep a smart preview only while it stays small; a huge one is dropped, not kept.
     ...(typeof p.smartPreview === "string" && p.smartPreview.startsWith("data:image/") &&
@@ -692,20 +710,26 @@ export function normalizePhoto(raw: any, i = 0): Photo {
 export const makeVirtualCopy = (photo: Photo, id: string): Photo => normalizePhoto({
   ...JSON.parse(JSON.stringify(photo)), id,
   name: `${photo.name} (copy)`, virtualCopyOf: photo.virtualCopyOf || photo.id,
-  snapshots: [], history: [], comments: [],
+  snapshots: [], comments: [],
+  // The copy's history starts at the copied settings; undo stops there.
+  history: [{ id: "history-copied-settings", label: "Copied settings", at: Date.now(),
+    edits: JSON.parse(JSON.stringify(normalizeEdits(photo.edits))) }],
+  historyIndex: 0,
 });
 export const makeSnapshot = (photo: Photo, id: string, name: string, at = Date.now()): Snapshot => ({
   id, name: name.slice(0, 80) || "Snapshot", createdAt: at,
   edits: JSON.parse(JSON.stringify(normalizeEdits(photo.edits))),
 });
 /** Return the photo with a history entry for its current edits appended (capped). */
-export const withHistory = (photo: Photo, label: string, at = Date.now()): Photo => ({
-  ...photo,
-  history: [...(photo.history || []), {
-    id: `history-${at}-${(photo.history || []).length}`, label: label.slice(0, 120), at,
+export const withHistory = (photo: Photo, label: string, at = Date.now()): Photo => {
+  const idx = Math.min((photo.history || []).length - 1, photo.historyIndex ?? (photo.history || []).length - 1);
+  const kept = (photo.history || []).slice(0, idx + 1); // a new step drops the redo tail
+  const history = [...kept, {
+    id: `history-${at}-${kept.length}`, label: label.slice(0, 120), at,
     edits: JSON.parse(JSON.stringify(normalizeEdits(photo.edits))),
-  }].slice(-PHOTO_CAPS.history),
-});
+  }].slice(-PHOTO_CAPS.history);
+  return { ...photo, history, historyIndex: history.length - 1 };
+};
 export const makeSharedAlbum = (id: string, name: string, collectionId: string, at = Date.now()): SharedAlbum => ({
   id, name: name.slice(0, 80) || "Shared album", collectionId,
   createdAt: at, updatedAt: at, comments: [],
