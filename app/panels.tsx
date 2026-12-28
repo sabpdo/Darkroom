@@ -21,13 +21,31 @@ export function Range({ label, value, min, max, step = 1, fmt, onChange }: {
   label: string; value: number; min: number; max: number; step?: number;
   fmt: (v: number) => string; onChange: (v: number) => void;
 }) {
+  const reset = min <= 0 && max >= 0 ? 0 : min;
+  const scrub = (ev: React.PointerEvent) => {
+    ev.preventDefault();
+    const startX = ev.clientX, startV = value, span = max - min;
+    const move = (e: PointerEvent) => {
+      const fine = e.shiftKey ? 0.1 : 1;
+      const v = startV + ((e.clientX - startX) / 120) * span * fine;
+      onChange(Math.round(Math.min(max, Math.max(min, v)) / step) * step);
+    };
+    const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
+    window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
+  };
   return (
     <div className="slider-row">
-      <label>{label}</label>
+      <label title="Double-click to reset" onDoubleClick={() => onChange(reset)}>{label}</label>
       <input type="range" min={min} max={max} step={step} value={value} aria-label={label}
+        title="Shift-drag for fine control · double-click label to reset"
         style={{ ["--fill" as any]: `${((value - min) / (max - min)) * 100}%` }}
-        onChange={(ev) => onChange(Number(ev.target.value))} />
-      <output>{fmt(value)}</output>
+        onChange={(ev) => {
+          const raw = Number(ev.target.value);
+          const fine = (ev.nativeEvent as any).shiftKey;
+          onChange(fine ? value + (raw - value) / 10 : raw);
+        }} />
+      <output className="scrub-value" title="Drag to scrub · double-click to reset"
+        onPointerDown={scrub} onDoubleClick={() => onChange(reset)}>{fmt(value)}</output>
     </div>
   );
 }
@@ -36,6 +54,12 @@ export function Range({ label, value, min, max, step = 1, fmt, onChange }: {
 export function Histogram({ photo }: { photo: Photo }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [clip, setClip] = useState<{ s: number; h: number } | null>(null);
+  const [themeTick, setThemeTick] = useState(0);
+  useEffect(() => {
+    const mo = new MutationObserver(() => setThemeTick((t) => t + 1));
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    return () => mo.disconnect();
+  }, []);
   const editsKey = JSON.stringify(photo.edits);
   useEffect(() => {
     let alive = true;
@@ -47,8 +71,8 @@ export function Histogram({ photo }: { photo: Photo }) {
         const c = canvasRef.current, x = c.getContext("2d")!;
         const W = c.width, H = c.height;
         x.clearRect(0, 0, W, H);
-        x.fillStyle = "#1a1a1a"; x.fillRect(0, 0, W, H);
-        x.strokeStyle = "#333";
+        x.fillStyle = document.documentElement.dataset.theme === "light" ? "#F3EDE0" : "#1a1a1a"; x.fillRect(0, 0, W, H);
+        x.strokeStyle = document.documentElement.dataset.theme === "light" ? "#D8CDB6" : "#333";
         [0.25, 0.5, 0.75].forEach((f) => { x.beginPath(); x.moveTo(W * f, 0); x.lineTo(W * f, H); x.stroke(); });
         const peak = Math.max(1, ...d.lum.slice(3, 253));
         const draw = (arr: number[], fill: string) => {
@@ -68,12 +92,12 @@ export function Histogram({ photo }: { photo: Photo }) {
           const px = (i / 255) * W, py = H - v * (H - 4);
           i === 0 ? x.moveTo(px, py) : x.lineTo(px, py);
         }
-        x.strokeStyle = "rgba(240,240,240,.9)"; x.lineWidth = 1.4; x.stroke();
+        x.strokeStyle = document.documentElement.dataset.theme === "light" ? "rgba(43,38,32,.85)" : "rgba(240,240,240,.9)"; x.lineWidth = 1.4; x.stroke();
       } catch { /* histogram is advisory; editing still works */ }
     }, 180);
     return () => { alive = false; clearTimeout(t); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [photo.src, editsKey]);
+  }, [photo.src, editsKey, themeTick]);
   return (
     <div className="histogram">
       <canvas ref={canvasRef} width={512} height={150} aria-label="Histogram of the edited photo" />
@@ -335,7 +359,9 @@ export function Section({ title, children, onReset, defaultOpen = false }: {
         </button>
         {onReset && <button className="mini-link" onClick={onReset}>Reset</button>}
       </div>
-      {open && <div className="dev-section-body">{children}</div>}
+      <div className={`dev-section-collapse ${open ? "open" : ""}`} aria-hidden={!open}>
+        <div className="dev-section-inner"><div className="dev-section-body">{children}</div></div>
+      </div>
     </section>
   );
 }

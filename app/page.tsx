@@ -72,7 +72,21 @@ const icon = {
   prev: "M15 5l-7 7 7 7",
   next: "M9 5l7 7-7 7",
   panel: "M4 5h16v14H4zM9 5v14",
+  sun: "M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10zM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4",
+  moon: "M20 13.5A8.5 8.5 0 1 1 10.5 4a7 7 0 0 0 9.5 9.5z",
+  auto: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 3v18",
 };
+/* Aperture logo mark: six blades, one gold light wedge. Matches favicon. */
+const LogoMark = ({ size = 34 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 64 64" aria-hidden="true">
+    <path d="M32 32 27.09 23.5h9.82z" fill="#D9A05B" />
+    <g fill="none" stroke="currentColor" strokeWidth="3.8" strokeLinecap="round">
+      <circle cx="32" cy="32" r="19" />
+      <path d="M36.91 40.5 30.86 50.97M27.09 40.5H15.01M22.19 32l-6.05-10.47M27.09 23.5l6.05-10.47M36.91 23.5h12.08M41.81 32l6.05 10.47" />
+    </g>
+  </svg>
+);
+type ThemePref = "dark" | "light" | "system";
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now());
 const edited = (raw: Edits) => { const e = normalizeEdits(raw);
   return e.exposure !== 0 || e.contrast !== 0 || e.saturation !== 0 || e.zoom !== 1 || e.aspect !== "original" || e.focalX !== 50 || e.focalY !== 50 || hasAdvancedEdits(e); };
@@ -339,6 +353,7 @@ export default function Page() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [clipboard, setClipboard] = useState<string[]>([]);
   const [toast, setToast] = useState("");
+  const [showShortcuts, setShowShortcuts] = useState(false);
   const [newName, setNewName] = useState("");
   const [renaming, setRenaming] = useState<string | null>(null);
   const [renameText, setRenameText] = useState("");
@@ -354,6 +369,31 @@ export default function Page() {
   const [layout, setLayout] = useState({ leftW: 232, rightW: 324, filmH: 58, leftHide: false, rightHide: false, barsHide: false });
   useEffect(() => { try { const raw = localStorage.getItem("lr-layout-v1"); if (raw) setLayout((l) => ({ ...l, ...JSON.parse(raw) })); } catch {} }, []);
   useEffect(() => { try { localStorage.setItem("lr-layout-v1", JSON.stringify(layout)); } catch {} }, [layout]);
+  const [themePref, setThemePref] = useState<ThemePref>("dark");
+  useEffect(() => {
+    try { const t = localStorage.getItem("lr-theme"); if (t === "dark" || t === "light" || t === "system") setThemePref(t); } catch {}
+  }, []);
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      const dark = themePref === "dark" || (themePref === "system" && mq.matches);
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+      document.documentElement.style.colorScheme = dark ? "dark" : "light";
+    };
+    apply();
+    try { localStorage.setItem("lr-theme", themePref); } catch {}
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, [themePref]);
+  const themeToggle = (
+    <div className="theme-toggle" role="group" aria-label="Theme">
+      {([["light", icon.sun, "Light"], ["dark", icon.moon, "Dark"], ["system", icon.auto, "Auto"]] as const).map(([v, d, label]) => (
+        <button key={v} className={themePref === v ? "on" : ""} aria-pressed={themePref === v}
+          aria-label={`${label} theme`} title={`${label} theme`} onClick={() => setThemePref(v)}>
+          <I d={d} size={15} /></button>
+      ))}
+    </div>
+  );
   const dragLayout = (key: "leftW" | "rightW" | "filmH", min: number, max: number, invert = false) =>
     (ev: React.PointerEvent) => {
       ev.preventDefault(); const start = key === "filmH" ? ev.clientY : ev.clientX; const orig = layout[key];
@@ -562,6 +602,35 @@ export default function Page() {
     setLib((l) => ({ ...l, photos: l.photos.map((p) => (ids.includes(p.id) ? { ...p, ...patch } : p)) }));
   const patchCollection = (id: string, patch: Record<string, any>) =>
     setLib((l) => ({ ...l, collections: l.collections.map((c) => (c.id === id ? { ...c, ...patch } : c)) }));
+
+  useEffect(() => {
+    const el = document.querySelector(".film-thumb.on") as HTMLElement | null;
+    el?.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+  }, [activeId]);
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      const t = ev.target as HTMLElement;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      if (ev.key === "?") { setShowShortcuts((v) => !v); return; }
+      if (ev.key === "Escape") { setShowShortcuts(false); return; }
+      if (!visible.length) return;
+      const idx = Math.max(0, visible.findIndex((p) => p.id === activeId));
+      if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+        ev.preventDefault();
+        const next = visible[Math.min(visible.length - 1, Math.max(0, idx + (ev.key === "ArrowRight" ? 1 : -1)))];
+        if (next) { setActiveId(next.id); setSelected(new Set([next.id])); }
+      } else if (/^[1-5]$/.test(ev.key) && activePhoto) {
+        patchPhoto(activePhoto.id, { rating: Number(ev.key) });
+      } else if ((ev.key.toLowerCase() === "p") && activePhoto) {
+        patchPhoto(activePhoto.id, { flag: activePhoto.flag === "pick" ? "none" : "pick" });
+      } else if ((ev.key.toLowerCase() === "x") && activePhoto) {
+        patchPhoto(activePhoto.id, { flag: activePhoto.flag === "reject" ? "none" : "reject" });
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [visible, activeId, activePhoto]);
 
   const addToCollection = (ids: string[], collectionId: string) => {
     setLib((l) => {
@@ -1136,18 +1205,20 @@ export default function Page() {
   };
 
   /* ---------- login / setup screens ---------- */
-  if (phase === "loading") return <div className="login-wrap"><div className="login-card"><div className="login-mark"><span /></div><h1>Photo Editor</h1><p>Opening your private library…</p></div></div>;
+  if (phase === "loading") return <div className="login-wrap"><div className="login-card"><div className="login-mark"><LogoMark size={52} /></div><h1>Photo Editor</h1><p>Opening your private library…</p></div></div>;
   if (phase === "setup") return (
     <div className="login-wrap"><div className="login-card">
-      <div className="login-mark"><span /></div><h1>Photo Editor</h1>
+      <div className="login-mark"><LogoMark size={52} /></div><h1>Photo Editor</h1>
       <p>Your private photo library.</p>
+      <div className="login-theme">{themeToggle}</div>
       <div className="setup-note">This library is not set up yet, so it stays locked. Add your password in your site settings, then redeploy — after that, this page will ask for that password.</div>
     </div></div>
   );
   if (phase === "locked") return (
     <div className="login-wrap"><form className="login-card" onSubmit={login}>
-      <div className="login-mark"><span /></div><h1>Photo Editor</h1>
+      <div className="login-mark"><LogoMark size={52} /></div><h1>Photo Editor</h1>
       <p>Your private photo library. Nothing here is public until you publish it.</p>
+      <div className="login-theme">{themeToggle}</div>
       {localPreview && <div className="setup-note">Local preview: no password is set on this computer yet, so you can open the library to try it. The live site stays locked until a password is added.</div>}
       {loginError && <div className="error-note">{loginError}</div>}
       {!localPreview && (
@@ -1746,6 +1817,14 @@ export default function Page() {
                 {p.flag !== "none" && <span className={`pick-badge ${p.flag}`}><I d={icon.flag} size={11} />{p.flag === "pick" ? "Pick" : "Reject"}</span>}
                 {edited(p.edits) && <span className="edited-badge">EDITED</span>}
                 {Boolean(px(p).virtualCopyOf) && <span className="edited-badge" style={{ right: "auto", left: 8 }}>VIRTUAL COPY</span>}
+                <span className="card-quick">
+                  <button aria-label={`Develop ${p.name}`} title="Develop"
+                    onClick={(e) => { e.stopPropagation(); setActiveId(p.id); goModule("develop"); }}>
+                    <I d={icon.sliders} size={14} /></button>
+                  <button aria-label={`${p.flag === "pick" ? "Unpick" : "Pick"} ${p.name}`} title="Pick (P)"
+                    onClick={(e) => { e.stopPropagation(); patchPhoto(p.id, { flag: p.flag === "pick" ? "none" : "pick" }); }}>
+                    <I d={icon.flag} size={14} /></button>
+                </span>
                 <button className={`select-dot ${selected.has(p.id) ? "on" : ""}`} aria-label={selected.has(p.id) ? "Deselect photo" : "Select photo"}
                   onClick={(e) => { e.stopPropagation(); setActiveId(p.id); toggleSelect(p.id); }}>
                   {selected.has(p.id) && <I d={icon.check} size={13} />}</button>
@@ -2036,12 +2115,12 @@ export default function Page() {
     position: "fixed", left: 0, right: 0, bottom: 0, top: "auto", width: "100%",
     maxHeight: "86dvh", zIndex: 56, overflow: "auto",
     padding: "10px 16px calc(26px + env(safe-area-inset-bottom))",
-    background: side === "left" ? "#212121" : "#232323",
-    borderTop: "1px solid #4d4d4d", borderRadius: "22px 22px 0 0",
+    background: side === "left" ? "var(--panel-left)" : "var(--panel-right)",
+    borderTop: "1px solid var(--line)", borderRadius: "22px 22px 0 0",
     boxShadow: "0 -18px 50px rgba(0,0,0,.6)",
   } as React.CSSProperties : {
     overflow: "auto", minHeight: 0, padding: "16px 14px 30px",
-    background: side === "left" ? "#212121" : "#232323",
+    background: side === "left" ? "var(--panel-left)" : "var(--panel-right)",
     borderRight: side === "left" ? "1px solid var(--line)" : undefined,
     borderLeft: side === "right" ? "1px solid var(--line)" : undefined,
   };
@@ -2050,7 +2129,7 @@ export default function Page() {
     <div className={`shell ${isMobile ? "is-mobile" : ""}`} style={{ height: "100dvh", overflow: "hidden" }}>
       {/* module bar: identity plate left, modules right (Classic arrangement) */}
       {!layout.barsHide && (<header className="topbar lr-topbar" style={{ flex: "none", padding: "6px 14px" }}>
-        <div className="brand"><div className="brand-mark"><span /></div>
+        <div className="brand"><div className="brand-mark"><LogoMark size={34} /></div>
           <div><h1 style={{ fontSize: 19 }}>Sabrina</h1><small>Private library</small></div></div>
         {isMobile && <>
           <button className="icon-btn top-icon" aria-label="Panels" onClick={() => { setLeftOpen(!leftOpen); setRightOpen(false); }}>
@@ -2072,6 +2151,7 @@ export default function Page() {
           {!isMobile && <button className="icon-btn top-icon" aria-label="Reset layout" title="Reset panel sizes (Tab hides panels, T hides bars)"
             onClick={() => setLayout({ leftW: 232, rightW: 324, filmH: 58, leftHide: false, rightHide: false, barsHide: false })}>
             <I d={icon.panel} size={15} /><span className="btn-label">Layout</span></button>}
+          {themeToggle}
           <button className="icon-btn top-icon" aria-label="Lock" onClick={lock}><I d={icon.lock} size={15} /><span className="btn-label">Lock</span></button>
         </div>
         <nav className="module-picker" aria-label="Module" style={{ margin: 0 }}>
@@ -2164,7 +2244,7 @@ export default function Page() {
       )}
 
       {/* filter bar + filmstrip, present in every module */}
-      {!layout.barsHide && (<div className="bottom-dock" style={{ flex: "none", background: "#1E1E1E", borderTop: "1px solid var(--line)", padding: "0 14px 10px", ["--film-h" as any]: `${layout.filmH}px` }}>
+      {!layout.barsHide && (<div className="bottom-dock" style={{ flex: "none", background: "var(--dock-bg)", borderTop: "1px solid var(--line)", padding: "0 14px 10px", ["--film-h" as any]: `${layout.filmH}px` }}>
         {!isMobile && <div className="resize-handle horizontal" role="separator" aria-label="Resize filmstrip" title="Drag to resize filmstrip"
           onPointerDown={dragLayout("filmH", 34, 120, true)}><span>—</span></div>}
         <div className="filters dock-filters" style={{ margin: 0, gap: 7 }}>
@@ -2249,7 +2329,7 @@ export default function Page() {
         <div style={{ position: "fixed", inset: 0, zIndex: 70, background: "rgba(10,10,10,.62)",
           display: "grid", placeItems: "center", padding: 16 }} role="dialog" aria-label="Export photos"
           onClick={() => setExportOpen(false)}>
-          <div style={{ background: "#262626", border: "1px solid var(--line)", borderRadius: 20,
+          <div style={{ background: "var(--paper)", border: "1px solid var(--line)", borderRadius: 20,
             padding: 22, width: "min(460px, 100%)", maxHeight: "90dvh", overflow: "auto" }}
             onClick={(e) => e.stopPropagation()}>
             <div className="row" style={{ marginBottom: 6 }}>
@@ -2290,6 +2370,28 @@ export default function Page() {
           </div>
         </div>
       )}
+      {showShortcuts && (
+        <div className="shortcuts-scrim" onClick={() => setShowShortcuts(false)}>
+          <div className="shortcuts-card" role="dialog" aria-label="Keyboard shortcuts" onClick={(e) => e.stopPropagation()}>
+            <h3>Keyboard shortcuts</h3>
+            <dl>
+              <div><dt>← →</dt><dd>Previous / next photo</dd></div>
+              <div><dt>1–5</dt><dd>Star rating</dd></div>
+              <div><dt>P / X</dt><dd>Pick / reject</dd></div>
+              <div><dt>\ (hold)</dt><dd>Show original in Develop</dd></div>
+              <div><dt>Tab</dt><dd>Hide / show side panels</dd></div>
+              <div><dt>T</dt><dd>Hide / show top and bottom bars</dd></div>
+              <div><dt>Shift + slider</dt><dd>Fine control</dd></div>
+              <div><dt>Double-click slider label</dt><dd>Reset slider</dd></div>
+              <div><dt>Drag slider number</dt><dd>Scrub value</dd></div>
+              <div><dt>Double-click photo</dt><dd>Zoom Fit / 100%</dd></div>
+              <div><dt>Esc</dt><dd>Back to Library / close</dd></div>
+              <div><dt>?</dt><dd>This overlay</dd></div>
+            </dl>
+            <button className="btn block" onClick={() => setShowShortcuts(false)}>Done</button>
+          </div>
+        </div>
+      )}
       {toast && <div className="toast" role="status">{toast}</div>}
     </div>
   );
@@ -2322,6 +2424,48 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   const [zoomMode, setZoomMode] = useState<"fit" | "50" | "100">("fit");
   const [sheetH, setSheetH] = useState(52);
   const [comparePos, setComparePos] = useState(50);
+  const [showOriginal, setShowOriginal] = useState(false);
+  const [navBox, setNavBox] = useState({ x: 0, y: 0, w: 100, h: 100 });
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const panRef = useRef<{ x: number; y: number; sl: number; st: number; vx: number; vy: number; t: number } | null>(null);
+  const startPan = (ev: React.PointerEvent) => {
+    const el = canvasRef.current; if (!el) return false;
+    if (!(ev.altKey || ev.button === 1)) return false;
+    ev.preventDefault();
+    panRef.current = { x: ev.clientX, y: ev.clientY, sl: el.scrollLeft, st: el.scrollTop, vx: 0, vy: 0, t: performance.now() };
+    return true;
+  };
+  const movePan = (ev: React.PointerEvent) => {
+    const el = canvasRef.current, pan = panRef.current;
+    if (!el || !pan || !ev.buttons) return false;
+    const now = performance.now(), dt = Math.max(1, now - pan.t);
+    pan.vx = (ev.clientX - pan.x) / dt; pan.vy = (ev.clientY - pan.y) / dt;
+    el.scrollLeft = pan.sl - (ev.clientX - pan.x);
+    el.scrollTop = pan.st - (ev.clientY - pan.y);
+    return true;
+  };
+  const endPan = () => {
+    const el = canvasRef.current, pan = panRef.current;
+    panRef.current = null;
+    if (!el || !pan) return;
+    let vx = pan.vx * 16, vy = pan.vy * 16;
+    const glide = () => {
+      if (Math.abs(vx) < 0.4 && Math.abs(vy) < 0.4) return;
+      el.scrollLeft -= vx; el.scrollTop -= vy; vx *= 0.92; vy *= 0.92;
+      requestAnimationFrame(glide);
+    };
+    glide();
+  };
+  useEffect(() => {
+    const down = (ev: KeyboardEvent) => {
+      const t = ev.target as HTMLElement;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
+      if (ev.key === "\\") setShowOriginal(true);
+    };
+    const up = (ev: KeyboardEvent) => { if (ev.key === "\\") setShowOriginal(false); };
+    window.addEventListener("keydown", down); window.addEventListener("keyup", up);
+    return () => { window.removeEventListener("keydown", down); window.removeEventListener("keyup", up); };
+  }, []);
   const [confirming, setConfirming] = useState(false);
   const [advancedUrl, setAdvancedUrl] = useState("");
   const [activeMaskId, setActiveMaskId] = useState<string | null>(null);
@@ -2500,6 +2644,10 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             {(["fit", "50", "100"] as const).map((z) => (
               <button key={z} className={zoomMode === z ? "on" : ""} onClick={() => setZoomMode(z)}>{z === "fit" ? "Fit" : z + "%"}</button>))}
           </span>
+          <button className="icon-btn" aria-label="Hold to show original" title="Hold to show original (or hold \ key)"
+            onPointerDown={() => setShowOriginal(true)} onPointerUp={() => setShowOriginal(false)}
+            onPointerLeave={() => setShowOriginal(false)}>
+            <I d={icon.eye} size={14} /><span className="btn-label">Original</span></button>
           <button className="icon-btn copy-settings-btn" aria-label="Copy settings" onClick={() => onCopySettings(e)}><I d={icon.copy} size={14} /><span className="btn-label">Copy settings</span></button>
           <button className="icon-btn" disabled={!settingsClipboard} onClick={() => {
             if (!settingsClipboard) return;
@@ -2508,19 +2656,41 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           }}><I d={icon.paste} size={14} /> Paste</button>
           <button className="icon-btn" onClick={onClose}><I d={icon.x} size={15} /> Library</button>
         </div>
-        <div className="develop-canvas">
+        <div className="develop-canvas" ref={canvasRef} onScroll={(ev) => {
+          const el = ev.currentTarget;
+          setNavBox({ x: (el.scrollLeft / Math.max(1, el.scrollWidth)) * 100,
+            y: (el.scrollTop / Math.max(1, el.scrollHeight)) * 100,
+            w: (el.clientWidth / Math.max(1, el.scrollWidth)) * 100,
+            h: (el.clientHeight / Math.max(1, el.scrollHeight)) * 100 });
+        }}>
         <div ref={previewRef} className={`preview tool-${tool}`}
           style={{ aspectRatio: String(tool === "crop" ? ratio : previewAspect),
             ["--ar" as any]: String(tool === "crop" ? ratio : previewAspect),
             width: isMobile || zoomMode === "fit" ? undefined : zoomMode === "50" ? "72%" : "150%",
             maxWidth: isMobile || zoomMode === "fit" ? undefined : "none", maxHeight: isMobile || zoomMode === "fit" ? undefined : "none", flex: "none" }}
-          onDoubleClick={() => setZoomMode((z) => z === "fit" ? "100" : "fit")}
-          onPointerDown={(ev) => { ev.currentTarget.setPointerCapture(ev.pointerId); onPreviewPointer(ev, true); }}
-          onPointerMove={(ev) => { if (ev.buttons) onPreviewPointer(ev, false); }}>
-          <img src={photo.src} alt={photo.name} draggable={false}
+          onDoubleClick={(ev) => {
+            const box = ev.currentTarget.getBoundingClientRect();
+            const fx = (ev.clientX - box.left) / box.width, fy = (ev.clientY - box.top) / box.height;
+            setZoomMode((z) => z === "fit" ? "100" : "fit");
+            requestAnimationFrame(() => setTimeout(() => {
+              const el = canvasRef.current; if (!el) return;
+              el.scrollTo({ left: fx * el.scrollWidth - el.clientWidth / 2,
+                top: fy * el.scrollHeight - el.clientHeight / 2, behavior: "smooth" });
+            }, 60));
+          }}
+          onPointerDown={(ev) => { ev.currentTarget.setPointerCapture(ev.pointerId); if (!startPan(ev)) onPreviewPointer(ev, true); }}
+          onPointerMove={(ev) => { if (ev.buttons && !movePan(ev)) onPreviewPointer(ev, false); }}
+          onPointerUp={endPan}>
+          <img key={photo.id} className="photo-fade" src={photo.src} alt={photo.name} draggable={false}
             onLoad={(ev) => setRatio(ev.currentTarget.naturalWidth / ev.currentTarget.naturalHeight)}
             style={tool === "crop" ? {} : imgStyle} />
           {advancedUrl && tool !== "crop" && <img src={advancedUrl} alt="" draggable={false} className="advanced-layer" />}
+          {showOriginal && (
+            <div className="before-layer original-hold">
+              <img src={photo.src} alt="" draggable={false} style={originalStyle} />
+              <span className="compare-tag before">Original</span>
+            </div>
+          )}
           {tool === "compare" && (
             <>
               <div className="before-layer" style={{ clipPath: `inset(0 ${100 - comparePos}% 0 0)` }}>
@@ -2568,6 +2738,13 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             <span className="heal-source" style={{ left: `${activeHeal.sx}%`, top: `${activeHeal.sy}%` }} title="Source" />
           )}
         </div>
+        {zoomMode === "100" && !isMobile && (
+          <div className="navigator" aria-hidden="true">
+            <img src={photo.src} alt="" draggable={false} />
+            <span className="navigator-box" style={{ left: `${navBox.x}%`, top: `${navBox.y}%`,
+              width: `${Math.min(100, navBox.w)}%`, height: `${Math.min(100, navBox.h)}%` }} />
+          </div>
+        )}
         <p className="preview-hint">
           {tool === "crop" ? "Drag the crop frame or its corner handles. Choose an aspect ratio, straighten, flip or rotate in the Crop section."
             : tool === "redeye" ? "Tap each red pupil to remove the red flash reflection."
