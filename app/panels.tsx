@@ -220,7 +220,7 @@ const STATUS_LABEL: Record<QueueItem["status"], string> = {
 export function PublishQueuePanel({ candidates, candidateLabel, queue, publishInfo, mode, busy, photos,
   coverFor, onSaveCover, onQueue, onProcess, onSyncCover, onRemove, onClearPublished, say, compact }: {
   candidates: Photo[]; candidateLabel: string; queue: QueueItem[];
-  publishInfo: { configured: boolean; sections: Section[] } | null;
+  publishInfo: { configured: boolean; sections: Section[]; reason?: string } | null;
   mode: "device" | "cloud"; busy: string; photos: Photo[];
   coverFor: (t: "collection" | "section", id: string, name: string) => CoverCrop | null;
   onSaveCover: (c: CoverCrop) => void;
@@ -264,7 +264,14 @@ export function PublishQueuePanel({ candidates, candidateLabel, queue, publishIn
           <p>{publishInfo === null ? "Checking your portfolio sections…"
             : configured
               ? `Queue ${candidateLabel} for a portfolio section, then process the queue. Edited copies are published; private originals stay here.`
-              : `Publishing is not connected yet (setup needed), so nothing can go public from here. You can still queue ${candidateLabel} for a section by name — the queue is stored ${mode === "cloud" ? "in your library" : "on this device"} and will be ready to process once the portfolio connection is set up. Exporting works now.`}
+              : `Publishing is not connected yet (setup needed), so nothing can go public from here. You can still queue ${candidateLabel} for a section by name — the queue is stored ${mode === "cloud" ? "in your library" : "on this device"} and will be ready to process once the portfolio connection is set up. Exporting works now.${
+                  publishInfo?.reason === "portfolio-token-missing"
+                    ? " What is missing: the portfolio photo storage token (PORTFOLIO_BLOB_READ_WRITE_TOKEN) in the site settings, then a redeploy."
+                    : publishInfo?.reason === "database-missing"
+                      ? " What is missing: the library database connection (DATABASE_URL) in the site settings, then a redeploy."
+                      : publishInfo?.reason === "portfolio-database-error"
+                        ? " The portfolio database could not be reached just now — this panel rechecks when you come back to the tab."
+                        : ""}`}
           </p>
           <div className="row wrap">
             {configured ? (
@@ -359,7 +366,7 @@ export function Section({ title, children, onReset, defaultOpen = false }: {
         </button>
         {onReset && <button className="mini-link" onClick={onReset}>Reset</button>}
       </div>
-      <div className={`dev-section-collapse ${open ? "open" : ""}`} aria-hidden={!open}>
+      <div className={`dev-section-collapse ${open ? "open" : ""}`} aria-hidden={!open} inert={!open}>
         <div className="dev-section-inner"><div className="dev-section-body">{children}</div></div>
       </div>
     </section>

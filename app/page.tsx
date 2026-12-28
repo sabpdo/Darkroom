@@ -363,32 +363,40 @@ export default function Page() {
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [busy, setBusy] = useState("");
   const [settingsClipboard, setSettingsClipboard] = useState<Edits | null>(null);
-  const [publishInfo, setPublishInfo] = useState<{ configured: boolean; sections: PortfolioSection[] } | null>(null);
+  const [publishInfo, setPublishInfo] = useState<{ configured: boolean; sections: PortfolioSection[]; reason?: string } | null>(null);
   const [isMobile, setIsMobile] = useState(false);
   const [leftOpen, setLeftOpen] = useState(false);
   const [layout, setLayout] = useState({ leftW: 232, rightW: 324, filmH: 58, leftHide: false, rightHide: false, barsHide: false });
   useEffect(() => { try { const raw = localStorage.getItem("lr-layout-v1"); if (raw) setLayout((l) => ({ ...l, ...JSON.parse(raw) })); } catch {} }, []);
   useEffect(() => { try { localStorage.setItem("lr-layout-v1", JSON.stringify(layout)); } catch {} }, [layout]);
   const [themePref, setThemePref] = useState<ThemePref>("dark");
+  const [themeReady, setThemeReady] = useState(false);
   useEffect(() => {
     try { const t = localStorage.getItem("lr-theme"); if (t === "dark" || t === "light" || t === "system") setThemePref(t); } catch {}
+    setThemeReady(true);
   }, []);
   useEffect(() => {
+    // Wait for the saved choice to load: applying the default first would
+    // flash dark over a saved light theme and briefly overwrite storage.
+    if (!themeReady) return;
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const apply = () => {
       const dark = themePref === "dark" || (themePref === "system" && mq.matches);
       document.documentElement.dataset.theme = dark ? "dark" : "light";
       document.documentElement.style.colorScheme = dark ? "dark" : "light";
+      // Browser chrome follows the chosen app theme, not just the OS setting.
+      document.querySelectorAll('meta[name="theme-color"]').forEach((m) =>
+        m.setAttribute("content", dark ? "#181818" : "#FAF6EF"));
     };
     apply();
     try { localStorage.setItem("lr-theme", themePref); } catch {}
     mq.addEventListener("change", apply);
     return () => mq.removeEventListener("change", apply);
-  }, [themePref]);
+  }, [themePref, themeReady]);
   const themeToggle = (
     <div className="theme-toggle" role="group" aria-label="Theme">
       {([["light", icon.sun, "Light"], ["dark", icon.moon, "Dark"], ["system", icon.auto, "Auto"]] as const).map(([v, d, label]) => (
-        <button key={v} className={themePref === v ? "on" : ""} aria-pressed={themePref === v}
+        <button type="button" key={v} className={themePref === v ? "on" : ""} aria-pressed={themePref === v}
           aria-label={`${label} theme`} title={`${label} theme`} onClick={() => setThemePref(v)}>
           <I d={d} size={15} /></button>
       ))}
@@ -478,8 +486,8 @@ export default function Page() {
   // redeploy). Refetch on focus/visibility so "Setup needed" never goes stale.
   const refreshPublishInfo = useCallback(() => {
     fetch("/api/publish", { cache: "no-store" }).then((r) => r.json())
-      .then((d) => setPublishInfo({ configured: Boolean(d.configured), sections: d.sections || [] }))
-      .catch(() => setPublishInfo({ configured: false, sections: [] }));
+      .then((d) => setPublishInfo({ configured: Boolean(d.configured), sections: d.sections || [], reason: d.reason }))
+      .catch(() => setPublishInfo({ configured: false, sections: [], reason: "unreachable" }));
   }, []);
   useEffect(() => {
     const onWake = () => { if (loadedRef.current && document.visibilityState === "visible") refreshPublishInfo(); };
@@ -499,7 +507,12 @@ export default function Page() {
 
   useEffect(() => {
     if (!loadedRef.current || phase !== "open") return;
-    if (mode === "device") { idbPut(lib); setSaveState("Saved on this device"); return; }
+    // Debounced in both modes: a slider drag changes the library many times
+    // a second, and writing the whole library each time causes lag.
+    if (mode === "device") {
+      const t = setTimeout(() => { idbPut(lib); setSaveState("Saved on this device"); }, 700);
+      return () => clearTimeout(t);
+    }
     setSaveState("Saving…");
     const t = setTimeout(async () => {
       try {
@@ -1232,10 +1245,10 @@ export default function Page() {
       <p>Your private photo library. Nothing here is public until you publish it.</p>
       <div className="login-theme">{themeToggle}</div>
       {localPreview && <div className="setup-note">Local preview: no password is set on this computer yet, so you can open the library to try it. The live site stays locked until a password is added.</div>}
-      {loginError && <div className="error-note">{loginError}</div>}
+      {loginError && <div className="error-note" role="alert">{loginError}</div>}
       {!localPreview && (
         <div className="field"><label htmlFor="pw">Password</label>
-          <input id="pw" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Your private password" autoFocus /></div>
+          <input id="pw" type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Your private password" autoFocus /></div>
       )}
       <button className="btn block" type="submit"><I d={icon.lock} /> {localPreview ? "Open local preview" : "Open my library"}</button>
     </form></div>

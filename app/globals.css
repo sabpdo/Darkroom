@@ -1336,3 +1336,16 @@ input[type=range]::-moz-range-thumb{width:11px;height:11px;background:#d9d9d9;bo
   .editor-head>*{flex:none}
   .theme-toggle button{width:24px}
 }
+
+/* ---- audit fixes (Dec 27, 2026): tap targets + iOS input zoom ---- */
+/* Login theme buttons were 24-28px; the login card has room for 40px. */
+.login-theme .theme-toggle button{width:40px;height:40px}
+/* Card rating stars were 15px targets. */
+.stars button{width:21px;height:24px;padding:2px}
+@media (max-width:900px){
+  /* Text inputs under 16px make iOS Safari zoom the page on focus. */
+  .login-card .field input,.filter-bar .search input,.search input,
+  .new-collection input{font-size:16px}
+  .mini-link{min-height:36px;padding:8px 6px}
+  .stars button{width:23px;height:28px}
+}

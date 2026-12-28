@@ -20,6 +20,10 @@ export async function GET(req: Request) {
         "Content-Type": result.blob.contentType || "image/jpeg",
         "Cache-Control": "private, max-age=3600",
         "Content-Disposition": "inline",
+        // An uploaded SVG must never run script in this origin if opened
+        // directly; sandboxing does not affect <img> display.
+        "Content-Security-Policy": "sandbox",
+        "X-Content-Type-Options": "nosniff",
       },
     });
   } catch {

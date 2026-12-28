@@ -4,6 +4,7 @@ export const metadata: Metadata = {
   title: "Sabrina — Lightroom",
   description: "A private photo library for Sabrina Do.",
   robots: { index: false, follow: false },
+  appleWebApp: { capable: true, title: "Lightroom", statusBarStyle: "black-translucent" },
 };
 export const viewport: Viewport = {
   width: "device-width",
