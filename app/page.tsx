@@ -351,6 +351,26 @@ export default function Page() {
   const [publishInfo, setPublishInfo] = useState<{ configured: boolean; sections: PortfolioSection[] } | null>(null);
   const [isMobile, setIsMobile] = useState(false);
   const [leftOpen, setLeftOpen] = useState(false);
+  const [layout, setLayout] = useState({ leftW: 232, rightW: 324, filmH: 58, leftHide: false, rightHide: false, barsHide: false });
+  useEffect(() => { try { const raw = localStorage.getItem("lr-layout-v1"); if (raw) setLayout((l) => ({ ...l, ...JSON.parse(raw) })); } catch {} }, []);
+  useEffect(() => { try { localStorage.setItem("lr-layout-v1", JSON.stringify(layout)); } catch {} }, [layout]);
+  const dragLayout = (key: "leftW" | "rightW" | "filmH", min: number, max: number, invert = false) =>
+    (ev: React.PointerEvent) => {
+      ev.preventDefault(); const start = key === "filmH" ? ev.clientY : ev.clientX; const orig = layout[key];
+      const move = (e: PointerEvent) => { const d = (key === "filmH" ? e.clientY : e.clientX) - start;
+        setLayout((l) => ({ ...l, [key]: Math.round(Math.min(max, Math.max(min, orig + (invert ? -d : d)))) })); };
+      const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
+      window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
+    };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+      if (e.key === "Tab") { e.preventDefault(); setLayout((l) => ({ ...l, leftHide: !(l.leftHide && l.rightHide), rightHide: !(l.leftHide && l.rightHide) })); }
+      else if (e.key.toLowerCase() === "t" && !e.metaKey && !e.ctrlKey) setLayout((l) => ({ ...l, barsHide: !l.barsHide }));
+    };
+    window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey);
+  }, []);
   const [rightOpen, setRightOpen] = useState(false);
   const [online, setOnline] = useState(true);
   const [watchName, setWatchName] = useState("");
@@ -2029,7 +2049,7 @@ export default function Page() {
   return (
     <div className={`shell ${isMobile ? "is-mobile" : ""}`} style={{ height: "100dvh", overflow: "hidden" }}>
       {/* module bar: identity plate left, modules right (Classic arrangement) */}
-      <header className="topbar" style={{ flex: "none", padding: "10px 16px" }}>
+      {!layout.barsHide && (<header className="topbar lr-topbar" style={{ flex: "none", padding: "6px 14px" }}>
         <div className="brand"><div className="brand-mark"><span /></div>
           <div><h1 style={{ fontSize: 19 }}>Sabrina</h1><small>Private library</small></div></div>
         {isMobile && <>
@@ -2049,6 +2069,9 @@ export default function Page() {
           )}
           <button className="btn small import-btn" onClick={() => fileRef.current?.click()} disabled={Boolean(busy)}>
             <I d={icon.upload} size={15} /><span className="btn-label">{busy || "Import"}</span></button>
+          {!isMobile && <button className="icon-btn top-icon" aria-label="Reset layout" title="Reset panel sizes (Tab hides panels, T hides bars)"
+            onClick={() => setLayout({ leftW: 232, rightW: 324, filmH: 58, leftHide: false, rightHide: false, barsHide: false })}>
+            <I d={icon.panel} size={15} /><span className="btn-label">Layout</span></button>}
           <button className="icon-btn top-icon" aria-label="Lock" onClick={lock}><I d={icon.lock} size={15} /><span className="btn-label">Lock</span></button>
         </div>
         <nav className="module-picker" aria-label="Module" style={{ margin: 0 }}>
@@ -2065,7 +2088,9 @@ export default function Page() {
           onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = ""; }} />
         <input ref={catalogRef} type="file" hidden accept="application/json,.json"
           onChange={(e) => { if (e.target.files?.[0]) importCatalog(e.target.files[0]); e.target.value = ""; }} />
-      </header>
+      </header>)}
+      {layout.barsHide && <button className="bars-show" aria-label="Show top and bottom bars (T)" title="Show bars (T)"
+        onClick={() => setLayout((l) => ({ ...l, barsHide: false }))}>▾</button>}
 
       {isMobile && (leftOpen || rightOpen) && (
         <div className="sheet-scrim" aria-hidden="true"
@@ -2097,12 +2122,12 @@ export default function Page() {
             onDuplicate={() => duplicateInto([activePhoto.id], activeCollection?.id || null, true)}
             onExport={() => exportPhoto(activePhoto)}
             onDelete={() => { deletePhotos([activePhoto.id]); setModule("library"); }}
-            say={say} />
+            say={say} layout={layout} setLayout={setLayout} dragLayout={dragLayout} isMobile={isMobile} />
         </div>
       ) : (
-        <div style={{ flex: 1, minHeight: 0, display: "grid",
-          gridTemplateColumns: isMobile ? "1fr" : "248px minmax(0,1fr) 312px" }}>
-          {(!isMobile || leftOpen) && (
+        <div className="lr-grid" style={{ flex: 1, minHeight: 0, display: "grid",
+          gridTemplateColumns: isMobile ? "1fr" : `${layout.leftHide ? 0 : layout.leftW}px 6px minmax(0,1fr) 6px ${layout.rightHide ? 0 : layout.rightW}px` }}>
+          {(!isMobile && !layout.leftHide || isMobile && leftOpen) && (
             <aside className="sidebar" style={{ ...panelStyle("left"), position: isMobile ? "fixed" : "static", maxHeight: isMobile ? "86dvh" : "none" }}
               aria-label={`${module} panels`}>
               {isMobile && <><span className="sheet-grab" aria-hidden="true" />
@@ -2111,6 +2136,9 @@ export default function Page() {
               {leftPanel()}
             </aside>
           )}
+          {!isMobile && <div className="resize-handle vertical" role="separator" aria-label="Resize left panel" title="Drag to resize · double-click to hide/show"
+            onPointerDown={dragLayout("leftW", 180, 400)}
+            onDoubleClick={() => setLayout((l) => ({ ...l, leftHide: !l.leftHide }))}><span>{layout.leftHide ? "›" : "‹"}</span></div>}
           {module === "library" ? libraryCenter
             : module === "map" ? mapCenter()
             : module === "book" ? bookCenter
@@ -2121,7 +2149,10 @@ export default function Page() {
                 <p>Import a photo in Library, then come back to Develop.</p>
                 <button className="btn" onClick={() => goModule("library")}>Go to Library</button>
               </div></main>}
-          {(!isMobile || rightOpen) && (
+          {!isMobile && <div className="resize-handle vertical" role="separator" aria-label="Resize right panel" title="Drag to resize · double-click to hide/show"
+            onPointerDown={dragLayout("rightW", 260, 480, true)}
+            onDoubleClick={() => setLayout((l) => ({ ...l, rightHide: !l.rightHide }))}><span>{layout.rightHide ? "‹" : "›"}</span></div>}
+          {(!isMobile && !layout.rightHide || isMobile && rightOpen) && (
             <aside style={panelStyle("right")} aria-label={`${module} adjustments`}>
               {isMobile && <><span className="sheet-grab" aria-hidden="true" />
                 <button className="icon-btn sheet-close" onClick={() => setRightOpen(false)}>
@@ -2133,7 +2164,9 @@ export default function Page() {
       )}
 
       {/* filter bar + filmstrip, present in every module */}
-      <div className="bottom-dock" style={{ flex: "none", background: "#1E1E1E", borderTop: "1px solid var(--line)", padding: "8px 14px 10px" }}>
+      {!layout.barsHide && (<div className="bottom-dock" style={{ flex: "none", background: "#1E1E1E", borderTop: "1px solid var(--line)", padding: "0 14px 10px", ["--film-h" as any]: `${layout.filmH}px` }}>
+        {!isMobile && <div className="resize-handle horizontal" role="separator" aria-label="Resize filmstrip" title="Drag to resize filmstrip"
+          onPointerDown={dragLayout("filmH", 34, 120, true)}><span>—</span></div>}
         <div className="filters dock-filters" style={{ margin: 0, gap: 7 }}>
           {(["all", "pick", "reject", "none"] as const).map((f) => (
             <button key={f} className={`filter-btn ${flagFilter === f ? "on" : ""}`} onClick={() => setFlagFilter(f)}>
@@ -2163,7 +2196,8 @@ export default function Page() {
             Filmstrip is empty for this filter.</span>}
           {visible.map((ph) => (
             <button key={ph.id} className={`film-thumb ${activePhoto?.id === ph.id ? "on" : ""}`}
-              style={selected.has(ph.id) ? { boxShadow: "0 0 0 2px var(--accent)" } : undefined}
+              style={{ height: isMobile ? undefined : layout.filmH, width: isMobile ? undefined : Math.round(layout.filmH * 1.4),
+                boxShadow: selected.has(ph.id) ? "0 0 0 2px var(--accent)" : undefined }}
               onClick={(e) => { setActiveId(ph.id);
                 if (e.metaKey || e.ctrlKey) toggleSelect(ph.id); }}
               onDoubleClick={() => { setActiveId(ph.id); goModule("develop"); }}
@@ -2172,10 +2206,11 @@ export default function Page() {
               {ph.flag === "pick" && <span className="film-flag pick" />}
               {ph.flag === "reject" && <span className="film-flag reject" />}
               {edited(ph.edits) && <span className="film-flag" style={{ left: "auto", right: 4, background: "var(--accent)" }} />}
+              <span className="film-name">{ph.name}{ph.rating ? ` · ${"★".repeat(ph.rating)}` : ""}</span>
             </button>
           ))}
         </div>
-      </div>
+      </div>)}
 
       {selectedIds.length > 0 && module === "library" && (
         <div className="bulk-bar">
@@ -2265,7 +2300,11 @@ type EditorTool = "focal" | "compare" | "crop" | "brush" | "heal" | "redeye";
 function Editor({ photo, collections, activeCollection, presets, mode, publishPanel, filmstrip,
   onSelectPhoto, settingsClipboard, onCopySettings,
   onClose, onPatch, onToggleCollection, onCopy, onDuplicate, onExport, onDelete,
-  onSavePreset, onDeletePreset, onImportPresets, onSetCollectionCover, say, leftExtra, rightExtra }: {
+  onSavePreset, onDeletePreset, onImportPresets, onSetCollectionCover, say, leftExtra, rightExtra, layout, setLayout, dragLayout, isMobile }: {
+  layout: { leftW: number; rightW: number; filmH: number; leftHide: boolean; rightHide: boolean; barsHide: boolean };
+  setLayout: React.Dispatch<React.SetStateAction<{ leftW: number; rightW: number; filmH: number; leftHide: boolean; rightHide: boolean; barsHide: boolean }>>;
+  dragLayout: (key: "leftW" | "rightW" | "filmH", min: number, max: number, invert?: boolean) => (ev: React.PointerEvent) => void;
+  isMobile: boolean;
   photo: Photo; collections: Collection[]; activeCollection: Collection | null;
   presets: Preset[]; mode: "device" | "cloud"; publishPanel: React.ReactNode;
   filmstrip: Photo[]; onSelectPhoto: (id: string) => void;
@@ -2280,6 +2319,8 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
 }) {
   const [ratio, setRatio] = useState(4 / 3);
   const [tool, setTool] = useState<EditorTool>("focal");
+  const [zoomMode, setZoomMode] = useState<"fit" | "50" | "100">("fit");
+  const [sheetH, setSheetH] = useState(52);
   const [comparePos, setComparePos] = useState(50);
   const [confirming, setConfirming] = useState(false);
   const [advancedUrl, setAdvancedUrl] = useState("");
@@ -2414,8 +2455,9 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
 
   return (
     <div className="develop" role="region" aria-label={`Develop ${photo.name}`}
-      style={{ position: "relative", inset: "auto", zIndex: "auto", flex: 1, minHeight: 0, width: "100%" }}>
-      <aside className="develop-left">
+      style={{ position: "relative", inset: "auto", zIndex: "auto", flex: 1, minHeight: 0, width: "100%",
+        gridTemplateColumns: isMobile ? undefined : `${layout.leftHide ? 0 : layout.leftW}px 6px minmax(0,1fr) 6px ${layout.rightHide ? 44 : layout.rightW + 44}px` }}>
+      {(!isMobile && !layout.leftHide || isMobile) && (<aside className="develop-left">
         <div className="side-label">Presets</div>
         {presets.length === 0
           ? <p className="side-note">No presets yet. Save one from the Presets section.</p>
@@ -2445,11 +2487,19 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           say("Settings pasted onto this photo. Masks, healing and crop position stayed with this photo.");
         }}><I d={icon.paste} size={15} /><span className="grow">Paste settings</span></button>
         {leftExtra}
-      </aside>
+      </aside>)}
+      {!isMobile && <div className="resize-handle vertical" role="separator" aria-label="Resize left panel" title="Drag to resize · double-click to hide/show"
+        onPointerDown={dragLayout("leftW", 180, 400)}
+        onDoubleClick={() => setLayout((l) => ({ ...l, leftHide: !l.leftHide }))}><span>{layout.leftHide ? "›" : "‹"}</span></div>}
 
       <main className="develop-center">
         <div className="editor-head">
           <h3>{photo.name}</h3>
+          <span className="exif-line">{[ (photo as any).exif?.iso ? `ISO ${(photo as any).exif.iso}` : "", (photo as any).exif?.fNumber ? `f/${(photo as any).exif.fNumber}` : "", (photo as any).exif?.focalLength ? `${(photo as any).exif.focalLength}mm` : "", (photo as any).width ? `${(photo as any).width}×${(photo as any).height}` : ""].filter(Boolean).join("  ")}</span>
+          <span className="zoom-seg" role="group" aria-label="Photo zoom">
+            {(["fit", "50", "100"] as const).map((z) => (
+              <button key={z} className={zoomMode === z ? "on" : ""} onClick={() => setZoomMode(z)}>{z === "fit" ? "Fit" : z + "%"}</button>))}
+          </span>
           <button className="icon-btn copy-settings-btn" aria-label="Copy settings" onClick={() => onCopySettings(e)}><I d={icon.copy} size={14} /><span className="btn-label">Copy settings</span></button>
           <button className="icon-btn" disabled={!settingsClipboard} onClick={() => {
             if (!settingsClipboard) return;
@@ -2461,7 +2511,10 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         <div className="develop-canvas">
         <div ref={previewRef} className={`preview tool-${tool}`}
           style={{ aspectRatio: String(tool === "crop" ? ratio : previewAspect),
-            ["--ar" as any]: String(tool === "crop" ? ratio : previewAspect) }}
+            ["--ar" as any]: String(tool === "crop" ? ratio : previewAspect),
+            width: isMobile || zoomMode === "fit" ? undefined : zoomMode === "50" ? "72%" : "150%",
+            maxWidth: isMobile || zoomMode === "fit" ? undefined : "none", maxHeight: isMobile || zoomMode === "fit" ? undefined : "none", flex: "none" }}
+          onDoubleClick={() => setZoomMode((z) => z === "fit" ? "100" : "fit")}
           onPointerDown={(ev) => { ev.currentTarget.setPointerCapture(ev.pointerId); onPreviewPointer(ev, true); }}
           onPointerMove={(ev) => { if (ev.buttons) onPreviewPointer(ev, false); }}>
           <img src={photo.src} alt={photo.name} draggable={false}
@@ -2563,7 +2616,32 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         </div>
       </main>
 
-      <aside className="develop-right" aria-label="Develop adjustments">
+      {!isMobile && <div className="resize-handle vertical" role="separator" aria-label="Resize right panel" title="Drag to resize · double-click to hide/show"
+        onPointerDown={dragLayout("rightW", 260, 480, true)}
+        onDoubleClick={() => setLayout((l) => ({ ...l, rightHide: !l.rightHide }))}><span>{layout.rightHide ? "‹" : "›"}</span></div>}
+      <div className="develop-right-wrap">
+      {!isMobile && (
+        <nav className="icon-rail" aria-label="Develop tools">
+          {([[ "focal", "Focal", icon.eye], ["compare", "Compare", icon.compare], ["crop", "Crop", icon.crop],
+             ["brush", "Mask", icon.brush], ["heal", "Heal", icon.heal], ["redeye", "Red-eye", icon.eye]] as const).map(([t, label, ic]) => (
+            <button key={t} title={label} aria-label={label} className={tool === t ? "on" : ""} onClick={() => setTool(t)}>
+              <I d={ic} size={19} /></button>))}
+          <span className="rail-spacer" />
+          <button title="Reset all edits" aria-label="Reset all edits"
+            onClick={() => { onPatch({ edits: defaultEdits() }); say("All edits reset."); }}><I d={icon.undo} size={18} /></button>
+        </nav>)}
+      {(!isMobile && !layout.rightHide || isMobile) && (
+      <aside className="develop-right" aria-label="Develop adjustments"
+        style={isMobile ? { maxHeight: `${sheetH}dvh` } : undefined}>
+        {isMobile && <div className="sheet-drag" aria-label="Drag to resize adjustments sheet"
+          onPointerDown={(ev) => { ev.preventDefault(); const y0 = ev.clientY, h0 = sheetH;
+            const move = (e2: PointerEvent) => setSheetH(Math.min(88, Math.max(24, h0 + (y0 - e2.clientY) / window.innerHeight * 100)));
+            const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up);
+              setSheetH((h) => h < 38 ? 28 : h < 66 ? 52 : 84); };
+            window.addEventListener("pointermove", move); window.addEventListener("pointerup", up); }}><span /></div>}
+        <div className="edit-head"><span>Edit</span>
+          <button className="auto-btn" onClick={() => { setEdit({ exposure: 8, contrast: 12, basic: { ...e.basic, highlights: -18, shadows: 18, whites: 8, blacks: -8, vibrance: 10 } }); say("Auto tone applied. Fine-tune with the sliders."); }}>Auto</button>
+        </div>
         <Histogram photo={{ ...photo, edits: e }} />
         <div className="tool-strip" role="tablist" aria-label="Develop tools">
           {([["focal", "Focal", icon.eye], ["compare", "Compare", icon.compare], ["crop", "Crop", icon.crop],
@@ -2574,9 +2652,9 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             </button>
           ))}
         </div>
-        <Section title="Basic" defaultOpen={true} onReset={() => setEdit({ basic: defaultEdits().basic, exposure: 0, contrast: 0, saturation: 0 })}>
+        <Section title="Light" defaultOpen={true} onReset={() => setEdit({ basic: defaultEdits().basic, exposure: 0, contrast: 0, saturation: 0 })}>
 
-        <p className="hint-text" style={{ marginTop: 0 }}>White balance and tone. These are honest canvas approximations on your JPEG/PNG, not RAW development.</p>
+        <p className="hint-text" style={{ marginTop: 0 }}>Profile: Color · White balance and tone. Canvas approximations on your JPEG/PNG, not RAW development.</p>
         {slider("Temp", e.basic.temp, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, temp: v } }))}
         {slider("Tint", e.basic.tint, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, tint: v } }))}
         {slider("Exposure", e.exposure, -100, 100, 1, signed, (v) => setEdit({ exposure: v }))}
@@ -2880,7 +2958,8 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         <div style={{ height: 14 }} />
         {publishPanel}
 </Section>
-      </aside>
+      </aside>)}
+      </div>
     </div>
   );
 }

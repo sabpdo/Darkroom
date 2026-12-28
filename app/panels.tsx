@@ -47,8 +47,8 @@ export function Histogram({ photo }: { photo: Photo }) {
         const c = canvasRef.current, x = c.getContext("2d")!;
         const W = c.width, H = c.height;
         x.clearRect(0, 0, W, H);
-        x.fillStyle = "#FFFDF8"; x.fillRect(0, 0, W, H);
-        x.strokeStyle = "#E4DACA";
+        x.fillStyle = "#1a1a1a"; x.fillRect(0, 0, W, H);
+        x.strokeStyle = "#333";
         [0.25, 0.5, 0.75].forEach((f) => { x.beginPath(); x.moveTo(W * f, 0); x.lineTo(W * f, H); x.stroke(); });
         const peak = Math.max(1, ...d.lum.slice(3, 253));
         const draw = (arr: number[], fill: string) => {
@@ -68,7 +68,7 @@ export function Histogram({ photo }: { photo: Photo }) {
           const px = (i / 255) * W, py = H - v * (H - 4);
           i === 0 ? x.moveTo(px, py) : x.lineTo(px, py);
         }
-        x.strokeStyle = "rgba(43,38,32,.85)"; x.lineWidth = 1.4; x.stroke();
+        x.strokeStyle = "rgba(240,240,240,.9)"; x.lineWidth = 1.4; x.stroke();
       } catch { /* histogram is advisory; editing still works */ }
     }, 180);
     return () => { alive = false; clearTimeout(t); };
