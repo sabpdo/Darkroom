@@ -1,5 +1,4 @@
 import { neon } from "@neondatabase/serverless";
-import { normalizeLibrary, type Library } from "./types";
 
 // Lightroom's own Neon database (DATABASE_URL / POSTGRES_URL). Lightroom
 // state lives in its own table there.
@@ -22,6 +21,8 @@ export function sql() {
     const s = neon(dbUrl());
     ready = (async () => {
       await s`CREATE TABLE IF NOT EXISTS sabrina_lightroom_state(id text primary key, data jsonb, updated_at timestamptz DEFAULT now())`;
+      await s`CREATE TABLE IF NOT EXISTS darkroom_users(id text primary key, email text unique not null, password_hash text not null, is_owner boolean not null default false, created_at bigint not null default 0)`;
+      await s`CREATE TABLE IF NOT EXISTS darkroom_sessions(token_hash text primary key, user_id text not null, expires_at bigint not null)`;
       return s;
     })().catch((e) => { ready = null; throw e; });
   }
@@ -36,38 +37,4 @@ export function portfolioSql() {
       .catch((e) => { portfolioReady = null; throw e; });
   }
   return portfolioReady;
-}
-
-export async function getLibrary(): Promise<Library | null> {
-  const s = await sql();
-  if (!s) return null;
-  const rows = await s`SELECT data FROM sabrina_lightroom_state WHERE id='library'`;
-  const d = rows[0]?.data;
-  if (!d || !Array.isArray(d.photos) || !Array.isArray(d.collections)) return normalizeLibrary(null);
-  return normalizeLibrary(d);
-}
-
-export async function saveLibrary(lib: Library) {
-  const s = await sql();
-  if (!s) throw new Error("not-configured");
-  // Never persist on-device data URLs to the cloud row.
-  const norm = normalizeLibrary(lib);
-  const clean: Library = {
-    version: norm.version, catalogName: norm.catalogName,
-    collections: norm.collections.slice(0, 500),
-    photos: norm.photos.slice(0, 5000).map((p) => ({
-      ...p, smartPreview: undefined,
-      src: p.pathname ? `/api/photo?path=${encodeURIComponent(p.pathname)}` : (p.src?.startsWith("data:") ? "" : p.src || ""),
-    })),
-    // Presets, publish queue, cover crops, shared albums and backup
-    // metadata sync with the library. Smart previews stay on-device.
-    presets: norm.presets.slice(0, 200),
-    publishQueue: norm.publishQueue.slice(-500),
-    coverCrops: norm.coverCrops.slice(0, 500),
-    sharedAlbums: (norm.sharedAlbums || []).slice(0, 200),
-    backups: (norm.backups || []).slice(-100),
-  };
-  await s`INSERT INTO sabrina_lightroom_state(id,data,updated_at) VALUES('library',${JSON.stringify(clean)}::jsonb,now())
-          ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data, updated_at=now()`;
-  return clean;
 }

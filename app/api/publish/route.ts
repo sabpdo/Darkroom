@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { del, put } from "@vercel/blob";
-import { isAuthed } from "@/lib/auth";
+import { currentUser } from "@/lib/auth";
 import { portfolioDbUrl, portfolioSql } from "@/lib/server-store";
 export const dynamic = "force-dynamic";
 
@@ -34,7 +34,12 @@ const publishToken = () => (process.env.PORTFOLIO_BLOB_READ_WRITE_TOKEN || "").t
 const publishConfigured = () => Boolean(portfolioDbUrl() && publishToken());
 
 export async function GET() {
-  if (!(await isAuthed())) return NextResponse.json({ error: "Locked." }, { status: 401 });
+  const user = await currentUser();
+  if (!user) return NextResponse.json({ error: "Locked." }, { status: 401 });
+  if (!user.isOwner)
+    return NextResponse.json(
+      { error: "Only the owner account can publish to the portfolio.", configured: false, sections: [], reason: "owner-only" },
+      { status: 403 });
   if (!publishConfigured())
     return NextResponse.json({ configured: false, sections: [],
       reason: !publishToken() ? "portfolio-token-missing" : "portfolio-database-missing" });
@@ -56,7 +61,12 @@ export async function GET() {
 }
 
 export async function POST(req: Request) {
-  if (!(await isAuthed())) return NextResponse.json({ error: "Locked." }, { status: 401 });
+  const user = await currentUser();
+  if (!user) return NextResponse.json({ error: "Locked." }, { status: 401 });
+  if (!user.isOwner)
+    return NextResponse.json(
+      { error: "Only the owner account can publish to the portfolio.", configured: false, sections: [], reason: "owner-only" },
+      { status: 403 });
   if (!publishConfigured())
     return NextResponse.json({ error: "Publishing is not set up yet. Your photos stay here." }, { status: 501 });
   const body = await req.json().catch(() => null);
@@ -109,7 +119,12 @@ export async function POST(req: Request) {
 
 // Remove a published photo from the portfolio (row + public copy).
 export async function DELETE(req: Request) {
-  if (!(await isAuthed())) return NextResponse.json({ error: "Locked." }, { status: 401 });
+  const user = await currentUser();
+  if (!user) return NextResponse.json({ error: "Locked." }, { status: 401 });
+  if (!user.isOwner)
+    return NextResponse.json(
+      { error: "Only the owner account can publish to the portfolio.", configured: false, sections: [], reason: "owner-only" },
+      { status: 403 });
   if (!publishConfigured())
     return NextResponse.json({ error: "Publishing is not set up yet." }, { status: 501 });
   const body = await req.json().catch(() => null);

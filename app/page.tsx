@@ -4,6 +4,7 @@ import {
   Aspect, Collection, CoverCrop, Edits, Flag, Grading, HSL_BANDS, HslBandName, Library, Mask, MaskComponent, MaskType,
   Photo, Preset, QueueItem, applyPreset, aspectValue, defaultEdits, emptyLibrary, filterCss,
   hasAdvancedEdits, newMask, normalizeEdits, normalizeLibrary, normalizePreset, presetFromEdits,
+  SYNC_GROUPS, applySyncGroups, type SyncGroupId, type OutputSharpenTarget,
   LENS_PROFILES, CAMERA_PROFILES, CALIBRATION_PRESETS,
   applyLensProfile, applyCameraProfile, applyCalibrationPreset,
 } from "@/lib/types";
@@ -248,19 +249,24 @@ function idb(): Promise<IDBDatabase> {
     r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
   });
 }
-async function idbGet(): Promise<Library | null> {
+/* On-device library is keyed per account so two accounts on the same
+   browser never see each other's photos. The legacy session keeps the
+   original "library" key. */
+const idbKeyFor = (user: { id: string; legacy?: boolean } | null) =>
+  !user || user.legacy ? "library" : `library:${user.id}`;
+async function idbGet(key = "library"): Promise<Library | null> {
   try {
     const db = await idb();
     return await new Promise((res) => {
-      const q = db.transaction("kv").objectStore("kv").get("library");
+      const q = db.transaction("kv").objectStore("kv").get(key);
       q.onsuccess = () => res((q.result as Library) || null); q.onerror = () => res(null);
     });
   } catch { return null; }
 }
-async function idbPut(lib: Library) {
+async function idbPut(lib: Library, key = "library") {
   try {
     const db = await idb();
-    db.transaction("kv", "readwrite").objectStore("kv").put(lib, "library");
+    db.transaction("kv", "readwrite").objectStore("kv").put(lib, key);
   } catch { /* storage full/blocked: library stays in memory for this visit */ }
 }
 
@@ -439,6 +445,19 @@ const PAPER: Record<string, { w: number; h: number; label: string }> = {
   square: { w: 612, h: 612, label: "Square book (8.5×8.5 in)" },
 };
 
+type ExportFormat = "jpeg" | "png" | "webp";
+type ExportSettings = {
+  template: string; watermark: string; color: string; upscale: number;
+  format: ExportFormat; quality: number; longEdge: number;
+  sharpenTarget: OutputSharpenTarget; sharpenAmount: number;
+};
+type ExportPreset = { id: string; name: string; settings: ExportSettings };
+type ExportQueueItem = {
+  id: string; photoId: string; name: string;
+  status: "queued" | "working" | "done" | "failed" | "cancelled";
+};
+const EXPORT_PRESETS_KEY = "lr-export-presets-v1";
+
 type View = "all" | "pool" | "picks" | "rejects" | string;
 
 export default function Page() {
@@ -446,6 +465,12 @@ export default function Page() {
   const [localPreview, setLocalPreview] = useState(false);
   const [password, setPassword] = useState("");
   const [loginError, setLoginError] = useState("");
+  type AccountUser = { id: string; email: string; isOwner: boolean; legacy: boolean };
+  const [user, setUser] = useState<AccountUser | null>(null);
+  const [authMode, setAuthMode] = useState<"login" | "signup" | "claim" | "legacy">("login");
+  const [email, setEmail] = useState("");
+  const [legacyPw, setLegacyPw] = useState("");
+  const [claimAvailable, setClaimAvailable] = useState(false);
   const [lib, setLib] = useState<Library>(emptyLibrary());
   const [mode, setMode] = useState<"device" | "cloud">("device");
   const [saveState, setSaveState] = useState("");
@@ -573,7 +598,52 @@ export default function Page() {
   const [expTemplate, setExpTemplate] = useState("{name}-{seq}");
   const [expColor, setExpColor] = useState("sRGB");
   const [expUpscale, setExpUpscale] = useState(1);
-  const [expFormat, setExpFormat] = useState<"jpeg" | "png">("jpeg");
+  const [expFormat, setExpFormat] = useState<ExportFormat>("jpeg");
+  const [expQuality, setExpQuality] = useState(92);
+  const [expLongEdge, setExpLongEdge] = useState(0); // 0 = original size
+  const [expSharpen, setExpSharpen] = useState<OutputSharpenTarget>("none");
+  const [expSharpenAmount, setExpSharpenAmount] = useState(50);
+  const [webpOk, setWebpOk] = useState(false);
+  useEffect(() => {
+    try {
+      const c = document.createElement("canvas"); c.width = 2; c.height = 2;
+      setWebpOk(c.toDataURL("image/webp").startsWith("data:image/webp"));
+    } catch { setWebpOk(false); }
+  }, []);
+  const [exportPresets, setExportPresets] = useState<ExportPreset[]>([]);
+  const [exportPresetName, setExportPresetName] = useState("");
+  useEffect(() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem(
+        user && !user.legacy ? `${EXPORT_PRESETS_KEY}:${user.id}` : EXPORT_PRESETS_KEY) || "[]");
+      if (Array.isArray(raw)) setExportPresets(raw.filter((x: any) => x && x.settings)
+        .map((x: any) => ({ id: String(x.id || uid()), name: String(x.name || "Preset").slice(0, 60),
+          settings: { template: "{name}-{seq}", watermark: "", color: "sRGB", upscale: 1,
+            format: "jpeg" as ExportFormat, quality: 92, longEdge: 0,
+            sharpenTarget: "none" as OutputSharpenTarget, sharpenAmount: 50, ...x.settings } })));
+    } catch { /* private mode */ }
+  }, [user]);
+  const persistExportPresets = (list: ExportPreset[]) => {
+    setExportPresets(list);
+    try { localStorage.setItem(
+      user && !user.legacy ? `${EXPORT_PRESETS_KEY}:${user.id}` : EXPORT_PRESETS_KEY,
+      JSON.stringify(list)); } catch { /* private mode */ }
+  };
+  const currentExportSettings = (): ExportSettings => ({
+    template: expTemplate, watermark: expWatermark, color: expColor, upscale: expUpscale,
+    format: expFormat, quality: expQuality, longEdge: expLongEdge,
+    sharpenTarget: expSharpen, sharpenAmount: expSharpenAmount,
+  });
+  const applyExportSettings = (st: ExportSettings) => {
+    setExpTemplate(st.template); setExpWatermark(st.watermark); setExpColor(st.color);
+    setExpUpscale(st.upscale); setExpFormat(st.format); setExpQuality(st.quality);
+    setExpLongEdge(st.longEdge); setExpSharpen(st.sharpenTarget);
+    setExpSharpenAmount(st.sharpenAmount);
+  };
+  /* Background export queue: runs without blocking navigation. */
+  const [exportQueue, setExportQueue] = useState<ExportQueueItem[] | null>(null);
+  const exportCancelRef = useRef(false);
+  const exportRunningRef = useRef(false);
   const [bookPerPage, setBookPerPage] = useState(2);
   const [bookPaper, setBookPaper] = useState("square");
   const [bookCaptions, setBookCaptions] = useState(true);
@@ -614,12 +684,27 @@ export default function Page() {
       window.removeEventListener("online", onNet); window.removeEventListener("offline", onNet); };
   }, []);
 
-  const openLibrary = useCallback(async () => {
+  const openLibrary = useCallback(async (account: AccountUser | null) => {
     try {
       const r = await fetch("/api/library"); const d = await r.json();
-      if (d.configured && d.library) { setMode("cloud"); setLib(normalizeLibrary(d.library)); }
-      else { setMode("device"); setLib(normalizeLibrary(await idbGet())); }
-    } catch { setMode("device"); setLib(normalizeLibrary(await idbGet())); }
+      if (d.configured && d.library) {
+        setMode("cloud");
+        const serverLib = normalizeLibrary(d.library);
+        /* Owner whose library only ever lived on this device: adopt the
+           legacy on-device library into the account instead of showing
+           an empty catalog. */
+        if (account?.isOwner && !account.legacy && !serverLib.photos.length) {
+          const deviceLib = normalizeLibrary(await idbGet("library"));
+          if (deviceLib.photos.length) {
+            setLib(deviceLib);
+            fetch("/api/library", { method: "PUT", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(deviceLib) }).catch(() => {});
+            refreshPublishInfo(); loadedRef.current = true; setPhase("open"); return;
+          }
+        }
+        setLib(serverLib);
+      } else { setMode("device"); setLib(normalizeLibrary(await idbGet(idbKeyFor(account)))); }
+    } catch { setMode("device"); setLib(normalizeLibrary(await idbGet(idbKeyFor(account)))); }
     refreshPublishInfo();
     loadedRef.current = true; setPhase("open");
   }, []);
@@ -641,8 +726,9 @@ export default function Page() {
   useEffect(() => {
     fetch("/api/session").then((r) => r.json()).then((d) => {
       setLocalPreview(Boolean(d.localPreview));
+      setClaimAvailable(Boolean(d.claimAvailable));
       if (d.setupNeeded) setPhase("setup");
-      else if (d.authed) openLibrary();
+      else if (d.authed && d.user) { setUser(d.user); openLibrary(d.user); }
       else setPhase("locked");
     }).catch(() => setPhase("locked"));
   }, [openLibrary]);
@@ -652,7 +738,7 @@ export default function Page() {
     // Debounced in both modes: a slider drag changes the library many times
     // a second, and writing the whole library each time causes lag.
     if (mode === "device") {
-      const t = setTimeout(() => { idbPut(lib); setSaveState("Saved on this device"); }, 700);
+      const t = setTimeout(() => { idbPut(lib, idbKeyFor(user)); setSaveState("Saved on this device"); }, 700);
       return () => clearTimeout(t);
     }
     setSaveState("Saving…");
@@ -663,11 +749,15 @@ export default function Page() {
       } catch { setSaveState("Could not save — check your connection"); }
     }, 700);
     return () => clearTimeout(t);
-  }, [lib, mode, phase]);
+  }, [lib, mode, phase, user]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { setMoreOpen(false); if (module === "develop") setModule("library"); }
+      if (e.key === "Escape") {
+        setMoreOpen(false);
+        if (showShortcuts) setShowShortcuts(false);
+        else if (module === "develop") setModule("library");
+      }
       if (module === "slideshow") {
         if (e.key === "ArrowRight") setShowIndex((i) => i + 1);
         if (e.key === "ArrowLeft") setShowIndex((i) => Math.max(0, i - 1));
@@ -675,16 +765,32 @@ export default function Page() {
       }
     };
     window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey);
-  }, [module]);
+  }, [module, showShortcuts]);
 
   const login = async (e: React.FormEvent) => {
     e.preventDefault(); setLoginError("");
-    const r = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password }) });
+    const endpoint = authMode === "signup" ? "/api/signup"
+      : authMode === "claim" ? "/api/claim" : "/api/login";
+    const payload = authMode === "legacy" ? { legacy: true, password }
+      : authMode === "claim" ? { email, password, legacyPassword: legacyPw }
+      : { email, password };
+    const r = await fetch(endpoint, { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) { setLoginError(d.error || "That password did not match. Try again."); return; }
-    setPassword(""); openLibrary();
+    if (!r.ok) { setLoginError(d.error || "That did not work. Try again."); return; }
+    setPassword(""); setLegacyPw("");
+    if (d.user) setUser(d.user);
+    if (authMode === "claim") setClaimAvailable(false);
+    openLibrary(d.user || null);
   };
-  const lock = async () => { await fetch("/api/logout", { method: "POST" }); loadedRef.current = false; setLib(emptyLibrary()); setPhase("locked"); };
+  const lock = async () => {
+    await fetch("/api/logout", { method: "POST" });
+    loadedRef.current = false; setLib(emptyLibrary()); setUser(null);
+    setSelected(new Set()); setActiveId(null); setClipboard([]);
+    setSettingsClipboard(null); setExportQueue(null); setPhase("locked");
+    fetch("/api/session").then((r) => r.json())
+      .then((d) => setClaimAvailable(Boolean(d.claimAvailable))).catch(() => {});
+  };
 
   /* ---------- derived ---------- */
   const collections = useMemo(() => [...lib.collections].sort((a, b) => a.sort - b.sort), [lib.collections]);
@@ -1084,60 +1190,114 @@ export default function Page() {
   };
 
   /* ---------- export ---------- */
-  const colorSpaceId = () => expColor === "Display P3" ? "display-p3" as const
-    : expColor.startsWith("Adobe") ? "adobe-rgb" as const : "srgb" as const;
-  const renderForExport = async (photo: Photo, upscale: number, watermark: string,
-    format: "jpeg" | "png", colorSpace: "srgb" | "display-p3" | "adobe-rgb" = "srgb") => {
-    // renderEdited bakes watermark / colour-space matrix / 2x upscale itself;
-    // a 4x request renders 2x there and interpolates once more here.
+  const colorSpaceId = (color = expColor) => color === "Display P3" ? "display-p3" as const
+    : color.startsWith("Adobe") ? "adobe-rgb" as const : "srgb" as const;
+  const renderForExport = async (photo: Photo, st: ExportSettings) => {
+    // renderEdited bakes watermark / colour-space matrix / 2x upscale / size /
+    // output sharpening / format itself; a 4x request renders 2x there and
+    // interpolates once more here. Long edge caps the final size either way.
+    const format = st.format === "webp" && !webpOk ? "jpeg" : st.format;
     const { blob, dataUrl } = await renderEdited(photo, 4000, {
-      watermarkText: watermark || undefined, colorSpace,
-      upscale: upscale >= 2 ? 2 : 1,
-    } as any);
-    if (format === "jpeg" && upscale < 4) return blob;
+      watermarkText: st.watermark || undefined, colorSpace: colorSpaceId(st.color),
+      upscale: st.upscale >= 2 ? 2 : 1, format, quality: st.quality / 100,
+      longEdge: st.upscale >= 4 ? 0 : st.longEdge,
+      outputSharpen: st.sharpenTarget, outputSharpenAmount: st.sharpenAmount,
+    });
+    if (st.upscale < 4) return blob;
     const img = await loadImage(dataUrl);
-    const extra = upscale >= 4 ? 2 : 1;
+    let w = img.naturalWidth * 2, h = img.naturalHeight * 2;
+    if (st.longEdge > 0 && Math.max(w, h) > st.longEdge) {
+      const k = st.longEdge / Math.max(w, h); w = Math.round(w * k); h = Math.round(h * k);
+    }
     const c = document.createElement("canvas");
-    c.width = img.naturalWidth * extra; c.height = img.naturalHeight * extra;
+    c.width = w; c.height = h;
     const x = c.getContext("2d")!;
     x.imageSmoothingEnabled = true; x.imageSmoothingQuality = "high";
     x.drawImage(img, 0, 0, c.width, c.height);
-    return new Promise<Blob>((res) => c.toBlob((b) => res(b || new Blob()),
-      format === "png" ? "image/png" : "image/jpeg", 0.92));
+    const mime = format === "png" ? "image/png" : format === "webp" ? "image/webp" : "image/jpeg";
+    return new Promise<Blob>((res) => c.toBlob((b) => res(b || new Blob()), mime, st.quality / 100));
   };
   const exportPhoto = async (photo: Photo) => {
-    setBusy("Preparing your download…");
+    setBusy("Preparing your download\u2026");
     try {
-      const blob = await renderForExport(photo, 1, "", "jpeg");
+      const blob = await renderForExport(photo, { ...currentExportSettings(),
+        template: "{name}", watermark: "", upscale: 1, format: "jpeg", longEdge: 0 });
       downloadBlob(blob, (photo.name || "photo").replace(/[^\w-]+/g, "-") + "-edited.jpg");
       say("Edited photo downloaded. Your original is unchanged.");
     } catch { say("That photo could not be exported. Try again."); }
     setBusy("");
   };
-  const batchExport = async () => {
-    const set = workingSet; if (!set.length) return;
-    setBusy(`Exporting ${plural(set.length, "photo")}…`);
-    let done = 0;
-    for (let i = 0; i < set.length; i++) {
-      const photo = set[i];
-      try {
-        const blob = await renderForExport(photo, expUpscale, expWatermark, expFormat, colorSpaceId());
-        const viaAudit = await auditCall(["formatExportName"], expTemplate || "{name}", {
-          name: photo.name, date: photo.createdAt, seq: i + 1, rating: photo.rating,
-          collection: activeCollection?.name, ext: expFormat === "png" ? "png" : "jpg",
-        });
-        const name = typeof viaAudit === "string" && viaAudit ? viaAudit : (expTemplate || "{name}")
-          .replaceAll("{name}", (photo.name || "photo").replace(/[^\w-]+/g, "-"))
-          .replaceAll("{seq}", String(i + 1).padStart(3, "0"))
-          .replaceAll("{date}", new Date(photo.createdAt).toISOString().slice(0, 10))
-          .replaceAll("{rating}", String(photo.rating));
-        downloadBlob(blob, name.includes(".") ? name : `${name}.${expFormat === "png" ? "png" : "jpg"}`);
-        done++; await sleep(450); // sequential downloads, one at a time
-      } catch { /* keep going with the rest */ }
-    }
-    setBusy("");
-    say(`Exported ${done} of ${plural(set.length, "photo")}.`);
+  /* Queue export in the background: settings are snapshotted, each photo
+     downloads as it finishes, and Cancel stops the ones not yet started.
+     Navigation stays usable the whole time. */
+  const batchExport = () => {
+    const set = workingSet; if (!set.length || exportRunningRef.current) return;
+    const st = currentExportSettings();
+    const collectionName = activeCollection?.name;
+    const items: ExportQueueItem[] = set.map((photo) => ({
+      id: uid(), photoId: photo.id, name: photo.name, status: "queued" as const }));
+    exportCancelRef.current = false;
+    exportRunningRef.current = true;
+    setExportQueue(items);
+    const mark = (id: string, status: ExportQueueItem["status"]) =>
+      setExportQueue((q) => q ? q.map((it) => it.id === id ? { ...it, status } : it) : q);
+    void (async () => {
+      let done = 0, failed = 0, cancelled = 0;
+      const ext = st.format === "png" ? "png" : st.format === "webp" && webpOk ? "webp" : "jpg";
+      for (let i = 0; i < set.length; i++) {
+        const photo = set[i], item = items[i];
+        if (exportCancelRef.current) { mark(item.id, "cancelled"); cancelled++; continue; }
+        mark(item.id, "working");
+        try {
+          const blob = await renderForExport(photo, st);
+          if (exportCancelRef.current && i > 0) { /* current file still downloads */ }
+          const viaAudit = await auditCall(["formatExportName"], st.template || "{name}", {
+            name: photo.name, date: photo.createdAt, seq: i + 1, rating: photo.rating,
+            collection: collectionName, ext,
+          });
+          const name = typeof viaAudit === "string" && viaAudit ? viaAudit : (st.template || "{name}")
+            .replaceAll("{name}", (photo.name || "photo").replace(/[^\w-]+/g, "-"))
+            .replaceAll("{seq}", String(i + 1).padStart(3, "0"))
+            .replaceAll("{date}", new Date(photo.createdAt).toISOString().slice(0, 10))
+            .replaceAll("{rating}", String(photo.rating));
+          downloadBlob(blob, name.includes(".") ? name : `${name}.${ext}`);
+          mark(item.id, "done"); done++;
+          await sleep(450); // sequential downloads, one at a time
+        } catch { mark(item.id, "failed"); failed++; }
+      }
+      exportRunningRef.current = false;
+      say(cancelled
+        ? `Export stopped. ${done} downloaded, ${cancelled} cancelled${failed ? `, ${failed} failed` : ""}.`
+        : `Exported ${done} of ${plural(set.length, "photo")}${failed ? `, ${failed} failed` : ""}.`);
+    })();
   };
+  const exportQueuePanel = exportQueue && (() => {
+    const total = exportQueue.length;
+    const finished = exportQueue.filter((it) => it.status === "done" || it.status === "failed" || it.status === "cancelled").length;
+    const running = exportQueue.some((it) => it.status === "queued" || it.status === "working");
+    return (
+      <div className="export-queue" role="status" aria-label="Export queue">
+        <div className="export-queue-head">
+          <strong>{running ? "Exporting" : "Export finished"}</strong>
+          <span>{finished} / {total}</span>
+          {running
+            ? <button className="filter-btn" onClick={() => { exportCancelRef.current = true;
+                say("Export will stop after the current photo."); }}>Cancel remaining</button>
+            : <button className="filter-btn" onClick={() => setExportQueue(null)}>Clear</button>}
+        </div>
+        <div className="export-queue-bar" role="progressbar" aria-valuenow={finished}
+          aria-valuemin={0} aria-valuemax={total} aria-label="Export progress">
+          <span style={{ width: (total ? finished / total * 100 : 0) + "%" }} />
+        </div>
+        <ul className="export-queue-list">
+          {exportQueue.map((it) => (
+            <li key={it.id}><span className="grow">{it.name}</span>
+              <span className={`export-status ${it.status}`}>{it.status}</span></li>
+          ))}
+        </ul>
+      </div>
+    );
+  })();
 
   const toggleSelect = (id: string) =>
     setSelected((s) => { const n = new Set(s); n.has(id) ? n.delete(id) : n.add(id); return n; });
@@ -1303,7 +1463,11 @@ export default function Page() {
       say(`Cover crop synced to ${section.title} on your portfolio.`);
     } catch (err: any) { say(err?.message || "Cover crop did not sync. It is still stored here."); }
   };
-  const publishPanelFor = (candidates: Photo[], label: string, compact = false) => (
+  const publishPanelFor = (candidates: Photo[], label: string, compact = false) =>
+    user && !user.isOwner ? (
+      <p className="hint-text">Publishing to the portfolio is only available on the owner account.
+        Your photos stay in your own library.</p>
+    ) : (
     <PublishQueuePanel candidates={candidates} candidateLabel={label}
       queue={compact && candidates[0] ? lib.publishQueue.filter((q) => q.photoId === candidates[0].id) : lib.publishQueue}
       publishInfo={publishInfo} mode={mode} busy={busy} photos={lib.photos}
@@ -1458,21 +1622,71 @@ export default function Page() {
       <div className="login-mark"><LogoMark size={52} /></div><h1>Darkroom</h1>
       <p>Your private darkroom.</p>
       <div className="login-theme">{themeToggle}</div>
-      <div className="setup-note">Not set up yet. Add a password in site settings, then redeploy.</div>
+      <div className="setup-note">Not set up yet. Connect the Darkroom database in site settings, then redeploy.</div>
     </div></div>
   );
   if (phase === "locked") return (
     <div className="login-wrap"><form className="login-card" onSubmit={login}>
       <div className="login-mark"><LogoMark size={52} /></div><h1>Darkroom</h1>
-      <p>Your private darkroom.</p>
+      <p>{authMode === "signup" ? "Create your own Darkroom account. Your library is yours alone."
+        : authMode === "claim" ? "Claim your existing library as the owner account."
+        : authMode === "legacy" ? "Open Darkroom with its current password."
+        : "Log in to your Darkroom account."}</p>
       <div className="login-theme">{themeToggle}</div>
-      {localPreview && <div className="setup-note">Local preview — no password set on this computer.</div>}
+      <div className="auth-tabs" role="tablist" aria-label="Account">
+        {([["login", "Log in"], ["signup", "Create account"]] as const).map(([m, label]) => (
+          <button key={m} type="button" role="tab" aria-selected={authMode === m}
+            className={authMode === m ? "on" : ""}
+            onClick={() => { setAuthMode(m); setLoginError(""); }}>{label}</button>
+        ))}
+        {claimAvailable && (
+          <button type="button" role="tab" aria-selected={authMode === "claim"}
+            className={authMode === "claim" ? "on" : ""}
+            onClick={() => { setAuthMode("claim"); setLoginError(""); }}>Claim owner library</button>
+        )}
+      </div>
+      {localPreview && authMode === "legacy" &&
+        <div className="setup-note">Local preview — no password set on this computer.</div>}
       {loginError && <div className="error-note" role="alert">{loginError}</div>}
-      {!localPreview && (
-        <div className="field"><label htmlFor="pw">Password</label>
-          <input id="pw" type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" autoFocus /></div>
+      {authMode === "claim" && (
+        <p className="hint-text" style={{ marginTop: 0 }}>
+          Your existing photos and edits move to this account. After claiming,
+          the old shared password stops working and you log in with your email.</p>
       )}
-      <button className="btn block" type="submit"><I d={icon.lock} /> {localPreview ? "Open local preview" : "Open Darkroom"}</button>
+      {authMode !== "legacy" && (
+        <div className="field"><label htmlFor="email">Email</label>
+          <input id="email" type="email" autoComplete="email" required value={email}
+            onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" autoFocus /></div>
+      )}
+      {!(localPreview && authMode === "legacy") && (
+        <div className="field"><label htmlFor="pw">
+          {authMode === "signup" ? "New password (8+ characters)"
+            : authMode === "claim" ? "New account password (8+ characters)" : "Password"}</label>
+          <input id="pw" type="password"
+            autoComplete={authMode === "login" || authMode === "legacy" ? "current-password" : "new-password"}
+            required value={password} onChange={(e) => setPassword(e.target.value)}
+            placeholder="Password" autoFocus={authMode === "legacy"} /></div>
+      )}
+      {authMode === "claim" && (
+        <div className="field"><label htmlFor="legacy-pw">Current Darkroom password</label>
+          <input id="legacy-pw" type="password" autoComplete="current-password" required
+            value={legacyPw} onChange={(e) => setLegacyPw(e.target.value)}
+            placeholder="The password you use today" /></div>
+      )}
+      <button className="btn block" type="submit"><I d={icon.lock} />
+        {authMode === "signup" ? "Create account"
+          : authMode === "claim" ? "Claim my library"
+          : localPreview && authMode === "legacy" ? "Open local preview" : "Open Darkroom"}</button>
+      {(claimAvailable || localPreview) && authMode !== "legacy" && (
+        <button type="button" className="mini-link auth-alt"
+          onClick={() => { setAuthMode("legacy"); setLoginError(""); }}>
+          Use the current Darkroom password instead</button>
+      )}
+      {authMode === "legacy" && (
+        <button type="button" className="mini-link auth-alt"
+          onClick={() => { setAuthMode("login"); setLoginError(""); }}>
+          Log in with an account instead</button>
+      )}
     </form></div>
   );
 
@@ -1919,49 +2133,48 @@ export default function Page() {
     const gap = 14;
     const cellW = (paper.w - margin * 2 - gap * (cols - 1)) / cols;
     const cellH = (paper.h - margin * 2 - gap * (rows - 1)) / rows;
+    const fitted = async (photo: Photo, cellX: number, cellY: number, cellW2: number, cellH2: number) => {
+      const { dataUrl } = await renderEdited(photo, 1800);
+      const img = await loadImage(dataUrl);
+      const cellAspect = cellW2 / cellH2, imgAspect = img.naturalWidth / img.naturalHeight;
+      if (pageFit === "fill") {
+        // Centre-crop the rendered photo to the cell shape, then fill the cell.
+        let sw = img.naturalWidth, sh = img.naturalHeight;
+        if (imgAspect > cellAspect) sw = sh * cellAspect; else sh = sw / cellAspect;
+        const c = document.createElement("canvas");
+        c.width = Math.max(1, Math.round(sw)); c.height = Math.max(1, Math.round(sh));
+        c.getContext("2d")!.drawImage(img, (img.naturalWidth - sw) / 2,
+          (img.naturalHeight - sh) / 2, sw, sh, 0, 0, c.width, c.height);
+        return { dataUrl: c.toDataURL("image/jpeg", 0.92), x: cellX, y: cellY, w: cellW2, h: cellH2 };
+      }
+      const k = Math.min(cellW2 / img.naturalWidth, cellH2 / img.naturalHeight);
+      const w = img.naturalWidth * k, h = img.naturalHeight * k;
+      return { dataUrl, x: cellX + (cellW2 - w) / 2, y: cellY + (cellH2 - h) / 2, w, h };
+    };
     if (title && photos[0]) {
-      const { dataUrl } = await renderEdited(photos[0], 1800);
-      pages.push({ w: paper.w, h: paper.h, items: [{
-        dataUrl, x: margin, y: margin + 40, w: paper.w - margin * 2,
-        h: paper.h - margin * 2 - 90, caption: title }] });
+      const cover = await fitted(photos[0], margin, margin + 40,
+        paper.w - margin * 2, paper.h - margin * 2 - 90);
+      pages.push({ w: paper.w, h: paper.h, items: [{ ...cover, caption: title }] });
     }
     for (let i = 0; i < photos.length; i += perPage) {
       const items: PdfItem[] = [];
       for (let j = 0; j < perPage && i + j < photos.length; j++) {
         const photo = photos[i + j];
-        const { dataUrl } = await renderEdited(photo, 1800);
         const col = j % cols, row = Math.floor(j / cols);
-        items.push({ dataUrl,
-          x: margin + col * (cellW + gap), y: margin + row * (cellH + gap),
-          w: cellW, h: cellH - (captions ? 18 : 0),
+        const cellX = margin + col * (cellW + gap), cellY = margin + row * (cellH + gap);
+        const item = await fitted(photo, cellX, cellY, cellW, cellH - (captions ? 18 : 0));
+        items.push({ ...item,
           caption: captions ? (photo.caption || photo.name) : undefined });
       }
       pages.push({ w: paper.w, h: paper.h, items });
     }
     return pages;
   };
-  const auditPdf = async (photos: Photo[], layout: string, paper: { w: number; h: number },
-    margin: number, captions: boolean, title?: string): Promise<Blob | null> => {
-    const inputs = [];
-    for (const photo of photos) {
-      const { dataUrl } = await renderEdited(photo, 1800, { upscale: 1 } as any);
-      inputs.push({ jpegDataUrl: dataUrl, caption: captions ? (photo.caption || photo.name) : undefined });
-    }
-    const bytes = await auditCall(["buildPdf"], inputs, {
-      layout, pageSize: { widthPt: paper.w, heightPt: paper.h },
-      marginPt: margin, title, showCaptions: captions,
-    });
-    if (!bytes) return null;
-    const blob = await auditCall(["pdfBlob"], bytes);
-    return blob instanceof Blob ? blob : new Blob([bytes], { type: "application/pdf" });
-  };
   const exportBookPdf = async () => {
     if (!workingSet.length) { say("No photos to put in the book yet."); return; }
     setBusy("Building book PDF…");
     try {
-      const layout = bookPerPage === 1 ? "book" : bookPerPage === 2 ? "grid-2" : "grid-4";
-      const blob = await auditPdf(workingSet, layout, PAPER[bookPaper], 42, bookCaptions, bookTitle)
-        || await buildPdf(await layoutPages(workingSet, PAPER[bookPaper], bookPerPage, 42, bookCaptions, bookTitle));
+      const blob = await buildPdf(await layoutPages(workingSet, PAPER[bookPaper], bookPerPage, 42, bookCaptions, bookTitle));
       downloadBlob(blob, `${bookTitle.replace(/[^\w-]+/g, "-") || "photo-book"}.pdf`);
       say("Book PDF downloaded with your edits and captions.");
     } catch { say("The book PDF could not be built. Try fewer photos."); }
@@ -1972,10 +2185,7 @@ export default function Page() {
     setBusy("Building print PDF…");
     try {
       const perPage = printTemplate === "single" ? 1 : printTemplate === "two" ? 2 : 12;
-      const blob = (printTemplate !== "contact"
-        ? await auditPdf(workingSet, printTemplate === "single" ? "single" : "grid-2",
-            PAPER[printPaper], printMargin, printCaptions) : null)
-        || await buildPdf(await layoutPages(workingSet, PAPER[printPaper], perPage, printMargin, printCaptions));
+      const blob = await buildPdf(await layoutPages(workingSet, PAPER[printPaper], perPage, printMargin, printCaptions));
       if (openForPrint) {
         const url = URL.createObjectURL(blob);
         const win = window.open(url, "_blank");
@@ -2013,6 +2223,37 @@ export default function Page() {
       <p className="hint-text" style={{ marginTop: 0 }}>
         {selectedIds.length ? `${plural(selectedIds.length, "selected photo")}` : `${plural(workingSet.length, "photo")} shown in the filmstrip`}.
         Edits are baked in exactly as previewed.</p>
+      <div className="field"><label>Export presets</label>
+        {exportPresets.length === 0
+          ? <p className="hint-text" style={{ marginTop: 0 }}>No export presets yet. Set the options below, name them, and save.</p>
+          : exportPresets.map((preset) => (
+            <div key={preset.id} className="preset-row">
+              <button className="grow export-preset-load" title={`Load preset ${preset.name}`}
+                onClick={() => { applyExportSettings(preset.settings); say(`Export preset \u201c${preset.name}\u201d loaded.`); }}>
+                {preset.name}
+                <span className="hint">{preset.settings.format.toUpperCase()}
+                  {preset.settings.longEdge ? ` \u00b7 ${preset.settings.longEdge}px` : " \u00b7 original size"}</span>
+              </button>
+              <button className="mini-btn" aria-label={`Delete export preset ${preset.name}`}
+                title="Delete preset"
+                onClick={() => { persistExportPresets(exportPresets.filter((x) => x.id !== preset.id));
+                  say(`Export preset \u201c${preset.name}\u201d deleted.`); }}>
+                <I d={icon.trash} size={14} /></button>
+            </div>
+          ))}
+        <div className="row" style={{ marginTop: 8 }}>
+          <input className="text-input grow" value={exportPresetName}
+            onChange={(e) => setExportPresetName(e.target.value)}
+            placeholder="Preset name, e.g. Web 2048" aria-label="Export preset name"
+            onKeyDown={(e) => { if (e.key === "Enter") (e.currentTarget.nextElementSibling as HTMLButtonElement)?.click(); }} />
+          <button className="btn ghost small" onClick={() => {
+            const name = exportPresetName.trim() || "Untitled export preset";
+            persistExportPresets([...exportPresets,
+              { id: uid(), name, settings: currentExportSettings() }]);
+            setExportPresetName(""); say(`Export preset \u201c${name}\u201d saved on this device.`);
+          }}>Save preset</button>
+        </div>
+      </div>
       <div className="field"><label>File naming template</label>
         <input value={expTemplate} onChange={(e) => setExpTemplate(e.target.value)} placeholder="{name}-{seq}" />
         <p className="hint-text" style={{ marginTop: 6 }}>Tokens: {"{name}"} {"{seq}"} {"{date}"} {"{rating}"}</p></div>
@@ -2022,6 +2263,31 @@ export default function Page() {
         <select value={expColor} onChange={(e) => setExpColor(e.target.value)}>
           <option>sRGB</option><option>Display P3</option><option>Adobe RGB (1998)</option>
         </select></div>
+      <div className="field"><label>Format</label>
+        <div className="chip-row">
+          {([["jpeg", "JPEG"], ["png", "PNG"], ["webp", "WebP"]] as const).map(([f, label]) => (
+            <button key={f} className={`aspect-btn ${expFormat === f ? "on" : ""}`}
+              disabled={f === "webp" && !webpOk}
+              title={f === "webp" && !webpOk ? "This browser cannot encode WebP" : label}
+              onClick={() => setExpFormat(f)}>{label}</button>
+          ))}
+        </div>
+        {!webpOk && <p className="hint-text" style={{ marginTop: 6 }}>WebP is not available in this browser.</p>}
+      </div>
+      {expFormat !== "png"
+        ? <Range label="Quality" value={expQuality} min={10} max={100}
+            fmt={(v) => v + "%"} onChange={setExpQuality} />
+        : <p className="hint-text">PNG is lossless, so quality does not apply.</p>}
+      <div className="field"><label>Size (long edge)</label>
+        <div className="chip-row">
+          {([[0, "Original"], [1024, "1024 px"], [2048, "2048 px"], [3000, "3000 px"], [4000, "4000 px"]] as const).map(([v, label]) => (
+            <button key={v} className={`aspect-btn ${expLongEdge === v ? "on" : ""}`}
+              aria-pressed={expLongEdge === v}
+              onClick={() => setExpLongEdge(v)}>{label}</button>
+          ))}
+        </div>
+        <p className="hint-text" style={{ marginTop: 6 }}>Smaller sizes shrink the photo; nothing is enlarged past the upscale setting.</p>
+      </div>
       <div className="field"><label>Upscale</label>
         <div className="chip-row">
           {[1, 2, 4].map((f) => (
@@ -2029,15 +2295,23 @@ export default function Page() {
               onClick={() => setExpUpscale(f)}>{f}x</button>
           ))}
         </div></div>
-      <div className="field"><label>Format</label>
+      <div className="field"><label>Output sharpening</label>
         <div className="chip-row">
-          {([["jpeg", "JPEG"], ["png", "PNG"]] as const).map(([f, label]) => (
-            <button key={f} className={`aspect-btn ${expFormat === f ? "on" : ""}`}
-              onClick={() => setExpFormat(f)}>{label}</button>
+          {([["none", "None"], ["screen", "Screen"], ["print", "Print"]] as const).map(([v, label]) => (
+            <button key={v} className={`aspect-btn ${expSharpen === v ? "on" : ""}`}
+              aria-pressed={expSharpen === v}
+              onClick={() => setExpSharpen(v)}>{label}</button>
           ))}
-        </div></div>
-      <button className="btn block" onClick={batchExport} disabled={!workingSet.length || Boolean(busy)}>
-        <I d={icon.download} size={15} /> {busy || `Export ${plural(workingSet.length, "photo")}`}</button>
+        </div>
+      </div>
+      {expSharpen !== "none" && (
+        <Range label="Sharpening amount" value={expSharpenAmount} min={0} max={100}
+          fmt={(v) => v + "%"} onChange={setExpSharpenAmount} />
+      )}
+      <button className="btn block" onClick={batchExport}
+        disabled={!workingSet.length || Boolean(exportQueue?.some((it) => it.status === "queued" || it.status === "working"))}>
+        <I d={icon.download} size={15} /> Export {plural(workingSet.length, "photo")}</button>
+      <p className="hint-text">Exports run in the background. You can keep browsing; progress stays in the corner and Cancel stops the photos not yet started.</p>
       {publishPanelFor(workingSet, plural(workingSet.length, "photo"))}
     </div>
   );
@@ -2412,12 +2686,22 @@ export default function Page() {
         <div className="main-head"><h2>Slideshow</h2>
           <span className="sub">{set.length ? plural(set.length, "photo") : "No photos"} · {showInterval}s interval</span></div>
         {deliverTabs}
-        <div ref={stageRef} style={{ background: "#0E0E0E", border: "1px solid var(--line)", borderRadius: 16,
+        <div className="fit-fill" role="group" aria-label="Slideshow photo fit">
+          {(["fit", "fill"] as const).map((f) => (
+            <button key={f} className={pageFit === f ? "on" : ""} aria-pressed={pageFit === f}
+              onClick={() => setPageFit(f)}>{f === "fit" ? "Fit" : "Fill"}</button>
+          ))}
+          <span className="hint-text">{pageFit === "fit" ? "Whole photo, letterboxed" : "Fills the stage, cropped"}</span>
+        </div>
+        <div ref={stageRef} style={{ background: "#0E0E0E", border: "1px solid var(--line)", borderRadius: 0,
           minHeight: "min(62dvh, 640px)", display: "flex", flexDirection: "column", alignItems: "center",
           justifyContent: "center", padding: 18, position: "relative" }}>
           {photo ? <>
-            <EditedPreview key={photo.id} photo={photo} alt={photo.name} fit="contain" maxDim={1600}
-              style={{ maxWidth: "100%", maxHeight: "54dvh" }} />
+            <EditedPreview key={photo.id} photo={photo} alt={photo.name}
+              fit={pageFit === "fit" ? "contain" : "cover"} maxDim={1600}
+              style={pageFit === "fit"
+                ? { maxWidth: "100%", maxHeight: "54dvh" }
+                : { width: "100%", height: "54dvh" }} />
             {showCaptions && (photo.caption || photo.name) && (
               <div style={{ marginTop: 14, fontFamily: "Georgia, serif", fontSize: 19, color: "#F1E8D8", textAlign: "center" }}>
                 {photo.caption || photo.name}</div>
@@ -2675,11 +2959,22 @@ export default function Page() {
                   <I d={icon.book} size={14} /> Book{module === "book" ? " (current)" : ""}</button>
                 <button role="menuitem" onClick={() => goModule("slideshow")}>
                   <I d={icon.play} size={14} /> Slideshow{module === "slideshow" ? " (current)" : ""}</button>
-                <a role="menuitem" href="https://sabrina-photography.vercel.app/admin"
-                  target="_blank" rel="noreferrer" onClick={() => setMoreOpen(false)}>
-                  <I d={icon.image} size={14} /> Portfolio</a>
+                {user?.isOwner && (
+                  <a role="menuitem" href="https://sabrina-photography.vercel.app/admin"
+                    target="_blank" rel="noreferrer" onClick={() => setMoreOpen(false)}>
+                    <I d={icon.image} size={14} /> Portfolio</a>
+                )}
+                <div className="more-label">Account</div>
+                <div className="more-status">
+                  {user?.legacy ? "Current Darkroom password (not claimed yet)"
+                    : user ? `${user.email}${user.isOwner ? " · owner" : ""}` : ""}
+                </div>
+                {user?.legacy && (
+                  <button role="menuitem" onClick={() => { setMoreOpen(false); lock(); setAuthMode("claim"); }}>
+                    <I d={icon.lock} size={14} /> Claim owner library</button>
+                )}
                 <button role="menuitem" onClick={() => { setMoreOpen(false); lock(); }}>
-                  <I d={icon.lock} size={14} /> Lock</button>
+                  <I d={icon.lock} size={14} /> Log out</button>
               </div>
             )}
           </div>
@@ -2708,15 +3003,14 @@ export default function Page() {
             onSelectPhoto={setActiveId} settingsClipboard={settingsClipboard}
             onCopySettings={(edits) => { setSettingsClipboard(JSON.parse(JSON.stringify(edits))); say("Settings copied. Open another photo and paste them there."); }}
             syncCount={selectedIds.filter((id) => id !== activePhoto.id).length}
-            onSyncSettings={(edits) => {
+            onSyncSettings={(edits, groups) => {
               const ids = selectedIds.filter((id) => id !== activePhoto.id);
               if (!ids.length) { say("Select photos in Cull first, then Sync applies this photo's settings to them."); return; }
+              if (!groups.length) { say("Tick at least one setting group to sync."); return; }
               setLib((l) => ({ ...l, photos: l.photos.map((ph) => ids.includes(ph.id)
-                ? { ...ph, edits: normalizeEdits({ ...JSON.parse(JSON.stringify(edits)),
-                    focalX: normalizeEdits(ph.edits).focalX, focalY: normalizeEdits(ph.edits).focalY,
-                    cropRect: normalizeEdits(ph.edits).cropRect, masks: normalizeEdits(ph.edits).masks,
-                    heals: normalizeEdits(ph.edits).heals, redeye: normalizeEdits(ph.edits).redeye }) } : ph) }));
-              say(`Settings synced to ${ids.length} photo${ids.length === 1 ? "" : "s"}. Masks, healing and crop stayed with each photo.`);
+                ? { ...ph, edits: applySyncGroups(edits, ph.edits, groups) } : ph) }));
+              const labels = SYNC_GROUPS.filter((g) => groups.includes(g.id)).map((g) => g.label);
+              say(`Synced ${labels.join(", ")} to ${ids.length} photo${ids.length === 1 ? "" : "s"}. Everything else stayed with each photo.`);
             }}
             onSavePreset={savePreset} onDeletePreset={deletePreset} onImportPresets={importPresets}
             leftExtra={snapshotsHistory(activePhoto)}
@@ -2941,19 +3235,23 @@ export default function Page() {
               <div><dt>1–5</dt><dd>Star rating</dd></div><div><dt>G / E / C / N</dt><dd>Grid / Single / Compare / Survey</dd></div>
               <div><dt>P / X</dt><dd>Pick / reject</dd></div>
               <div><dt>\ (hold)</dt><dd>Show original in Edit</dd></div>
+              <div><dt>Y</dt><dd>Cycle before/after: toggle, split, side by side</dd></div>
+              <div><dt>Shift + Y</dt><dd>Pin / unpin reference photo</dd></div>
+              <div><dt>Sync button</dt><dd>Choose setting groups to copy to selected photos</dd></div>
               <div><dt>Tab</dt><dd>Hide / show side panels</dd></div>
               <div><dt>T</dt><dd>Hide / show top and bottom bars</dd></div>
               <div><dt>Shift + slider</dt><dd>Fine control</dd></div>
               <div><dt>Double-click slider label</dt><dd>Reset slider</dd></div>
               <div><dt>Drag slider number</dt><dd>Scrub value</dd></div>
               <div><dt>Double-click photo</dt><dd>Zoom Fit / 100%</dd></div>
-              <div><dt>Esc</dt><dd>Back to Cull / close</dd></div>
+              <div><dt>Esc</dt><dd>Close dialog, or back to Cull from Edit</dd></div>
               <div><dt>?</dt><dd>This overlay</dd></div>
             </dl>
             <button className="btn block" onClick={() => setShowShortcuts(false)}>Done</button>
           </div>
         </div>
       )}
+      {exportQueuePanel}
       {toast && <div className="toast" role="status">{toast}</div>}
     </div>
   );
@@ -2975,7 +3273,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   presets: Preset[]; mode: "device" | "cloud"; publishPanel: React.ReactNode;
   filmstrip: Photo[]; onSelectPhoto: (id: string) => void;
   settingsClipboard: Edits | null; onCopySettings: (e: Edits) => void;
-  syncCount: number; onSyncSettings: (e: Edits) => void;
+  syncCount: number; onSyncSettings: (e: Edits, groups: SyncGroupId[]) => void;
   onClose: () => void; onPatch: (p: Partial<Photo>) => void;
   onToggleCollection: (id: string, on: boolean) => void;
   onCopy: () => void; onDuplicate: () => void; onExport: () => void; onDelete: () => void;
@@ -2991,6 +3289,20 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   const [histOpen, setHistOpen] = useState(false);
   const [comparePos, setComparePos] = useState(50);
   const [showOriginal, setShowOriginal] = useState(false);
+  /* Before/after: toggle (click to flip), split (drag divider), side by side.
+     Hold \\ still flashes the original in any mode. Y cycles the modes. */
+  const [baMode, setBaMode] = useState<"off" | "toggle" | "split" | "side">("off");
+  const [toggleOriginal, setToggleOriginal] = useState(false);
+  const [pinned, setPinned] = useState<Photo | null>(null);
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [syncChecked, setSyncChecked] = useState<Set<SyncGroupId>>(
+    () => new Set(SYNC_GROUPS.filter((g) => g.defaultOn).map((g) => g.id)));
+  const applyBaMode = (mode: "off" | "toggle" | "split" | "side") => {
+    setBaMode(mode);
+    if (mode === "split") setTool("compare");
+    else setTool((t) => t === "compare" ? "focal" : t);
+    if (mode === "toggle") setToggleOriginal(true);
+  };
   const [navBox, setNavBox] = useState({ x: 0, y: 0, w: 100, h: 100 });
   const canvasRef = useRef<HTMLDivElement>(null);
   const panRef = useRef<{ x: number; y: number; sl: number; st: number; vx: number; vy: number; t: number } | null>(null);
@@ -3025,13 +3337,25 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   useEffect(() => {
     const down = (ev: KeyboardEvent) => {
       const t = ev.target as HTMLElement;
+      if (ev.key === "Escape" && syncOpen) {
+        ev.preventDefault(); ev.stopPropagation(); setSyncOpen(false); return;
+      }
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       if (ev.key === "\\") setShowOriginal(true);
+      else if (ev.key === "Y") {
+        if (pinned) { setPinned(null); say("Reference unpinned."); }
+        else { setPinned(JSON.parse(JSON.stringify(photo))); say(`Pinned ${photo.name} as the reference. Navigate to compare other photos beside it.`); }
+      } else if (ev.key.toLowerCase() === "y") {
+        const order = ["off", "toggle", "split", "side"] as const;
+        applyBaMode(order[(order.indexOf(baMode) + 1) % order.length]);
+      }
     };
     const up = (ev: KeyboardEvent) => { if (ev.key === "\\") setShowOriginal(false); };
-    window.addEventListener("keydown", down); window.addEventListener("keyup", up);
-    return () => { window.removeEventListener("keydown", down); window.removeEventListener("keyup", up); };
-  }, []);
+    window.addEventListener("keydown", down, true); window.addEventListener("keyup", up);
+    return () => { window.removeEventListener("keydown", down, true); window.removeEventListener("keyup", up); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [baMode, pinned, photo, syncOpen]);
   const [confirming, setConfirming] = useState(false);
   const [advancedUrl, setAdvancedUrl] = useState("");
   const [activeMaskId, setActiveMaskId] = useState<string | null>(null);
@@ -3332,8 +3656,30 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             w: (el.clientWidth / Math.max(1, el.scrollWidth)) * 100,
             h: (el.clientHeight / Math.max(1, el.scrollHeight)) * 100 });
         }}>
+        {(pinned || baMode === "side") && (
+          <div className="ba-side" aria-label={pinned ? "Pinned reference beside current photo" : "Before and after side by side"}>
+            <figure className="ba-pane">
+              <figcaption>
+                <span className="compare-role">{pinned ? "Reference (pinned)" : "Before"}</span>
+                <span className="compare-name">{pinned ? pinned.name : photo.name}</span>
+                {pinned && <button className="filter-btn" onClick={() => { setPinned(null); say("Reference unpinned."); }}>Unpin</button>}
+              </figcaption>
+              {pinned
+                ? <EditedPreview photo={pinned} alt={pinned.name} fit="contain" maxDim={1400} />
+                : <img src={photo.src} alt={`${photo.name} original`} draggable={false} />}
+            </figure>
+            <figure className="ba-pane">
+              <figcaption>
+                <span className="compare-role">{pinned ? "Current" : "After"}</span>
+                <span className="compare-name">{photo.name}</span>
+              </figcaption>
+              <EditedPreview photo={{ ...photo, edits: e }} alt={photo.name} fit="contain" maxDim={1400} />
+            </figure>
+          </div>
+        )}
         <div ref={previewRef} className={`preview tool-${tool}`}
-          style={{ aspectRatio: String(tool === "crop" ? ratio : previewAspect),
+          style={{ display: pinned || baMode === "side" ? "none" : undefined,
+            aspectRatio: String(tool === "crop" ? ratio : previewAspect),
             ["--ar" as any]: String(tool === "crop" ? ratio : previewAspect),
             width: isMobile || zoomMode === "fit" ? undefined : zoomMode === "50" ? "72%" : "150%",
             maxWidth: isMobile || zoomMode === "fit" ? undefined : "none", maxHeight: isMobile || zoomMode === "fit" ? undefined : "none", flex: "none" }}
@@ -3358,11 +3704,14 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             <img src={maskOverlay} alt="" draggable={false} className="advanced-layer mask-overlay-img" />)}
           {showClipping && clipUrl && tool !== "crop" && (
             <img src={clipUrl} alt="" draggable={false} className="advanced-layer clipping-overlay" />)}
-          {showOriginal && (
+          {(showOriginal || (baMode === "toggle" && toggleOriginal)) && (
             <div className="before-layer original-hold">
               <img src={photo.src} alt="" draggable={false} style={originalStyle} />
-              <span className="compare-tag before">Original</span>
+              <span className="compare-tag before">Before (original)</span>
             </div>
+          )}
+          {baMode === "toggle" && !toggleOriginal && !showOriginal && (
+            <span className="compare-tag after">After</span>
           )}
           {tool === "compare" && (
             <>
@@ -3412,7 +3761,10 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           </div>
         )}
         <p className="preview-hint">
-          {tool === "crop" ? "Drag the crop frame or its corners."
+          {pinned ? "Reference pinned on the left. Use the filmstrip or arrow keys to move the current photo; Unpin when done."
+            : baMode === "side" ? "Before on the left, after on the right. Y cycles before/after modes."
+            : baMode === "toggle" ? "Toggle mode: use the Before/after button, or hold \\ for the original."
+            : tool === "crop" ? "Drag the crop frame or its corners."
             : tool === "redeye" ? "Tap each red pupil."
             : tool === "compare" ? "Drag across the photo to compare."
             : tool === "wb" ? "Click a neutral grey or white area to set white balance."
@@ -3454,11 +3806,30 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
 
         </div>
         <div className="center-toolbar" role="toolbar" aria-label="Edit tools">
-          <span className="ct-group" role="group" aria-label="View mode">
-            <button className={tool !== "compare" ? "on" : ""} title="Single photo" aria-pressed={tool !== "compare"}
-              onClick={() => setTool("focal")}><I d={icon.image} size={15} /></button>
-            <button className={tool === "compare" ? "on" : ""} title="Before / after split" aria-pressed={tool === "compare"}
-              onClick={() => setTool(tool === "compare" ? "focal" : "compare")}><I d={icon.compare} size={15} /></button>
+          <span className="ct-group" role="group" aria-label="Before and after mode">
+            <button className={baMode === "off" && !pinned ? "on" : ""} title="Single photo (Y cycles modes)"
+              aria-pressed={baMode === "off" && !pinned}
+              onClick={() => applyBaMode("off")}><I d={icon.image} size={15} /></button>
+            <button className={baMode === "toggle" ? "on" : ""} title="Before/after toggle: click to flip between before and after (Y)"
+              aria-pressed={baMode === "toggle"}
+              onClick={() => baMode === "toggle" ? setToggleOriginal(!toggleOriginal) : applyBaMode("toggle")}>
+              <I d={icon.eye} size={15} /><span className="ct-label">Toggle</span></button>
+            <button className={baMode === "split" ? "on" : ""} title="Before/after split: drag the divider (Y)"
+              aria-pressed={baMode === "split"}
+              onClick={() => applyBaMode(baMode === "split" ? "off" : "split")}>
+              <I d={icon.compare} size={15} /><span className="ct-label">Split</span></button>
+            <button className={baMode === "side" ? "on" : ""} title="Before/after side by side (Y)"
+              aria-pressed={baMode === "side"}
+              onClick={() => applyBaMode(baMode === "side" ? "off" : "side")}>
+              <I d={icon.grid} size={15} /><span className="ct-label">Side by side</span></button>
+            <button className={pinned ? "on" : ""} aria-pressed={Boolean(pinned)}
+              title={pinned ? `Unpin reference ${pinned.name} (Shift+Y)` : "Pin this photo as reference (Shift+Y)"}
+              onClick={() => {
+                if (pinned) { setPinned(null); say("Reference unpinned."); }
+                else { setPinned(JSON.parse(JSON.stringify(photo)));
+                  say(`Pinned ${photo.name} as the reference. Navigate to compare other photos beside it.`); }
+              }}>
+              <I d={icon.pin} size={15} /><span className="ct-label">{pinned ? "Unpin" : "Pin reference"}</span></button>
           </span>
           <span className="ct-sep" />
           <span className="ct-group" role="group" aria-label="Flag">
@@ -3536,7 +3907,8 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           {([["focal", "Focal", icon.focal], ["compare", "Compare", icon.compare], ["crop", "Crop", icon.crop],
              ["brush", "Mask", icon.brush], ["heal", "Heal", icon.heal], ["redeye", "Red-eye", icon.redeye]] as const).map(([t, label, ic]) => (
             <button key={t} role="tab" aria-selected={tool === t} title={label}
-              className={`tool-btn ${tool === t ? "on" : ""}`} onClick={() => setTool(t)}>
+              className={`tool-btn ${tool === t ? "on" : ""}`}
+              onClick={() => { setTool(t); setBaMode(t === "compare" ? "split" : baMode === "split" ? "off" : baMode); }}>
               <I d={ic} size={18} /><span>{label}</span>
             </button>
           ))}
@@ -3930,10 +4302,13 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
               onPatch({ edits: normalizeEdits({ ...settingsClipboard, focalX: e.focalX, focalY: e.focalY, cropRect: e.cropRect, masks: e.masks, heals: e.heals, redeye: e.redeye }) });
               say("Settings pasted onto this photo. Masks, healing and crop position stayed with this photo.");
             }}><I d={icon.paste} size={14} /> Paste</button>
-          <button disabled={!syncCount} title={syncCount
-              ? `Apply this photo's settings to ${syncCount} selected photo${syncCount === 1 ? "" : "s"}`
+          <button title={syncCount
+              ? `Choose which settings to sync to ${syncCount} selected photo${syncCount === 1 ? "" : "s"}`
               : "Select photos in Cull first, then Sync applies this photo's settings to them"}
-            onClick={() => onSyncSettings(e)}>
+            onClick={() => {
+              if (!syncCount) { say("Select photos in Cull first, then Sync applies this photo's settings to them."); return; }
+              setSyncOpen(true);
+            }}>
             <I d={icon.layers} size={14} /> Sync{syncCount ? ` (${syncCount})` : ""}</button>
           <button disabled={!edited(e)} title="Reset all edits on this photo"
             onClick={() => { onPatch({ edits: defaultEdits() }); setActiveMaskId(null); setActiveHealId(null); say("All edits reset."); }}>
@@ -3942,6 +4317,43 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
       )}
       </aside>)}
       </div>
+      {syncOpen && (
+        <div className="shortcuts-scrim" onClick={() => setSyncOpen(false)}>
+          <div className="shortcuts-card sync-card" role="dialog" aria-modal="true"
+            aria-label="Sync settings" onClick={(ev) => ev.stopPropagation()}>
+            <h3>Sync settings</h3>
+            <p className="hint-text" style={{ marginTop: 0 }}>
+              Copy the ticked groups from {photo.name} to {syncCount} selected
+              photo{syncCount === 1 ? "" : "s"}. Unticked groups stay as they are on each photo.</p>
+            <div className="row" style={{ marginBottom: 10 }}>
+              <button className="filter-btn" onClick={() =>
+                setSyncChecked(new Set(SYNC_GROUPS.map((g) => g.id)))}>Check all</button>
+              <button className="filter-btn" onClick={() => setSyncChecked(new Set())}>Check none</button>
+            </div>
+            <div className="sync-groups">
+              {SYNC_GROUPS.map((g, i) => (
+                <label key={g.id} className={`sync-group ${syncChecked.has(g.id) ? "on" : ""}`}>
+                  <input type="checkbox" checked={syncChecked.has(g.id)} autoFocus={i === 0}
+                    onChange={() => setSyncChecked((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(g.id)) next.delete(g.id); else next.add(g.id);
+                      return next;
+                    })} />
+                  <span className="grow"><strong>{g.label}</strong>
+                    <span className="sync-hint">{g.hint}</span></span>
+                </label>
+              ))}
+            </div>
+            <div className="row" style={{ marginTop: 14 }}>
+              <button className="btn ghost grow" onClick={() => setSyncOpen(false)}>Cancel</button>
+              <button className="btn grow" disabled={!syncChecked.size}
+                onClick={() => { setSyncOpen(false); onSyncSettings(e, [...syncChecked]); }}>
+                Sync {syncChecked.size} group{syncChecked.size === 1 ? "" : "s"} to {syncCount} photo{syncCount === 1 ? "" : "s"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -90,13 +90,18 @@ export const defaultEnhance = (): Enhance => ({
 });
 export type ColorSpace = "srgb" | "display-p3" | "adobe-rgb";
 /** Optional export-time options for renderEdited; every field is optional. */
+export type OutputSharpenTarget = "none" | "screen" | "print";
 export type RenderOptions = {
   watermarkText?: string;
   watermarkOpacity?: number; // 0..1 (values > 1 are read as 0..100)
   watermarkPosition?: "bottom-right" | "bottom-left" | "top-right" | "top-left" | "center";
   colorSpace?: ColorSpace; // default "srgb" (identity); others are matrix approximations, see lib/audit.ts
   upscale?: 1 | 2; // overrides edits.enhance.upscale for this render
-  quality?: number; // JPEG quality 0..1, default 0.92
+  quality?: number; // JPEG/WebP quality 0..1, default 0.92
+  format?: "jpeg" | "png" | "webp"; // encoded format of blob/dataUrl, default jpeg
+  longEdge?: number; // resize so the long edge is at most this many px (0/absent = original)
+  outputSharpen?: OutputSharpenTarget; // export sharpening applied after any resize
+  outputSharpenAmount?: number; // 0..100, default 50
 };
 export type ExportOptions = RenderOptions;
 
@@ -353,6 +358,65 @@ export const applyPreset = (e: Edits, p: Preset): Edits => {
   const cur = normalizeEdits(e);
   return normalizeEdits({ ...cur, ...JSON.parse(JSON.stringify(p.settings)), focalX: cur.focalX, focalY: cur.focalY, masks: cur.masks, heals: cur.heals, redeye: cur.redeye, cropRect: cur.cropRect });
 };
+/* ---------- sync settings groups (Stage 5) ---------- */
+/** Setting groups offered by the Sync checklist. Each group maps to the
+ *  Edits fields it copies; anything not checked stays with each photo. */
+export type SyncGroupId =
+  | "whiteBalance" | "tone" | "presence" | "curve" | "colorMixer" | "grading"
+  | "detail" | "lens" | "geometry" | "effects" | "calibration" | "crop" | "masksHeal";
+export const SYNC_GROUPS: { id: SyncGroupId; label: string; hint: string; defaultOn: boolean }[] = [
+  { id: "whiteBalance", label: "White balance", hint: "Temperature, tint", defaultOn: true },
+  { id: "tone", label: "Tone", hint: "Exposure, contrast, highlights, shadows, whites, blacks", defaultOn: true },
+  { id: "presence", label: "Presence", hint: "Texture, clarity, dehaze, vibrance, saturation", defaultOn: true },
+  { id: "curve", label: "Curve", hint: "Tone curves (RGB and channels)", defaultOn: true },
+  { id: "colorMixer", label: "Color mixer", hint: "HSL bands", defaultOn: true },
+  { id: "grading", label: "Grading", hint: "Shadow, midtone and highlight colour, blending, balance", defaultOn: true },
+  { id: "detail", label: "Detail", hint: "Sharpening, noise, enhance", defaultOn: true },
+  { id: "lens", label: "Lens", hint: "Distortion, lens vignette, chromatic fringe", defaultOn: true },
+  { id: "geometry", label: "Geometry", hint: "Transform, straighten, flip, rotate", defaultOn: true },
+  { id: "effects", label: "Effects", hint: "Grain and vignette", defaultOn: true },
+  { id: "calibration", label: "Calibration", hint: "Shadow tint and primaries", defaultOn: true },
+  { id: "crop", label: "Crop", hint: "Shape, zoom, focal point, crop frame", defaultOn: false },
+  { id: "masksHeal", label: "Masks / Heal", hint: "Optional: positions belong to the source photo", defaultOn: false },
+];
+/** Copy only the checked groups from source edits onto target edits. */
+export function applySyncGroups(sourceRaw: Edits, targetRaw: Edits, groups: SyncGroupId[]): Edits {
+  const src = normalizeEdits(JSON.parse(JSON.stringify(sourceRaw)));
+  const out = normalizeEdits(JSON.parse(JSON.stringify(targetRaw)));
+  const on = new Set(groups);
+  if (on.has("whiteBalance")) { out.basic.temp = src.basic.temp; out.basic.tint = src.basic.tint; }
+  if (on.has("tone")) {
+    out.exposure = src.exposure; out.contrast = src.contrast;
+    out.basic.highlights = src.basic.highlights; out.basic.shadows = src.basic.shadows;
+    out.basic.whites = src.basic.whites; out.basic.blacks = src.basic.blacks;
+  }
+  if (on.has("presence")) {
+    out.saturation = src.saturation;
+    out.basic.texture = src.basic.texture; out.basic.clarity = src.basic.clarity;
+    out.basic.dehaze = src.basic.dehaze; out.basic.vibrance = src.basic.vibrance;
+  }
+  if (on.has("curve")) out.curves = src.curves;
+  if (on.has("colorMixer")) out.grading.hsl = src.grading.hsl;
+  if (on.has("grading")) {
+    out.grading.shadows = src.grading.shadows; out.grading.midtones = src.grading.midtones;
+    out.grading.highlights = src.grading.highlights;
+    out.grading.blending = src.grading.blending; out.grading.balance = src.grading.balance;
+  }
+  if (on.has("detail")) { out.detail = src.detail; out.enhance = src.enhance; }
+  if (on.has("lens")) out.lens = src.lens;
+  if (on.has("geometry")) {
+    out.transform = src.transform; out.straighten = src.straighten;
+    out.flipH = src.flipH; out.flipV = src.flipV; out.rotate = src.rotate;
+  }
+  if (on.has("effects")) out.effects = src.effects;
+  if (on.has("calibration")) out.calibration = src.calibration;
+  if (on.has("crop")) {
+    out.aspect = src.aspect; out.zoom = src.zoom;
+    out.focalX = src.focalX; out.focalY = src.focalY; out.cropRect = src.cropRect;
+  }
+  if (on.has("masksHeal")) { out.masks = src.masks; out.heals = src.heals; out.redeye = src.redeye; }
+  return normalizeEdits(out);
+}
 export function normalizePreset(raw: any, i: number): Preset | null {
   if (!raw || typeof raw !== "object" || !raw.settings) return null;
   return {

@@ -1,5 +1,22 @@
 # Lightroom
 
+## Accounts
+
+Darkroom has its own accounts (email + password, scrypt-hashed with a
+per-user salt; server-side sessions, only the token hash stored). Each
+account has an isolated library (Neon row `library:<userId>`, Blob uploads
+under `lightroom/users/<userId>/`, on-device library keyed per account).
+Only the owner account can publish to the portfolio or see the Portfolio
+admin link; the server returns 403 for other accounts.
+
+Migration: the pre-accounts library (row `library`) is claimed from the
+login screen via "Claim owner library", proving ownership with the current
+shared Darkroom password (`LIGHTROOM_PASSWORD`) and choosing an email +
+new password. The library is copied to the owner account and the legacy
+row is kept as a backup. Until claimed, the shared password still logs in
+as the legacy owner; after claiming it stops working. Keep
+`LIGHTROOM_PASSWORD` set until the claim is done.
+
 A separate, private photo library app: Next.js + React + TypeScript, with a
 dark charcoal, Lightroom Classic–style module interior and cream accents
 (original styling; no Adobe branding, logos, or trade dress). No GitHub

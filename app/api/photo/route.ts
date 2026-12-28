@@ -1,13 +1,26 @@
 import { NextResponse } from "next/server";
 import { get } from "@vercel/blob";
-import { isAuthed } from "@/lib/auth";
+import { currentUser } from "@/lib/auth";
 export const dynamic = "force-dynamic";
-// Private originals are only ever served through this locked route.
+/* Private originals are only ever served through this locked route, and
+ * only to the account that owns the path:
+ * - account uploads live under lightroom/users/<userId>/
+ * - pre-accounts uploads live under lightroom/<file> and belong to the
+ *   owner (including the legacy session before claiming). */
+function canAccessPhotoPath(user: { id: string; isOwner: boolean }, path: string): boolean {
+  if (!path.startsWith("lightroom/") || path.includes("..")) return false;
+  if (path.startsWith(`lightroom/users/${user.id}/`)) return true;
+  if (path.startsWith("lightroom/users/")) return false;
+  return user.isOwner;
+}
 export async function GET(req: Request) {
-  if (!(await isAuthed())) return NextResponse.json({ error: "Locked." }, { status: 401 });
+  const user = await currentUser();
+  if (!user) return NextResponse.json({ error: "Locked." }, { status: 401 });
   const path = new URL(req.url).searchParams.get("path") || "";
   if (!path.startsWith("lightroom/") || path.includes(".."))
     return NextResponse.json({ error: "Not found." }, { status: 404 });
+  if (!canAccessPhotoPath(user, path))
+    return NextResponse.json({ error: "That photo belongs to another account." }, { status: 403 });
   try {
     const result = await get(path, {
       access: "private",
@@ -20,8 +33,6 @@ export async function GET(req: Request) {
         "Content-Type": result.blob.contentType || "image/jpeg",
         "Cache-Control": "private, max-age=3600",
         "Content-Disposition": "inline",
-        // An uploaded SVG must never run script in this origin if opened
-        // directly; sandboxing does not affect <img> display.
         "Content-Security-Policy": "sandbox",
         "X-Content-Type-Options": "nosniff",
       },

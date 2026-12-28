@@ -576,14 +576,50 @@ export async function renderEdited(
     bx.drawImage(canvas, 0, 0, big.width, big.height);
     canvas = big;
   }
+  /* Output size: shrink so the long edge fits, before sharpening so the
+     sharpening works at the delivered size. Never enlarges. */
+  const longEdge = Math.round(options.longEdge || 0);
+  if (longEdge > 0 && Math.max(canvas.width, canvas.height) > longEdge) {
+    const k = longEdge / Math.max(canvas.width, canvas.height);
+    const small = makeCanvas(canvas.width * k, canvas.height * k);
+    const sx = small.getContext("2d")!;
+    sx.imageSmoothingEnabled = true; sx.imageSmoothingQuality = "high";
+    sx.drawImage(canvas, 0, 0, small.width, small.height);
+    canvas = small;
+  }
+  /* Output sharpening: a plain 3x3 unsharp kernel. Print gets a stronger
+     kernel than screen at the same amount, since paper softens edges. */
+  const sharpenTarget = options.outputSharpen || "none";
+  const sharpenAmount = Math.min(100, Math.max(0, options.outputSharpenAmount ?? 50));
+  if (sharpenTarget !== "none" && sharpenAmount > 0 && canvas.width > 2 && canvas.height > 2) {
+    const k = (sharpenAmount / 100) * (sharpenTarget === "print" ? 0.85 : 0.5);
+    const cx2 = canvas.getContext("2d")!;
+    const imgData = cx2.getImageData(0, 0, canvas.width, canvas.height);
+    const srcPx = new Uint8ClampedArray(imgData.data);
+    const d = imgData.data, w = canvas.width, h = canvas.height;
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const i = (y * w + x) * 4;
+        for (let ch = 0; ch < 3; ch++) {
+          const centre = srcPx[i + ch];
+          const neighbours = srcPx[i - 4 + ch] + srcPx[i + 4 + ch]
+            + srcPx[i - w * 4 + ch] + srcPx[i + w * 4 + ch];
+          d[i + ch] = centre + k * (4 * centre - neighbours) / 2;
+        }
+      }
+    }
+    cx2.putImageData(imgData, 0, 0);
+  }
   if (options.watermarkText?.trim()) {
     drawWatermark(canvas, options.watermarkText, {
       opacity: options.watermarkOpacity, position: options.watermarkPosition,
     });
   }
   const quality = Math.min(1, Math.max(0.1, options.quality ?? 0.92));
-  const dataUrl = canvas.toDataURL("image/jpeg", quality);
-  const blob = await new Promise<Blob>((res) => canvas.toBlob((b) => res(b || new Blob()), "image/jpeg", quality));
+  const mime = options.format === "png" ? "image/png"
+    : options.format === "webp" ? "image/webp" : "image/jpeg";
+  const dataUrl = canvas.toDataURL(mime, quality);
+  const blob = await new Promise<Blob>((res) => canvas.toBlob((b) => res(b || new Blob()), mime, quality));
   return { blob, dataUrl };
 }
 

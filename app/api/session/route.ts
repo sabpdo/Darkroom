@@ -1,12 +1,16 @@
 import { NextResponse } from "next/server";
-import { isAuthed, setupNeeded, password, isProduction } from "@/lib/auth";
+import { claimAvailable, currentUser, localPreview, setupNeeded } from "@/lib/auth";
+import { accountStoreAvailable, publicUser } from "@/lib/accounts";
 import { cloudConfigured } from "@/lib/server-store";
 export const dynamic = "force-dynamic";
 export async function GET() {
+  const user = await currentUser();
   return NextResponse.json({
-    authed: await isAuthed(),
+    authed: Boolean(user),
+    user: user ? publicUser(user) : null,
+    claimAvailable: await claimAvailable(),
     setupNeeded: setupNeeded(),
-    localPreview: !password() && !isProduction(),
-    storage: cloudConfigured() ? "cloud" : "device",
+    localPreview: localPreview(),
+    storage: cloudConfigured() ? "cloud" : accountStoreAvailable() ? "account" : "device",
   });
 }
