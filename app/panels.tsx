@@ -1,7 +1,53 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import type { Collection, CoverCrop, Photo, QueueItem } from "@/lib/types";
-import { histogramData } from "@/lib/render";
+import { filterCss, hasAdvancedEdits, normalizeEdits } from "@/lib/types";
+import { histogramData, renderEdited } from "@/lib/render";
+
+/* Shared edited-preview renderer: every thumbnail/preview (grid, filmstrip,
+   Map, Book, Print, Slideshow, queue, cover) goes through renderEdited --
+   the same renderer export/publish/PDF use -- so edits look identical
+   everywhere. Unedited photos skip the canvas pass. Renders are cached by
+   photo + edit stack and capped at 3 concurrent canvas jobs. */
+const previewCache = new Map<string, Promise<string | null>>();
+let previewJobs = 0;
+const previewWaiters: (() => void)[] = [];
+async function renderPreview(photo: Photo, maxDim: number): Promise<string | null> {
+  while (previewJobs >= 3) await new Promise<void>((r) => previewWaiters.push(r));
+  previewJobs++;
+  try { return (await renderEdited(photo, maxDim)).dataUrl; }
+  catch { return null; }
+  finally { previewJobs--; previewWaiters.shift()?.(); }
+}
+export function EditedPreview({ photo, alt = "", className, style, fit = "contain", maxDim = 720, srcOverride }: {
+  photo: Photo; alt?: string; className?: string; style?: React.CSSProperties;
+  fit?: "contain" | "cover"; maxDim?: number; srcOverride?: string;
+}) {
+  const src = srcOverride || photo.src;
+  const edits = normalizeEdits(photo.edits);
+  const editsKey = JSON.stringify(edits);
+  const isEdited = edits.exposure !== 0 || edits.contrast !== 0 || edits.saturation !== 0
+    || edits.zoom !== 1 || edits.aspect !== "original" || hasAdvancedEdits(edits);
+  const [url, setUrl] = useState("");
+  useEffect(() => {
+    if (!isEdited || !src) { setUrl(""); return; }
+    let alive = true;
+    const key = `${photo.id}|${src.length}|${maxDim}|${editsKey}`;
+    let job = previewCache.get(key);
+    if (!job) {
+      if (previewCache.size > 240) previewCache.clear();
+      job = renderPreview({ ...photo, src, edits: JSON.parse(editsKey) }, maxDim);
+      previewCache.set(key, job);
+    }
+    job.then((u) => { if (alive && u) setUrl(u); });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [photo.id, src, editsKey, isEdited, maxDim]);
+  return (
+    <img src={url || src} alt={alt} loading="lazy" draggable={false} className={className}
+      style={{ objectFit: fit, ...(url ? {} : { filter: filterCss(edits) }), ...style }} />
+  );
+}
 
 const I = ({ d, size = 16 }: { d: string; size?: number }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d} /></svg>
@@ -17,11 +63,12 @@ const ic = {
 export type Section = { id: string; title: string; coverX?: number; coverY?: number; coverZoom?: number };
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now());
 
-export function Range({ label, value, min, max, step = 1, fmt, onChange }: {
+export function Range({ label, value, min, max, step = 1, fmt, onChange, defaultValue }: {
   label: string; value: number; min: number; max: number; step?: number;
-  fmt: (v: number) => string; onChange: (v: number) => void;
+  fmt: (v: number) => string; onChange: (v: number) => void; defaultValue?: number;
 }) {
-  const reset = min <= 0 && max >= 0 ? 0 : min;
+  const reset = defaultValue ?? (min <= 0 && max >= 0 ? 0 : min);
+  const changed = Math.abs(value - reset) > 1e-9;
   const scrub = (ev: React.PointerEvent) => {
     ev.preventDefault();
     const startX = ev.clientX, startV = value, span = max - min;
@@ -34,8 +81,10 @@ export function Range({ label, value, min, max, step = 1, fmt, onChange }: {
     window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
   };
   return (
-    <div className="slider-row">
-      <label title="Double-click to reset" onDoubleClick={() => onChange(reset)}>{label}</label>
+    <div className={`slider-row ${changed ? "changed" : ""}`}>
+      <label title="Double-click to reset" onDoubleClick={() => onChange(reset)}>
+        {changed && <span className="changed-dot" aria-hidden="true" />}{label}
+        {changed && <span className="sr-only"> (changed)</span>}</label>
       <input type="range" min={min} max={max} step={step} value={value} aria-label={label}
         title="Shift-drag for fine control · double-click label to reset"
         style={{ ["--fill" as any]: `${((value - min) / (max - min)) * 100}%` }}
@@ -153,7 +202,8 @@ function CoverControls({ photo, crop, onChange }: {
     <div className="cover-controls">
       <div className="cover-preview">
         {photo
-          ? <img src={photo.src} alt="" draggable={false} style={{
+          ? <EditedPreview photo={photo} fit="cover" style={{
+              width: "100%", height: "100%",
               objectPosition: `${crop.focalX}% ${crop.focalY}%`,
               transform: `scale(${crop.zoom})`, transformOrigin: `${crop.focalX}% ${crop.focalY}%`,
             }} />
@@ -186,7 +236,7 @@ export function CollectionCoverPanel({ collection, photos, cover, mode, onSave, 
     <section className="panel-box">
       <button className="panel-head" onClick={() => setOpen(!open)} aria-expanded={open}>
         <I d={ic.cover} /><span className="grow">Collection cover — {collection.name}</span>
-        <span className="status-chip local">{cover ? (mode === "cloud" ? "Stored in your library" : "Stored on this device") : "Not set"}</span>
+        <span className="status-chip local">{cover ? (mode === "cloud" ? "Stored in Darkroom" : "Stored on this device") : "Not set"}</span>
         <span aria-hidden="true">{open ? "−" : "+"}</span>
       </button>
       {open && (
@@ -246,31 +296,27 @@ export function PublishQueuePanel({ candidates, candidateLabel, queue, publishIn
   }) : null;
   const coverPhoto = photos.find((p) => p.id === cover?.photoId) || candidates[0] || null;
 
+  /* Hidden entirely until the portfolio connection is configured. */
+  if (!configured) return null;
+
   return (
     <section className="panel-box">
       <button className="panel-head" onClick={() => setOpen(!open)} aria-expanded={open}>
         <I d={ic.queue} /><span className="grow">Publish queue</span>
         {waiting > 0 && <span className="status-chip queued">{waiting} waiting</span>}
         <span className={`status-chip ${configured ? "published" : "waiting-setup"}`}>
-          {publishInfo === null ? "Checking…" : configured ? "Portfolio connected" : "Setup needed"}
+          {publishInfo === null ? "Checking…" : configured ? "Portfolio connected" : "Not connected"}
         </span>
         <span aria-hidden="true">{open ? "−" : "+"}</span>
       </button>
       {open && (
         <div className="panel-body">
-          <p>{publishInfo === null ? "Checking your portfolio sections…"
+          <p>{publishInfo === null ? "Checking your portfolio…"
             : configured
-              ? `Queue ${candidateLabel} for a portfolio section, then process the queue.`
-              : `Publishing is not connected yet. You can still queue ${candidateLabel} by section name.${
-                  publishInfo?.reason === "portfolio-token-missing"
-                    ? " Missing: PORTFOLIO_BLOB_READ_WRITE_TOKEN in site settings, then redeploy."
-                    : publishInfo?.reason === "database-missing"
-                      ? " Missing: DATABASE_URL in site settings, then redeploy."
-                      : publishInfo?.reason === "portfolio-database-error"
-                        ? " The portfolio database could not be reached just now."
-                        : ""}`}
+              ? `Queue ${candidateLabel}, then process the queue to publish.`
+              : "Could not reach your portfolio. You can still queue photos here and publish later."}
           </p>
-          {publishInfo?.portfolio && <p className="hint-text">Portfolio: {publishInfo.portfolio.total} photos · {publishInfo.portfolio.pool} in pool · {publishInfo.portfolio.hidden} hidden.{" "}
+          {publishInfo?.portfolio && <p className="hint-text">Portfolio: {publishInfo.portfolio.total} {publishInfo.portfolio.total === 1 ? "photo" : "photos"} · {publishInfo.portfolio.pool} in pool · {publishInfo.portfolio.hidden} hidden.{" "}
             <a href="https://sabrina-photography.vercel.app/admin" target="_blank" rel="noreferrer">Open portfolio admin</a></p>}
           <div className="row wrap">
             {configured ? (
@@ -295,7 +341,7 @@ export function PublishQueuePanel({ candidates, candidateLabel, queue, publishIn
                 <strong className="grow" style={{ fontSize: 13.5 }}>Cover crop for “{targetTitle}”</strong>
                 <span className={`status-chip ${existingCover?.syncState === "synced" ? "published" : existingCover ? "local" : "waiting-setup"}`}>
                   {existingCover?.syncState === "synced" ? "Synced to portfolio"
-                    : existingCover ? (configured ? "Stored here — syncs on publish" : "Stored locally — waiting for setup")
+                    : existingCover ? (configured ? "Stored here — syncs on publish" : "Stored here")
                     : "Not set"}
                 </span>
                 <button className="mini-link" onClick={() => setShowCover(!showCover)}>{showCover ? "Hide" : "Set cover crop"}</button>
@@ -327,7 +373,7 @@ export function PublishQueuePanel({ candidates, candidateLabel, queue, publishIn
                   const ph = photos.find((p) => p.id === q.photoId);
                   return (
                     <li key={q.id}>
-                      {ph ? <img src={ph.src} alt="" /> : <span className="queue-thumb-empty" />}
+                      {ph ? <EditedPreview photo={ph} maxDim={240} /> : <span className="queue-thumb-empty" />}
                       <span className="grow">
                         <strong>{q.photoName}</strong>
                         <small>to {q.sectionTitle}{q.message ? ` — ${q.message}` : ""}</small>
@@ -352,9 +398,11 @@ export function PublishQueuePanel({ candidates, candidateLabel, queue, publishIn
 }
 export { uid as panelUid };
 
-/* ---------------- collapsible Develop section ---------------- */
-export function Section({ title, children, onReset, defaultOpen = false }: {
+/* ---------------- collapsible Edit section ---------------- */
+export function Section({ title, children, onReset, defaultOpen = false, changed }: {
   title: string; children: React.ReactNode; onReset?: () => void; defaultOpen?: boolean;
+  /* Reset renders only when the section differs from its defaults. */
+  changed?: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   return (
@@ -362,8 +410,9 @@ export function Section({ title, children, onReset, defaultOpen = false }: {
       <div className="dev-section-head">
         <button className="dev-section-toggle" onClick={() => setOpen(!open)} aria-expanded={open}>
           <span aria-hidden="true">{open ? "▾" : "▸"}</span> {title}
+          {changed && <span className="changed-dot" aria-hidden="true" />}
         </button>
-        {onReset && <button className="mini-link" onClick={onReset}>Reset</button>}
+        {onReset && changed && <button className="mini-link" onClick={onReset}>Reset</button>}
       </div>
       <div className={`dev-section-collapse ${open ? "open" : ""}`} aria-hidden={!open} inert={!open}>
         <div className="dev-section-inner"><div className="dev-section-body">{children}</div></div>
@@ -637,7 +686,7 @@ export function HistoryPanel(props: any) {
     props?.onRestore?.(it, i);
   };
   if (!items.length)
-    return <p className="list-empty">No history yet. Edits you make in Develop will be listed here, newest last.</p>;
+    return <p className="list-empty">No history yet. Edits you make in Edit will be listed here, newest last.</p>;
   return (
     <div>
       <ol className="history-list">
@@ -701,7 +750,7 @@ export function SnapshotPanel(props: any) {
             );
           })}
         </ul>
-      ) : <p className="list-empty">No snapshots yet. Save the current Develop settings as a named snapshot to return to them later.</p>}
+      ) : <p className="list-empty">No snapshots yet. Save the current Edit settings as a named snapshot to return to them later.</p>}
       {(props?.onCreate || props?.onAdd) && (
         <div className="keyword-input-row" style={{ marginTop: 9 }}>
           <input className="compact-input" value={name} placeholder="Snapshot name (optional)"
@@ -715,7 +764,7 @@ export function SnapshotPanel(props: any) {
   );
 }
 
-/* ---------------- QuickDevelopPanel ---------------- */
+/* ---------------- Quick Edit panel ---------------- */
 const QD_SLIDERS: [string, string, number, number][] = [
   ["temp", "Temp", -100, 100], ["tint", "Tint", -100, 100],
   ["exposure", "Exposure", -100, 100], ["contrast", "Contrast", -100, 100],
@@ -738,7 +787,7 @@ export function QuickDevelopPanel(props: any) {
     <div className="quick-develop">
       {props?.count != null ? (
         <p className="hint-text" style={{ marginBottom: 9 }}>
-          Applies to {props.count} selected photo{props.count === 1 ? "" : "s"} without opening Develop.</p>
+          Applies to {props.count} selected photo{props.count === 1 ? "" : "s"} without opening Edit.</p>
       ) : null}
       {presets.length > 0 && (
         <>
@@ -772,7 +821,7 @@ export function QuickDevelopPanel(props: any) {
           <button type="button" className="compact-btn" onClick={() => props.onAuto()}>
             <I d={ic2.wand} size={13} /> Auto tone</button>
         ) : null}
-        {props?.onReset ? (
+        {props?.onReset && props?.changed ? (
           <button type="button" className="compact-btn" onClick={() => props.onReset()}>Reset</button>
         ) : null}
         {props?.onSync ? (
@@ -780,7 +829,7 @@ export function QuickDevelopPanel(props: any) {
         ) : null}
         {props?.onOpenDevelop ? (
           <button type="button" className="compact-btn primary" onClick={() => props.onOpenDevelop()}>
-            <I d={ic2.sliders} size={13} /> Open in Develop</button>
+            <I d={ic2.sliders} size={13} /> Open in Edit</button>
         ) : null}
       </div>
     </div>
@@ -939,7 +988,7 @@ export function SharedAlbumPanel(props: any) {
       </p>
       {props?.title || album.title || album.name ? (
         <p className="hint-text">{props?.title || album.title || album.name}
-          {props?.count != null ? ` · ${props.count} photos` : ""}</p>
+          {props?.count != null ? ` · ${props.count} ${props.count === 1 ? "photo" : "photos"}` : ""}</p>
       ) : null}
       {shared && link ? (
         <div className="shared-link-row">

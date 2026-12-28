@@ -3,7 +3,7 @@ import { COOKIE, cookieOptions, makeToken, passwordMatches, setupNeeded } from "
 export const dynamic = "force-dynamic";
 export async function POST(req: Request) {
   if (setupNeeded())
-    return NextResponse.json({ error: "This private library is not set up yet." }, { status: 503 });
+    return NextResponse.json({ error: "Darkroom is not set up yet." }, { status: 503 });
   const body = await req.json().catch(() => ({}));
   if (!passwordMatches(String(body.password || "")))
     return NextResponse.json({ error: "That password did not match. Try again." }, { status: 401 });

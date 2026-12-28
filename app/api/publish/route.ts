@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
-import { put } from "@vercel/blob";
+import { del, put } from "@vercel/blob";
 import { isAuthed } from "@/lib/auth";
-import { dbUrl, sql } from "@/lib/server-store";
+import { portfolioDbUrl, portfolioSql } from "@/lib/server-store";
 export const dynamic = "force-dynamic";
 
 // Publish hook into the existing sabrina-photography portfolio.
@@ -31,15 +31,15 @@ async function syncCoverCrop(s: any, sectionId: string, cover: any): Promise<boo
 // token only. The Lightroom private store (OIDC BLOB_STORE_ID or
 // BLOB_READ_WRITE_TOKEN) is never used for publishing.
 const publishToken = () => (process.env.PORTFOLIO_BLOB_READ_WRITE_TOKEN || "").trim();
-const publishConfigured = () => Boolean(dbUrl() && publishToken());
+const publishConfigured = () => Boolean(portfolioDbUrl() && publishToken());
 
 export async function GET() {
   if (!(await isAuthed())) return NextResponse.json({ error: "Locked." }, { status: 401 });
   if (!publishConfigured())
     return NextResponse.json({ configured: false, sections: [],
-      reason: !publishToken() ? "portfolio-token-missing" : "database-missing" });
+      reason: !publishToken() ? "portfolio-token-missing" : "portfolio-database-missing" });
   try {
-    const s = await sql();
+    const s = await portfolioSql();
     await ensureCoverColumns(s);
     const rows = await s`SELECT id,title,cover_x,cover_y,cover_zoom FROM sabrina_photo_sections ORDER BY sort`;
     const counts = await s`SELECT count(*)::int AS total,
@@ -58,7 +58,7 @@ export async function GET() {
 export async function POST(req: Request) {
   if (!(await isAuthed())) return NextResponse.json({ error: "Locked." }, { status: 401 });
   if (!publishConfigured())
-    return NextResponse.json({ error: "Publishing to your portfolio is not connected yet. Exporting works now." }, { status: 501 });
+    return NextResponse.json({ error: "Publishing is not set up yet. Your photos stay here." }, { status: 501 });
   const body = await req.json().catch(() => null);
   const sectionId = String(body?.sectionId || "");
   const items: any[] = Array.isArray(body?.photos) ? body.photos.slice(0, 20) : [];
@@ -67,7 +67,7 @@ export async function POST(req: Request) {
   if (!sectionId || (!items.length && !body?.coverCrop))
     return NextResponse.json({ error: "Choose a portfolio section and at least one photo." }, { status: 400 });
   try {
-    const s = await sql();
+    const s = await portfolioSql();
     const isPool = sectionId === "pool";
     if (!isPool) {
       const secs = await s`SELECT id FROM sabrina_photo_sections WHERE id=${sectionId}`;
@@ -101,8 +101,27 @@ export async function POST(req: Request) {
     // Cover crop syncs to the portfolio section on publish when provided.
     let coverSynced = false;
     if (body?.coverCrop && !isPool) { try { coverSynced = await syncCoverCrop(s, sectionId, body.coverCrop); } catch { coverSynced = false; } }
-    return NextResponse.json({ ok: true, count: published.length, coverSynced });
+    return NextResponse.json({ ok: true, count: published.length, ids: published, coverSynced });
   } catch {
     return NextResponse.json({ error: "Publishing failed. Nothing in your portfolio was changed for the photos that did not finish." }, { status: 500 });
+  }
+}
+
+// Remove a published photo from the portfolio (row + public copy).
+export async function DELETE(req: Request) {
+  if (!(await isAuthed())) return NextResponse.json({ error: "Locked." }, { status: 401 });
+  if (!publishConfigured())
+    return NextResponse.json({ error: "Publishing is not set up yet." }, { status: 501 });
+  const body = await req.json().catch(() => null);
+  const id = String(body?.id || "");
+  if (!id) return NextResponse.json({ error: "Choose a published photo to remove." }, { status: 400 });
+  try {
+    const s = await portfolioSql();
+    const rows = await s`DELETE FROM sabrina_photo_photos WHERE id=${id} RETURNING url`;
+    if (!rows.length) return NextResponse.json({ error: "That photo is not on your portfolio." }, { status: 404 });
+    try { await del(rows[0].url, { token: publishToken() }); } catch { /* row already gone */ }
+    return NextResponse.json({ ok: true });
+  } catch {
+    return NextResponse.json({ error: "Could not remove it. Try again in a minute." }, { status: 500 });
   }
 }

@@ -2,9 +2,9 @@ import type { MetadataRoute } from "next";
 
 export default function manifest(): MetadataRoute.Manifest {
   return {
-    name: "Lightroom",
-    short_name: "Lightroom",
-    description: "Private photo library.",
+    name: "Darkroom",
+    short_name: "Darkroom",
+    description: "Your private darkroom: cull, edit and deliver photos.",
     start_url: "/",
     display: "standalone",
     background_color: "#181818",

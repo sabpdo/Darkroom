@@ -8,11 +8,11 @@ import {
   applyLensProfile, applyCameraProfile, applyCalibrationPreset,
 } from "@/lib/types";
 import { loadImage, renderEdited } from "@/lib/render";
-import { CollectionCoverPanel, ColorWheel, Histogram, PublishQueuePanel, Range, Section, ToneCurve, type Section as PortfolioSection } from "./panels";
+import { CollectionCoverPanel, ColorWheel, EditedPreview, Histogram, PublishQueuePanel, Range, Section, ToneCurve, type Section as PortfolioSection } from "./panels";
 
-/* Sabrina's private photo editor. Module layout follows the familiar
-   Library / Develop / Map / Book / Slideshow / Print arrangement.
-   No third-party logos or branding; icons are drawn paths, no emoji.
+/* Darkroom: Sabrina's private photo workspace. Stages are Cull / Edit /
+   Deliver (Map, Book, Slideshow and Print live inside Deliver / the more
+   menu). Original name, mark and drawn icons; no emoji.
    Newer per-photo fields (keywords, faces, GPS, EXIF, snapshots, history,
    smart previews, comments, enhance) are read/written defensively via
    `any` so this page keeps working whether or not lib/types.ts has been
@@ -42,6 +42,9 @@ const icon = {
   send: "M4 12 20 4l-5 16-3.5-6.5zM11.5 13.5 20 4",
   pencil: "M4 20l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19z",
   eye: "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zm9.5-3a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+  focal: "M12 2v4M12 18v4M2 12h4M18 12h4M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm0 3.2a.8.8 0 1 0 0 1.6.8.8 0 0 0 0-1.6z",
+  redeye: "M2.5 12S6 5.5 12 5.5c2.4 0 4.5 1 6.2 2.3M21.5 12S18 18.5 12 18.5c-2.4 0-4.5-1-6.2-2.3M12 9.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4zM4 4l16 16",
+  more: "M5 12h.01M12 12h.01M19 12h.01",
   compare: "M12 3v18M12 5H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h6M12 5h6a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-6",
   chart: "M4 20V10M10 20V4M16 20v-8M22 20H2",
   brush: "M4 20c3 0 5-1.5 5-4L15.5 9.5a2.1 2.1 0 0 0-3-3L6 13c-2.5 0-4 2-4 4l2 3zM14 5l5 5",
@@ -76,13 +79,14 @@ const icon = {
   moon: "M20 13.5A8.5 8.5 0 1 1 10.5 4a7 7 0 0 0 9.5 9.5z",
   auto: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 3v18",
 };
-/* Aperture logo mark: six blades, one gold light wedge. Matches favicon. */
+/* Darkroom mark: an enlarger lamp cone over a print tray, one copper
+   safelight wedge. Original line icon; matches favicon/manifest icons. */
 const LogoMark = ({ size = 34 }: { size?: number }) => (
   <svg width={size} height={size} viewBox="0 0 64 64" aria-hidden="true">
-    <path d="M32 32 27.09 23.5h9.82z" fill="#D9A05B" />
-    <g fill="none" stroke="currentColor" strokeWidth="3.8" strokeLinecap="round">
-      <circle cx="32" cy="32" r="19" />
-      <path d="M36.91 40.5 30.86 50.97M27.09 40.5H15.01M22.19 32l-6.05-10.47M27.09 23.5l6.05-10.47M36.91 23.5h12.08M41.81 32l6.05 10.47" />
+    <path className="logo-wedge" d="M32 30 20 50h24z" fill="#D08B5B" />
+    <g fill="none" stroke="currentColor" strokeWidth="3.6" strokeLinecap="square">
+      <path d="M14 12h36M20 12l4 10h16l4-10M32 22v4" />
+      <path d="M10 50h44M14 57h36" />
     </g>
   </svg>
 );
@@ -92,10 +96,71 @@ const edited = (raw: Edits) => { const e = normalizeEdits(raw);
   return e.exposure !== 0 || e.contrast !== 0 || e.saturation !== 0 || e.zoom !== 1 || e.aspect !== "original" || e.focalX !== 50 || e.focalY !== 50 || hasAdvancedEdits(e); };
 type Module = "library" | "develop" | "map" | "book" | "slideshow" | "print";
 const MODULES: { id: Module; label: string }[] = [
-  { id: "library", label: "Library" }, { id: "develop", label: "Develop" },
-  { id: "map", label: "Map" }, { id: "book", label: "Book" },
-  { id: "slideshow", label: "Slideshow" }, { id: "print", label: "Print" },
+  { id: "library", label: "Cull" }, { id: "develop", label: "Edit" },
+  { id: "print", label: "Deliver" }, { id: "map", label: "Map" },
+  { id: "book", label: "Book" }, { id: "slideshow", label: "Slideshow" },
 ];
+/* ---------- formatting helpers (plurals, dates, camera names) ---------- */
+const plural = (n: number, word: string, many = word + "s") => `${n} ${n === 1 ? word : many}`;
+const fmtDate = (v: any): string => {
+  if (v === undefined || v === null || v === "") return "";
+  let d: Date;
+  if (typeof v === "number") d = new Date(v);
+  else {
+    const m = String(v).match(/^(\d{4})[:\/-](\d{2})[:\/-](\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+    d = m ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)) : new Date(v);
+  }
+  if (Number.isNaN(d.getTime())) return String(v);
+  return d.toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
+};
+const BRANDS: Record<string, string> = {
+  canon: "Canon", nikon: "Nikon", "nikon corporation": "Nikon", sony: "Sony",
+  fujifilm: "Fujifilm", fuji: "Fujifilm", leica: "Leica", olympus: "Olympus",
+  "om digital solutions": "OM System", panasonic: "Panasonic", apple: "Apple",
+  samsung: "Samsung", google: "Google", pentax: "Pentax", ricoh: "Ricoh",
+  hasselblad: "Hasselblad", sigma: "Sigma", tamron: "Tamron",
+};
+const cameraName = (make: any, model: any): string => {
+  const brand = BRANDS[String(make || "").trim().toLowerCase()] || String(make || "").trim();
+  let name = String(model || "").trim();
+  if (brand && name.toLowerCase().startsWith(brand.toLowerCase() + " ")) name = name.slice(brand.length + 1);
+  if (brand && name.toLowerCase() === brand.toLowerCase()) name = "";
+  return [brand, name].filter(Boolean).join(" ");
+};
+/* History label from the edit diff, e.g. "Exposure +0.60 stops". */
+const historyLabel = (prev: any, next: any): string => {
+  const parts: string[] = [];
+  const signed = (v: number) => (v > 0 ? "+" : "") + v;
+  const num = (label: string, a: any, b: any, fmt: (v: number) => string) => {
+    if (typeof b === "number" && a !== b) parts.push(`${label} ${fmt(b)}`);
+  };
+  num("Exposure", prev?.exposure, next.exposure, (v) => `${v > 0 ? "+" : ""}${(v / 100).toFixed(2)} stops`);
+  num("Contrast", prev?.contrast, next.contrast, signed);
+  num("Saturation", prev?.saturation, next.saturation, signed);
+  const basicLabels: Record<string, string> = { temp: "Temp", tint: "Tint", highlights: "Highlights",
+    shadows: "Shadows", whites: "Whites", blacks: "Blacks", texture: "Texture",
+    clarity: "Clarity", dehaze: "Dehaze", vibrance: "Vibrance" };
+  for (const [k, label] of Object.entries(basicLabels))
+    num(label, prev?.basic?.[k], next.basic?.[k], signed);
+  num("Crop zoom", prev?.zoom, next.zoom, (v) => v.toFixed(2) + "x");
+  num("Focal across", prev?.focalX, next.focalX, (v) => v + "%");
+  num("Focal down", prev?.focalY, next.focalY, (v) => v + "%");
+  num("Straighten", prev?.straighten, next.straighten, (v) => v.toFixed(1) + " degrees");
+  num("Sharpening", prev?.detail?.sharpen, next.detail?.sharpen, String);
+  num("Noise reduction", prev?.detail?.noise, next.detail?.noise, String);
+  num("Grain", prev?.effects?.grain, next.effects?.grain, String);
+  num("Vignette", prev?.effects?.vignette, next.effects?.vignette, signed);
+  if (prev?.aspect !== next.aspect) parts.push(`Crop shape ${next.aspect === "original" ? "Original" : next.aspect}`);
+  if ((prev?.masks?.length || 0) !== next.masks.length)
+    parts.push(next.masks.length > (prev?.masks?.length || 0) ? "Mask added" : "Mask removed");
+  else if (JSON.stringify(prev?.masks) !== JSON.stringify(next.masks)) parts.push("Mask adjusted");
+  if ((prev?.heals?.length || 0) !== next.heals.length) parts.push("Healing spot");
+  if ((prev?.redeye?.length || 0) !== next.redeye.length) parts.push("Red-eye spot");
+  if (JSON.stringify(prev?.curves) !== JSON.stringify(next.curves)) parts.push("Tone curve");
+  if (JSON.stringify(prev?.grading) !== JSON.stringify(next.grading)) parts.push("Colour grading");
+  if (!parts.length) return "Edit";
+  return parts.length > 2 ? `${parts[0]}, ${parts[1]} and ${parts.length - 2} more` : parts.join(", ");
+};
 const RAW_EXT = [".dng", ".cr3", ".cr2", ".nef", ".arw", ".raf", ".orf", ".rw2"];
 const isRaw = (name: string) => RAW_EXT.some((x) => name.toLowerCase().endsWith(x));
 const px = (p: Photo): any => p as any; // defensive access to newer fields
@@ -369,6 +434,11 @@ export default function Page() {
   const [settingsClipboard, setSettingsClipboard] = useState<Edits | null>(null);
   const [publishInfo, setPublishInfo] = useState<{ configured: boolean; sections: PortfolioSection[]; reason?: string; portfolio?: { total: number; pool: number; hidden: number } } | null>(null);
   const [isMobile, setIsMobile] = useState(false);
+  const [winW, setWinW] = useState(1440);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef<HTMLDivElement>(null);
+  const [deliverTab, setDeliverTab] = useState<"export" | "print" | "book" | "slideshow">("export");
+  const [pageFit, setPageFit] = useState<"fit" | "fill">("fit");
   const [leftOpen, setLeftOpen] = useState(false);
   const [layout, setLayout] = useState({ leftW: 240, rightW: 320, filmH: 96, leftHide: false, rightHide: false, barsHide: false, filmHide: false });
   useEffect(() => { try { const raw = localStorage.getItem("lr-layout-v1"); if (raw) setLayout((l) => ({ ...l, ...JSON.parse(raw) })); } catch {} }, []);
@@ -424,6 +494,17 @@ export default function Page() {
     window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey);
   }, []);
   const [rightOpen, setRightOpen] = useState(false);
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (moreRef.current && !moreRef.current.contains(e.target as Node)) setMoreOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setMoreOpen(false); };
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => { window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onKey); };
+  }, [moreOpen]);
   const [online, setOnline] = useState(true);
   const [watchName, setWatchName] = useState("");
   const [keywordText, setKeywordText] = useState("");
@@ -432,7 +513,6 @@ export default function Page() {
   const [albumCommentText, setAlbumCommentText] = useState("");
   const [snapshotName, setSnapshotName] = useState("");
   const [gpsLat, setGpsLat] = useState(""); const [gpsLon, setGpsLon] = useState("");
-  const [exportOpen, setExportOpen] = useState(false);
   const [expWatermark, setExpWatermark] = useState("");
   const [expTemplate, setExpTemplate] = useState("{name}-{seq}");
   const [expColor, setExpColor] = useState("sRGB");
@@ -468,11 +548,13 @@ export default function Page() {
 
   useEffect(() => {
     const mq = window.matchMedia("(max-width: 900px)");
-    const apply = () => setIsMobile(mq.matches); apply();
+    const apply = () => { setIsMobile(mq.matches); setWinW(window.innerWidth); }; apply();
     mq.addEventListener("change", apply);
+    window.addEventListener("resize", apply);
     const onNet = () => setOnline(navigator.onLine); onNet();
     window.addEventListener("online", onNet); window.addEventListener("offline", onNet);
     return () => { mq.removeEventListener("change", apply);
+      window.removeEventListener("resize", apply);
       window.removeEventListener("online", onNet); window.removeEventListener("offline", onNet); };
   }, []);
 
@@ -490,7 +572,7 @@ export default function Page() {
   // redeploy). Refetch on focus/visibility so "Setup needed" never goes stale.
   const refreshPublishInfo = useCallback(() => {
     fetch("/api/publish", { cache: "no-store" }).then((r) => r.json())
-      .then((d) => setPublishInfo({ configured: Boolean(d.configured), sections: d.sections || [], reason: d.reason }))
+      .then((d) => setPublishInfo({ configured: Boolean(d.configured), sections: d.sections || [], reason: d.reason, portfolio: d.portfolio }))
       .catch(() => setPublishInfo({ configured: false, sections: [], reason: "unreachable" }));
   }, []);
   useEffect(() => {
@@ -521,7 +603,7 @@ export default function Page() {
     const t = setTimeout(async () => {
       try {
         const r = await fetch("/api/library", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(lib) });
-        setSaveState(r.ok ? "Saved to your private library" : "Could not save — check your connection");
+        setSaveState(r.ok ? "Saved to Darkroom" : "Could not save — check your connection");
       } catch { setSaveState("Could not save — check your connection"); }
     }, 700);
     return () => clearTimeout(t);
@@ -529,7 +611,7 @@ export default function Page() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { setExportOpen(false); if (module === "develop") setModule("library"); }
+      if (e.key === "Escape") { setMoreOpen(false); if (module === "develop") setModule("library"); }
       if (module === "slideshow") {
         if (e.key === "ArrowRight") setShowIndex((i) => i + 1);
         if (e.key === "ArrowLeft") setShowIndex((i) => Math.max(0, i - 1));
@@ -591,7 +673,7 @@ export default function Page() {
     ? lib.photos.filter((p) => selectedIds.includes(p.id)) : visible;
   const viewTitle = view === "all" ? "All Photographs" : view === "pool" ? "Unassigned" : view === "picks" ? "Picks" : view === "rejects" ? "Rejected" : activeCollection?.name || "Collection";
   const syncLabel = mode === "cloud"
-    ? "Stored in your private library and synced to your devices. Sharing here is a local marker — no public link is created."
+    ? "Stored in Darkroom and synced to your devices. Sharing here is a local marker — no public link is created."
     : "Stored on this device only. Sharing and comments stay on this device until private cloud storage is connected.";
 
   /* history: record edit changes (debounced) for the active photo */
@@ -601,6 +683,7 @@ export default function Page() {
     const id = activePhoto.id;
     if (historySeen.current[id] === activeEditsKey) return;
     const first = historySeen.current[id] === undefined;
+    const prevKey = historySeen.current[id];
     historySeen.current[id] = activeEditsKey;
     if (first || Date.now() < historySuppress.current) return;
     const edits = JSON.parse(activeEditsKey);
@@ -609,8 +692,10 @@ export default function Page() {
         if (p.id !== id) return p;
         const hist: any[] = Array.isArray(px(p).history) ? px(p).history : [];
         if (hist.length && JSON.stringify(hist[hist.length - 1].edits) === activeEditsKey) return p;
+        let label = "Edit";
+        try { label = historyLabel(prevKey ? JSON.parse(prevKey) : null, edits); } catch { /* keep Edit */ }
         return { ...p, history: [...hist.slice(-29),
-          { id: uid(), label: "Edit", at: Date.now(), time: Date.now(), edits }] } as Photo;
+          { id: uid(), label, at: Date.now(), time: Date.now(), edits }] } as Photo;
       }) }));
     }, 900);
     return () => clearTimeout(t);
@@ -925,7 +1010,7 @@ export default function Page() {
   };
   const batchExport = async () => {
     const set = workingSet; if (!set.length) return;
-    setExportOpen(false); setBusy(`Exporting ${set.length} photos…`);
+    setBusy(`Exporting ${plural(set.length, "photo")}…`);
     let done = 0;
     for (let i = 0; i < set.length; i++) {
       const photo = set[i];
@@ -945,15 +1030,20 @@ export default function Page() {
       } catch { /* keep going with the rest */ }
     }
     setBusy("");
-    say(`Exported ${done} of ${set.length} photos.`);
+    say(`Exported ${done} of ${plural(set.length, "photo")}.`);
   };
 
   const toggleSelect = (id: string) =>
     setSelected((s) => { const n = new Set(s); n.has(id) ? n.delete(id) : n.add(id); return n; });
   const goModule = (m: Module) => {
-    if (m === "develop" && !activePhoto) { say("Add a photo first, then open Develop."); return; }
-    setModule(m); setLeftOpen(false); setRightOpen(false);
+    if (m === "develop" && !activePhoto) { say("Add a photo first, then open Edit."); return; }
+    if (m === "print") setDeliverTab("export");
+    if (m === "book") setDeliverTab("book");
+    if (m === "slideshow") setDeliverTab("slideshow");
+    setModule(m); setLeftOpen(false); setRightOpen(false); setMoreOpen(false);
   };
+  const openDeliverExport = () => { setDeliverTab("export"); setModule("print");
+    setLeftOpen(false); setRightOpen(false); setMoreOpen(false); };
 
   /* ---------- presets ---------- */
   const savePreset = (name: string, edits: Edits) => {
@@ -1016,7 +1106,7 @@ export default function Page() {
       const parsed = await auditCall(["parseCatalog"], text);
       if (parsed?.library) {
         setLib(normalizeLibrary(parsed.library)); setSelected(new Set()); setActiveId(null); setView("all");
-        say(`Catalog restored (version ${parsed.version}${parsed.warnings?.length ? `; ${parsed.warnings.join(" ")}` : ""}). It replaces the catalog in this ${mode === "cloud" ? "library" : "browser"}.`);
+        say(`Catalog restored (version ${parsed.version}${parsed.warnings?.length ? `; ${parsed.warnings.join(" ")}` : ""}). It replaces the catalog in this ${mode === "cloud" ? "Darkroom" : "browser"}.`);
         return;
       }
       const raw = JSON.parse(text);
@@ -1045,17 +1135,17 @@ export default function Page() {
       id: uid(), photoId: ph.id, photoName: ph.name, sectionId, sectionTitle: sectionTitle.trim(),
       status: ready ? "queued" : "waiting-setup",
       message: ready ? "Ready. Tap Process queue to publish."
-        : "Waiting for portfolio setup. Stored here until publishing is connected.",
+        : "Waiting. It will publish once your portfolio is reachable.",
       createdAt: Date.now(), updatedAt: Date.now(),
     }));
     setLib((l) => ({ ...l, publishQueue: [...l.publishQueue, ...items] }));
     say(ready ? `${items.length} photo${items.length === 1 ? "" : "s"} queued for ${sectionTitle}.`
-      : `${items.length} photo${items.length === 1 ? "" : "s"} queued for ${sectionTitle}. Publishing is not connected yet, so they will wait here — nothing goes public.`);
+      : `${items.length} photo${items.length === 1 ? "" : "s"} queued for ${sectionTitle}. They will wait here until publishing works — nothing goes public yet.`);
   };
   const setQueueItem = (id: string, patch: Partial<QueueItem>) =>
     setLib((l) => ({ ...l, publishQueue: l.publishQueue.map((q) => q.id === id ? { ...q, ...patch, updatedAt: Date.now() } : q) }));
   const processQueue = async () => {
-    if (!publishInfo?.configured) { say("Publishing is not connected yet. Your queue is stored here and nothing has gone public."); return; }
+    if (!publishInfo?.configured) { say("Could not reach your portfolio. Your queue is stored here and nothing has gone public."); return; }
     const pending = lib.publishQueue.filter((q) => q.status === "queued" || q.status === "waiting-setup" || q.status === "failed");
     if (!pending.length) { say("Nothing waiting in the publish queue."); return; }
     setBusy("Publishing queue…");
@@ -1065,7 +1155,7 @@ export default function Page() {
       const section = item.sectionId === "pool" ? { id: "pool", title: "Pool (private)" }
         : publishInfo.sections.find((sec) => sec.id === item.sectionId)
         || publishInfo.sections.find((sec) => sec.title.toLowerCase() === item.sectionTitle.toLowerCase());
-      if (!photo) { setQueueItem(item.id, { status: "failed", message: "This photo is no longer in your library." }); failed++; continue; }
+      if (!photo) { setQueueItem(item.id, { status: "failed", message: "This photo is no longer in Darkroom." }); failed++; continue; }
       if (!section) { setQueueItem(item.id, { status: "waiting-setup", message: `No portfolio section called “${item.sectionTitle}” yet.` }); failed++; continue; }
       setQueueItem(item.id, { status: "publishing", sectionId: section.id, sectionTitle: section.title, message: "Publishing…" });
       try {
@@ -1095,7 +1185,7 @@ export default function Page() {
       || publishInfo?.sections.find((sec) => sec.title.toLowerCase() === cover.targetName.toLowerCase());
     if (!publishInfo?.configured || !section) {
       saveCoverCrop({ ...cover, syncState: "waiting-setup", updatedAt: Date.now() });
-      say("Cover crop stored here. It will sync when publishing is connected and you publish or sync it.");
+      say("Cover crop stored here. It will sync when your portfolio is reachable.");
       return;
     }
     try {
@@ -1142,7 +1232,7 @@ export default function Page() {
           : [...snaps].reverse().map((s) => (
             <div key={s.id} className="side-item" style={{ cursor: "default" }}>
               <I d={icon.camera} size={15} />
-              <span className="grow" title={new Date(s.createdAt || s.time).toLocaleString()}>{s.name}</span>
+              <span className="grow" title={fmtDate(s.createdAt || s.time)}>{s.name}</span>
               <button className="mini-link" onClick={() => restoreEdits(photo, s.edits, `Snapshot “${s.name}” restored.`)}>Restore</button>
               <button className="mini-btn" aria-label={`Delete snapshot ${s.name}`}
                 onClick={() => patchPhoto(photo.id, { snapshots: snaps.filter((x) => x.id !== s.id) })}>
@@ -1156,7 +1246,7 @@ export default function Page() {
             <button key={h.id} className="side-item"
               onClick={() => restoreEdits(photo, h.edits, `Back to the edit from ${new Date(h.at || h.time).toLocaleTimeString()}.`)}>
               <I d={icon.history} size={15} />
-              <span className="grow">{i === 0 ? "Latest edit" : h.label || "Edit"}</span>
+              <span className="grow">{h.label || "Edit"}</span>
               <span className="count">{new Date(h.at || h.time).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</span>
             </button>
           ))}
@@ -1178,7 +1268,8 @@ export default function Page() {
     setSnapshotName(""); say(`Snapshot “${name}” saved with this photo.`);
   };
 
-  /* Enhance + AI-style masks + profile selects, shown in Develop's right panel.
+  /* Enhance + profile selects, shown in Edit's right panel. Smart masks
+     live in the single Masking section in the Editor.
      Values are stored on the photo (defensively) and mirrored into the real
      edit stack (detail/masks/heal) so preview and export actually change. */
   const enhancePanel = (photo: Photo) => {
@@ -1186,15 +1277,11 @@ export default function Page() {
     const enh = e.enhance;
     const setEnh = (patch: Partial<typeof enh>) =>
       patchPhoto(photo.id, { edits: { ...e, enhance: { ...enh, ...patch } } });
-    const aiMask = (kind: "subject" | "sky" | "background" | "people", label: string) => {
-      const mask: Mask = { ...newMask(kind, uid(), e.masks.length + 1),
-        exposure: kind === "background" ? -18 : 22 };
-      patchPhoto(photo.id, { edits: { ...e, masks: [...e.masks, mask] } });
-      say(`${label} mask added.`);
-    };
+    const enhChanged = JSON.stringify(enh) !== JSON.stringify(defaultEdits().enhance);
     return (
       <>
-        <Section title="Enhance" defaultOpen={false}>
+        <Section title="Enhance" defaultOpen={false} changed={enhChanged}
+          onReset={() => setEnh({ ...defaultEdits().enhance })}>
           <Range label="Denoise" value={enh.denoise} min={0} max={100} fmt={(v) => String(v)}
             onChange={(v) => setEnh({ denoise: v })} />
           <Range label="Sharpen" value={enh.enhanceSharpen} min={0} max={100} fmt={(v) => String(v)}
@@ -1204,7 +1291,7 @@ export default function Page() {
               <button key={f} className={`aspect-btn ${enh.upscale === f ? "on" : ""}`}
                 onClick={() => { setEnh({ upscale: f }); setExpUpscale(f); }}>Upscale {f}×</button>
             ))}
-            <button className="aspect-btn" onClick={() => setExportOpen(true)}>
+            <button className="aspect-btn" onClick={() => openDeliverExport()}>
               <I d={icon.download} size={13} /> Batch export…</button>
           </div>
           <button className={`check-row ${enh.contentAware ? "on" : ""}`} aria-pressed={enh.contentAware}
@@ -1215,14 +1302,6 @@ export default function Page() {
           </button>
           {enh.contentAware && <Range label="Fill strength" value={enh.contentAwareStrength} min={0} max={100}
             fmt={(v) => String(v)} onChange={(v) => setEnh({ contentAwareStrength: v })} />}
-        </Section>
-        <Section title="AI Masks" defaultOpen={false}>
-          <div className="chip-row">
-            {([["subject", "Subject"], ["sky", "Sky"], ["background", "Background"], ["people", "People"]] as const).map(([kind, label]) => (
-              <button key={kind} className="aspect-btn" onClick={() => aiMask(kind, label)}>
-                <I d={icon.sparkle} size={13} /> {label}</button>
-            ))}
-          </div>
         </Section>
         <Section title="Profiles" defaultOpen={false}>
           <div className="field"><label>Lens profile</label>
@@ -1267,19 +1346,19 @@ export default function Page() {
   };
 
   /* ---------- login / setup screens ---------- */
-  if (phase === "loading") return <div className="login-wrap"><div className="login-card"><div className="login-mark"><LogoMark size={52} /></div><h1>Lightroom</h1><p>Opening…</p></div></div>;
+  if (phase === "loading") return <div className="login-wrap"><div className="login-card"><div className="login-mark"><LogoMark size={52} /></div><h1>Darkroom</h1><p>Opening…</p></div></div>;
   if (phase === "setup") return (
     <div className="login-wrap"><div className="login-card">
-      <div className="login-mark"><LogoMark size={52} /></div><h1>Lightroom</h1>
-      <p>Private photo library.</p>
+      <div className="login-mark"><LogoMark size={52} /></div><h1>Darkroom</h1>
+      <p>Your private darkroom.</p>
       <div className="login-theme">{themeToggle}</div>
       <div className="setup-note">Not set up yet. Add a password in site settings, then redeploy.</div>
     </div></div>
   );
   if (phase === "locked") return (
     <div className="login-wrap"><form className="login-card" onSubmit={login}>
-      <div className="login-mark"><LogoMark size={52} /></div><h1>Lightroom</h1>
-      <p>Private photo library.</p>
+      <div className="login-mark"><LogoMark size={52} /></div><h1>Darkroom</h1>
+      <p>Your private darkroom.</p>
       <div className="login-theme">{themeToggle}</div>
       {localPreview && <div className="setup-note">Local preview — no password set on this computer.</div>}
       {loginError && <div className="error-note" role="alert">{loginError}</div>}
@@ -1287,7 +1366,7 @@ export default function Page() {
         <div className="field"><label htmlFor="pw">Password</label>
           <input id="pw" type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" autoFocus /></div>
       )}
-      <button className="btn block" type="submit"><I d={icon.lock} /> {localPreview ? "Open local preview" : "Open library"}</button>
+      <button className="btn block" type="submit"><I d={icon.lock} /> {localPreview ? "Open local preview" : "Open Darkroom"}</button>
     </form></div>
   );
 
@@ -1403,7 +1482,7 @@ export default function Page() {
         {importBlock}
         <div className="side-label"><span>Presets</span></div>
         {lib.presets.length === 0
-          ? <p className="side-note">No presets yet. Save one in Develop.</p>
+          ? <p className="side-note">No presets yet. Save one in Edit.</p>
           : lib.presets.map((preset) => (
             <button key={preset.id} className="side-item"
               onClick={() => {
@@ -1453,14 +1532,19 @@ export default function Page() {
     if (module === "slideshow") return (
       <>
         <div className="side-label"><span>Playback</span></div>
-        <Range label="Interval" value={showInterval} min={1} max={30} fmt={(v) => v + "s"} onChange={setShowInterval} />
-        <button className={`side-item ${showCaptions ? "active" : ""}`} onClick={() => setShowCaptions(!showCaptions)}>
-          <I d={icon.comment} size={15} /><span className="grow">Captions {showCaptions ? "on" : "off"}</span></button>
         <button className="side-item" onClick={() => setShowPlaying(!showPlaying)}>
           <I d={showPlaying ? icon.pause : icon.play} size={15} />
           <span className="grow">{showPlaying ? "Pause" : "Play"} slideshow</span></button>
         <button className="side-item" onClick={() => stageRef.current?.requestFullscreen?.().catch(() => say("Fullscreen was blocked by the browser."))}>
           <I d={icon.expand} size={15} /><span className="grow">Fullscreen</span></button>
+        {collectionsBlock(false)}
+      </>
+    );
+    if (module === "print" && deliverTab === "export") return (
+      <>
+        <div className="side-label"><span>Deliver</span></div>
+        <div className="side-item" style={{ cursor: "default" }}><I d={icon.download} size={15} />
+          <span className="grow">Exporting</span><span className="count">{workingSet.length}</span></div>
         {collectionsBlock(false)}
       </>
     );
@@ -1482,9 +1566,9 @@ export default function Page() {
     return null; // develop has its own left panel inside Editor
   };
 
-  /* right panel for Library: Quick Develop / Keywording / Metadata */
+  /* right panel for Cull: Quick Edit / Keywording / Metadata */
   const libraryRight = () => {
-    if (!activePhoto) return <p className="side-note">Add a photo to see Quick Develop, keywords and metadata here.</p>;
+    if (!activePhoto) return <p className="side-note">Add a photo to see Quick Edit, keywords and metadata here.</p>;
     const photo = activePhoto;
     const e = normalizeEdits(photo.edits);
     const targets = selectedIds.length ? selectedIds : [photo.id];
@@ -1497,14 +1581,14 @@ export default function Page() {
     const metaRow = (label: string, value: any) => value === undefined || value === null || value === "" ? null : (
       <div key={label} style={{ display: "flex", justifyContent: "space-between", gap: 12, padding: "5px 0", borderBottom: "1px solid var(--line)", fontSize: 13 }}>
         <span style={{ color: "var(--muted)" }}>{label}</span>
-        <span style={{ textAlign: "right", wordBreak: "break-word" }}>{String(value)}</span>
+        <span className="meta-value">{String(value)}</span>
       </div>
     );
     return (
       <>
-        {photo.src && <img src={photo.src} alt={photo.name}
-          style={{ width: "100%", aspectRatio: "4/3", objectFit: "cover", borderRadius: 12, border: "1px solid var(--line)", filter: filterCss(e) }} />}
-        <Section title="Quick Develop" defaultOpen={true}>
+        {photo.src && <EditedPreview photo={photo} alt={photo.name} fit="contain"
+          style={{ width: "100%", aspectRatio: "4/3", background: "var(--canvas)", border: "1px solid var(--divider)" }} />}
+        <Section title="Quick Edit" defaultOpen={true} changed={edited(e)} onReset={() => setQuick(defaultEdits())}>
           <p className="hint-text" style={{ marginTop: 0 }}>
             {targets.length > 1 ? `Applies to ${targets.length} selected photos.` : "Applies to the active photo."}</p>
           <div className="chip-row" style={{ marginBottom: 10 }}>
@@ -1531,11 +1615,10 @@ export default function Page() {
               </select></div>
           )}
           <div className="chip-row">
-            <button className="aspect-btn" onClick={() => goModule("develop")}><I d={icon.sliders} size={13} /> Open in Develop</button>
-            <button className="aspect-btn" onClick={() => setQuick(defaultEdits())}><I d={icon.undo} size={13} /> Reset</button>
+            <button className="aspect-btn" onClick={() => goModule("develop")}><I d={icon.sliders} size={13} /> Open in Edit</button>
             <button className="aspect-btn" onClick={() => duplicateInto(targets, activeCollection?.id || null, true)}>
               <I d={icon.copy} size={13} /> Virtual copy</button>
-            <button className="aspect-btn" onClick={() => setExportOpen(true)}>
+            <button className="aspect-btn" onClick={() => openDeliverExport()}>
               <I d={icon.download} size={13} /> Export…</button>
           </div>
         </Section>
@@ -1614,10 +1697,10 @@ export default function Page() {
           {metaRow("File", px(photo).fileName)}
           {metaRow("Folder", px(photo).folder)}
           {metaRow("Dimensions", px(photo).width ? `${px(photo).width} × ${px(photo).height}` : undefined)}
-          {metaRow("Imported", new Date(photo.createdAt).toLocaleString())}
-          {metaRow("Camera", [exif.make, exif.model].filter(Boolean).join(" ") || undefined)}
+          {metaRow("Imported", fmtDate(photo.createdAt))}
+          {metaRow("Camera", cameraName(exif.make, exif.model) || undefined)}
           {metaRow("Lens", exif.lensModel || exif.lens)}
-          {metaRow("Taken", exif.dateTimeOriginal || exif.dateTime)}
+          {metaRow("Taken", fmtDate(exif.dateTimeOriginal || exif.dateTime) || undefined)}
           {metaRow("Exposure", exif.exposureTime ? `1/${Math.max(1, Math.round(1 / exif.exposureTime))}s` : undefined)}
           {metaRow("Aperture", exif.fNumber ? `f/${exif.fNumber}` : undefined)}
           {metaRow("ISO", exif.iso)}
@@ -1641,7 +1724,7 @@ export default function Page() {
             : comments.map((c: any) => (
               <div key={c.id} style={{ marginBottom: 10 }}>
                 <div style={{ fontSize: 13.5 }}>{c.text}</div>
-                <div className="hint-text">{c.author || "Sabrina"} · {new Date(c.at || c.time).toLocaleString()}</div>
+                <div className="hint-text">{c.author || "Sabrina"} · {fmtDate(c.at || c.time)}</div>
               </div>
             ))}
           <div className="new-collection">
@@ -1704,7 +1787,7 @@ export default function Page() {
         {comments.map((c: any) => (
           <div key={c.id} style={{ marginBottom: 10 }}>
             <div style={{ fontSize: 13.5 }}>{c.text}</div>
-            <div className="hint-text">{c.author || "Sabrina"} · {new Date(c.at || c.time).toLocaleString()}</div>
+            <div className="hint-text">{c.author || "Sabrina"} · {fmtDate(c.at || c.time)}</div>
           </div>
         ))}
         <div className="new-collection">
@@ -1811,6 +1894,58 @@ export default function Page() {
     setBusy("");
   };
 
+  /* Deliver: file export first; Print / Book / Slideshow live inside it. */
+  const deliverTabs = (
+    <div className="deliver-tabs" role="tablist" aria-label="Deliver">
+      {([["export", "Export"], ["print", "Print"], ["book", "Book"], ["slideshow", "Slideshow"]] as const).map(([tab, label]) => {
+        const active = (tab === "export" || tab === "print")
+          ? module === "print" && deliverTab === tab
+          : module === tab;
+        return (
+          <button key={tab} role="tab" aria-selected={active} className={active ? "on" : ""}
+            onClick={() => {
+              if (tab === "book") goModule("book");
+              else if (tab === "slideshow") goModule("slideshow");
+              else { setModule("print"); setDeliverTab(tab); }
+            }}>{label}</button>
+        );
+      })}
+    </div>
+  );
+  const exportFields = (
+    <div className="export-fields">
+      <p className="hint-text" style={{ marginTop: 0 }}>
+        {selectedIds.length ? `${plural(selectedIds.length, "selected photo")}` : `${plural(workingSet.length, "photo")} shown in the filmstrip`}.
+        Edits are baked in exactly as previewed.</p>
+      <div className="field"><label>File naming template</label>
+        <input value={expTemplate} onChange={(e) => setExpTemplate(e.target.value)} placeholder="{name}-{seq}" />
+        <p className="hint-text" style={{ marginTop: 6 }}>Tokens: {"{name}"} {"{seq}"} {"{date}"} {"{rating}"}</p></div>
+      <div className="field"><label>Watermark (optional)</label>
+        <input value={expWatermark} onChange={(e) => setExpWatermark(e.target.value)} placeholder="e.g. Sabrina Do" /></div>
+      <div className="field"><label>Colour space</label>
+        <select value={expColor} onChange={(e) => setExpColor(e.target.value)}>
+          <option>sRGB</option><option>Display P3</option><option>Adobe RGB (1998)</option>
+        </select></div>
+      <div className="field"><label>Upscale</label>
+        <div className="chip-row">
+          {[1, 2, 4].map((f) => (
+            <button key={f} className={`aspect-btn ${expUpscale === f ? "on" : ""}`}
+              onClick={() => setExpUpscale(f)}>{f}x</button>
+          ))}
+        </div></div>
+      <div className="field"><label>Format</label>
+        <div className="chip-row">
+          {([["jpeg", "JPEG"], ["png", "PNG"]] as const).map(([f, label]) => (
+            <button key={f} className={`aspect-btn ${expFormat === f ? "on" : ""}`}
+              onClick={() => setExpFormat(f)}>{label}</button>
+          ))}
+        </div></div>
+      <button className="btn block" onClick={batchExport} disabled={!workingSet.length || Boolean(busy)}>
+        <I d={icon.download} size={15} /> {busy || `Export ${plural(workingSet.length, "photo")}`}</button>
+      {publishPanelFor(workingSet, plural(workingSet.length, "photo"))}
+    </div>
+  );
+
   /* ---------- centres ---------- */
   const libraryCenter = (
     <main className="main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 24 }}>
@@ -1852,7 +1987,7 @@ export default function Page() {
           {visible.map((p) => (
             <article key={p.id}
               className={`card ${selected.has(p.id) ? "selected" : ""} ${dropTarget === "card-" + p.id ? "drag-over" : ""}`}
-              style={activePhoto?.id === p.id ? { outline: "2px solid var(--cream)", outlineOffset: 1 } : undefined}
+              style={activePhoto?.id === p.id ? { outline: "2px solid var(--copper)", outlineOffset: 1 } : undefined}
               draggable
               onDragStart={(e) => { setDragId(p.id); e.dataTransfer.effectAllowed = "move"; }}
               onDragEnd={() => { setDragId(null); setDropTarget(null); }}
@@ -1866,13 +2001,13 @@ export default function Page() {
               }}
               onDoubleClick={() => { setActiveId(p.id); goModule("develop"); }}>
               <div className="thumb">
-                <img src={!online && px(p).smartPreview ? px(p).smartPreview : p.src} alt={p.name} loading="lazy" draggable={false}
-                  style={{ filter: filterCss(p.edits), objectPosition: `${p.edits.focalX}% ${p.edits.focalY}%`, transform: `scale(${p.edits.zoom})`, transformOrigin: `${p.edits.focalX}% ${p.edits.focalY}%` }} />
+                <EditedPreview photo={p} alt={p.name} fit="contain"
+                  srcOverride={!online && px(p).smartPreview ? px(p).smartPreview : undefined} />
                 {p.flag !== "none" && <span className={`pick-badge ${p.flag}`}><I d={icon.flag} size={11} />{p.flag === "pick" ? "Pick" : "Reject"}</span>}
                 {edited(p.edits) && <span className="edited-badge">EDITED</span>}
                 {Boolean(px(p).virtualCopyOf) && <span className="edited-badge" style={{ right: "auto", left: 8 }}>VIRTUAL COPY</span>}
                 <span className="card-quick">
-                  <button aria-label={`Develop ${p.name}`} title="Develop"
+                  <button aria-label={`Edit ${p.name}`} title="Edit"
                     onClick={(e) => { e.stopPropagation(); setActiveId(p.id); goModule("develop"); }}>
                     <I d={icon.sliders} size={14} /></button>
                   <button aria-label={`${p.flag === "pick" ? "Unpick" : "Pick"} ${p.name}`} title="Pick (P)"
@@ -1913,8 +2048,21 @@ export default function Page() {
       <main className="main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 24 }}>
         <div className="main-head"><h2>Map</h2>
           <span className="sub">{located.length} located · {unlocated.length} without GPS (of {visible.length} shown)</span></div>
-        <div style={{ border: "1px solid var(--line)", borderRadius: 16, background: "#20261F", padding: 10 }}>
-          <svg viewBox="0 0 720 360" style={{ width: "100%", height: "auto", display: "block" }} role="img" aria-label="GPS coordinate plot">
+        <p className="hint-text" style={{ margin: "0 0 10px" }}>
+          {activePhoto ? `Click the map to place ${activePhoto.name} there. Click a pin to select that photo.`
+            : "Click a pin to select that photo."}</p>
+        <div className="map-plot-box">
+          <svg viewBox="0 0 720 360" style={{ width: "100%", height: "auto", display: "block", cursor: activePhoto ? "crosshair" : "default" }}
+            role="img" aria-label="World map. Click to place the active photo."
+            onClick={(ev) => {
+              if (!activePhoto) return;
+              const r = (ev.currentTarget as SVGSVGElement).getBoundingClientRect();
+              const lon = Math.round((((ev.clientX - r.left) / r.width) * 360 - 180) * 10000) / 10000;
+              const lat = Math.round((90 - ((ev.clientY - r.top) / r.height) * 180) * 10000) / 10000;
+              patchPhoto(activePhoto.id, { gps: { lat, lng: lon } });
+              setGpsLat(String(lat)); setGpsLon(String(lon));
+              say(`Location set for “${activePhoto.name}”: ${lat.toFixed(4)}, ${lon.toFixed(4)}.`);
+            }}>
             {[-150, -120, -90, -60, -30, 0, 30, 60, 90, 120, 150].map((lon) => (
               <g key={lon}><line x1={(lon + 180) * 2} y1="0" x2={(lon + 180) * 2} y2="360" stroke="#33402F" strokeWidth="1" />
                 <text x={(lon + 180) * 2 + 3} y="14" fill="#8FA383" fontSize="10">{lon}°</text></g>
@@ -1924,7 +2072,7 @@ export default function Page() {
                 <text x="4" y={(90 - lat) * 2 - 4} fill="#8FA383" fontSize="10">{lat}°</text></g>
             ))}
             {located.map((p) => { const g = gpsOf(p)!; return (
-              <g key={p.id} onClick={() => setActiveId(p.id)} style={{ cursor: "pointer" }}>
+              <g key={p.id} onClick={(ev) => { ev.stopPropagation(); setActiveId(p.id); }} style={{ cursor: "pointer" }}>
                 <circle cx={(g.lon + 180) * 2} cy={(90 - g.lat) * 2}
                   r={activePhoto?.id === p.id ? 9 : 6}
                   fill={activePhoto?.id === p.id ? "#F1E8D8" : "#D9A05B"} stroke="#1B1B1B" strokeWidth="1.5" />
@@ -1937,7 +2085,7 @@ export default function Page() {
         {located.map((p) => { const g = gpsOf(p)!; return (
           <button key={p.id} className={`side-item ${activePhoto?.id === p.id ? "active" : ""}`}
             onClick={() => setActiveId(p.id)} onDoubleClick={() => { setActiveId(p.id); goModule("develop"); }}>
-            <img src={p.src} alt="" style={{ width: 52, height: 38, objectFit: "cover", borderRadius: 7 }} />
+            <EditedPreview photo={p} maxDim={240} fit="contain" style={{ width: 52, height: 38, flex: "none", background: "var(--canvas)" }} />
             <span className="grow">{p.name}</span>
             <span className="count">{g.lat.toFixed(4)}, {g.lon.toFixed(4)}</span>
           </button> ); })}
@@ -1946,7 +2094,7 @@ export default function Page() {
           {unlocated.slice(0, 30).map((p) => (
             <button key={p.id} className={`side-item ${activePhoto?.id === p.id ? "active" : ""}`}
               onClick={() => { setActiveId(p.id); setGpsLat(""); setGpsLon(""); }}>
-              <img src={p.src} alt="" style={{ width: 52, height: 38, objectFit: "cover", borderRadius: 7 }} />
+              <EditedPreview photo={p} maxDim={240} fit="contain" style={{ width: 52, height: 38, flex: "none", background: "var(--canvas)" }} />
               <span className="grow">{p.name}</span><span className="count">set GPS →</span>
             </button>
           ))}
@@ -1961,28 +2109,35 @@ export default function Page() {
     const pages: Photo[][] = [];
     for (let i = 0; i < photos.length; i += perPage) pages.push(photos.slice(i, i + perPage));
     if (!pages.length) return <div className="empty"><I d={icon.image} size={32} />
-      <h3>No photos yet</h3><p>Select photos in Library, or widen the filmstrip filter.</p></div>;
+      <h3>No photos yet</h3><p>Select photos in Cull, or widen the filmstrip filter.</p></div>;
     return (
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(240px,1fr))", gap: 18 }}>
-        {pages.map((page, pi) => (
-          <div key={pi}>
-            <div style={{ background: dark ? "#2B2B2B" : "#FFFDF8", border: "1px solid var(--line)",
-              borderRadius: 6, aspectRatio: `${paper.w}/${paper.h}`, padding: "7%",
-              display: "grid", gridTemplateColumns: `repeat(${cols},1fr)`, gap: 8, alignContent: "start" }}>
-              {page.map((p) => (
-                <figure key={p.id} style={{ margin: 0, minWidth: 0, cursor: "pointer" }}
-                  onClick={() => setActiveId(p.id)}>
-                  <img src={p.src} alt={p.name} loading="lazy"
-                    style={{ width: "100%", aspectRatio: perPage === 1 ? "4/3" : "1/1", objectFit: "cover",
-                      filter: filterCss(p.edits), outline: activePhoto?.id === p.id ? "2px solid var(--accent)" : "none" }} />
-                  {captions && <figcaption style={{ fontSize: 11, color: dark ? "var(--muted)" : "#5C5346",
-                    marginTop: 4, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                    {p.caption || p.name}</figcaption>}
-                </figure>
-              ))}
+      <div className="page-preview-wrap">
+        <div className="fit-fill" role="group" aria-label="Photo fit">
+          {(["fit", "fill"] as const).map((f) => (
+            <button key={f} className={pageFit === f ? "on" : ""} aria-pressed={pageFit === f}
+              onClick={() => setPageFit(f)}>{f === "fit" ? "Fit" : "Fill"}</button>
+          ))}
+          <span className="hint-text">{pageFit === "fit" ? "Whole photo, letterboxed" : "Fills the frame, cropped"}</span>
+        </div>
+        <div className="page-preview-grid">
+          {pages.map((page, pi) => (
+            <div key={pi} className="page-sheet"
+              style={{ background: dark ? "#2B2B2B" : "#FFFDF8", aspectRatio: `${paper.w}/${paper.h}` }}>
+              <div className="page-sheet-inner" style={{ gridTemplateColumns: `repeat(${cols},1fr)` }}>
+                {page.map((p) => (
+                  <figure key={p.id} className="page-figure" onClick={() => setActiveId(p.id)}>
+                    <EditedPreview photo={p} alt={p.name} fit={pageFit === "fit" ? "contain" : "cover"}
+                      style={{ width: "100%", aspectRatio: perPage === 1 ? "4/3" : "1/1",
+                        background: dark ? "#1B1B1B" : "#EFE7D8",
+                        outline: activePhoto?.id === p.id ? "2px solid var(--copper)" : "none" }} />
+                    {captions && <figcaption style={{ color: dark ? "var(--text-2)" : "#574E42" }}>
+                      {p.caption || p.name}</figcaption>}
+                  </figure>
+                ))}
+              </div>
             </div>
-                      </div>
-        ))}
+          ))}
+        </div>
       </div>
     );
   };
@@ -1990,11 +2145,14 @@ export default function Page() {
   const bookCenter = (
     <main className="main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 24 }}>
       <div className="main-head"><h2>Book</h2>
-        <span className="sub">{bookTitle} · {workingSet.length} photos · {PAPER[bookPaper].label}</span></div>
+        <span className="sub">{bookTitle} · {plural(workingSet.length, "photo")} · {PAPER[bookPaper].label}</span></div>
+      {deliverTabs}
       <div style={{ maxWidth: 340, margin: "0 auto 20px", textAlign: "center" }}>
-        <div style={{ background: "#FFFDF8", border: "1px solid var(--line)", borderRadius: 6,
-          aspectRatio: `${PAPER[bookPaper].w}/${PAPER[bookPaper].h}`, padding: "8%", color: "#2B2620" }}>
-          {workingSet[0] && <img src={workingSet[0].src} alt="" style={{ width: "100%", height: "78%", objectFit: "cover" }} />}
+        <div style={{ background: "#FFFDF8", border: "1px solid var(--divider)",
+          aspectRatio: `${PAPER[bookPaper].w}/${PAPER[bookPaper].h}`, padding: "8%", color: "#2B2620",
+          display: "flex", flexDirection: "column" }}>
+          {workingSet[0] && <EditedPreview photo={workingSet[0]} fit={pageFit === "fit" ? "contain" : "cover"}
+            style={{ width: "100%", flex: 1, minHeight: 0, background: "#EFE7D8" }} />}
           <div style={{ fontFamily: "Georgia, serif", fontSize: 20, marginTop: 12 }}>{bookTitle}</div>
           <div style={{ fontSize: 11, letterSpacing: ".14em", textTransform: "uppercase", color: "#7A6F61" }}>Cover</div>
         </div>
@@ -2010,18 +2168,19 @@ export default function Page() {
     return (
       <main className="main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 24 }}>
         <div className="main-head"><h2>Slideshow</h2>
-          <span className="sub">{set.length ? `${set.length} photos` : "No photos"} · {showInterval}s interval</span></div>
+          <span className="sub">{set.length ? plural(set.length, "photo") : "No photos"} · {showInterval}s interval</span></div>
+        {deliverTabs}
         <div ref={stageRef} style={{ background: "#0E0E0E", border: "1px solid var(--line)", borderRadius: 16,
           minHeight: "min(62dvh, 640px)", display: "flex", flexDirection: "column", alignItems: "center",
           justifyContent: "center", padding: 18, position: "relative" }}>
           {photo ? <>
-            <img key={photo.id} src={photo.src} alt={photo.name}
-              style={{ maxWidth: "100%", maxHeight: "54dvh", objectFit: "contain", filter: filterCss(photo.edits) }} />
+            <EditedPreview key={photo.id} photo={photo} alt={photo.name} fit="contain" maxDim={1600}
+              style={{ maxWidth: "100%", maxHeight: "54dvh" }} />
             {showCaptions && (photo.caption || photo.name) && (
               <div style={{ marginTop: 14, fontFamily: "Georgia, serif", fontSize: 19, color: "#F1E8D8", textAlign: "center" }}>
                 {photo.caption || photo.name}</div>
             )}
-          </> : <p className="hint-text">Select photos in Library to build a slideshow.</p>}
+          </> : <p className="hint-text">Select photos in Cull to build a slideshow.</p>}
         </div>
         <div className="row wrap" style={{ justifyContent: "center", marginTop: 14 }}>
           <button className="icon-btn" aria-label="Previous" onClick={() => setShowIndex(idx - 1)}><I d={icon.prev} size={15} /></button>
@@ -2042,10 +2201,14 @@ export default function Page() {
 
   const printCenter = (
     <main className="main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 24 }}>
-      <div className="main-head"><h2>Print</h2>
-        <span className="sub">{PAPER[printPaper].label} · {printTemplate === "contact" ? "contact sheet" : printTemplate} · {workingSet.length} photos</span></div>
-      {pagePreview(workingSet, printTemplate === "single" ? 1 : printTemplate === "two" ? 2 : 12,
-        PAPER[printPaper], printCaptions, false)}
+      <div className="main-head"><h2>{deliverTab === "export" ? "Export" : "Print"}</h2>
+        <span className="sub">{deliverTab === "export"
+          ? plural(workingSet.length, "photo")
+          : `${PAPER[printPaper].label} · ${printTemplate === "contact" ? "contact sheet" : printTemplate} · ${plural(workingSet.length, "photo")}`}</span></div>
+      {deliverTabs}
+      {deliverTab === "export" ? exportFields
+        : pagePreview(workingSet, printTemplate === "single" ? 1 : printTemplate === "two" ? 2 : 12,
+            PAPER[printPaper], printCaptions, false)}
     </main>
   );
 
@@ -2058,7 +2221,8 @@ export default function Page() {
       const photo = activePhoto; const gps = gpsOf(photo);
       return (
         <>
-          <img src={photo.src} alt={photo.name} style={{ width: "100%", aspectRatio: "4/3", objectFit: "cover", borderRadius: 12, border: "1px solid var(--line)" }} />
+          <EditedPreview photo={photo} alt={photo.name} fit="contain"
+            style={{ width: "100%", aspectRatio: "4/3", background: "var(--canvas)", border: "1px solid var(--divider)" }} />
           <Section title="Location" defaultOpen={true}>
             <p className="hint-text" style={{ marginTop: 0 }}>
               {gps ? `Current: ${gps.lat.toFixed(5)}, ${gps.lon.toFixed(5)}` : "No GPS on this photo yet."}</p>
@@ -2090,10 +2254,10 @@ export default function Page() {
           </Section>
           <Section title="Metadata" defaultOpen={false}>
             <p className="hint-text" style={{ marginTop: 0 }}>{photo.name}
-              {px(photo).exif?.model ? ` · ${px(photo).exif.model}` : ""}
-              {px(photo).exif?.dateTime ? ` · ${px(photo).exif.dateTime}` : ""}</p>
+              {cameraName(px(photo).exif?.make, px(photo).exif?.model) ? ` · ${cameraName(px(photo).exif?.make, px(photo).exif?.model)}` : ""}
+              {px(photo).exif?.dateTime ? ` · ${fmtDate(px(photo).exif.dateTime)}` : ""}</p>
             <button className="aspect-btn" onClick={() => goModule("develop")}>
-              <I d={icon.sliders} size={13} /> Open in Develop</button>
+              <I d={icon.sliders} size={13} /> Open in Edit</button>
           </Section>
         </>
       );
@@ -2102,7 +2266,7 @@ export default function Page() {
       <>
         <Section title="Book" defaultOpen={true}>
           <p className="hint-text" style={{ marginTop: 0 }}>
-            {workingSet.length} photos, {bookPerPage} per page, plus a cover.
+            {plural(workingSet.length, "photo")}, {bookPerPage} per page, plus a cover.
             {" "}{Math.ceil(workingSet.length / bookPerPage) + (workingSet.length ? 1 : 0)} pages total.</p>
           <button className="btn block" onClick={exportBookPdf} disabled={Boolean(busy) || !workingSet.length}>
             <I d={icon.download} size={15} /> {busy || "Export book PDF"}</button>
@@ -2132,25 +2296,23 @@ export default function Page() {
               <input value={photo.caption} placeholder="Caption shown under this photo"
                 onChange={(e) => patchPhoto(photo.id, { caption: e.target.value })} /></div>
             <button className="aspect-btn" onClick={() => { setActiveId(photo.id); goModule("develop"); }}>
-              <I d={icon.sliders} size={13} /> Develop this photo</button>
+              <I d={icon.sliders} size={13} /> Edit this photo</button>
           </Section>}
         </>
       );
     }
+    if (module === "print" && deliverTab === "export") return (
+      <Section title="Export" defaultOpen={true}>
+        <p className="hint-text" style={{ marginTop: 0 }}>
+          {plural(workingSet.length, "photo")} ready. Originals stay untouched.</p>
+        {activePhoto && <EditedPreview photo={activePhoto} alt={activePhoto.name} fit="contain"
+          style={{ width: "100%", aspectRatio: "4/3", background: "var(--canvas)" }} />}
+      </Section>
+    );
     if (module === "print") return (
       <>
         <Section title="Print Job" defaultOpen={true}>
-          <div className="field"><label>Paper size</label>
-            <select value={printPaper} onChange={(e) => setPrintPaper(e.target.value)}>
-              {Object.entries(PAPER).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
-            </select></div>
-          <div className="field"><label>Template</label>
-            <select value={printTemplate} onChange={(e) => setPrintTemplate(e.target.value as any)}>
-              <option value="single">Single image per page</option>
-              <option value="two">Two per page</option>
-              <option value="contact">Contact sheet (12 per page)</option>
-            </select></div>
-          <Range label="Margins" value={printMargin} min={12} max={96} fmt={(v) => `${(v / 72).toFixed(2)} in`}
+          <Range label="Margins" defaultValue={36} value={printMargin} min={12} max={96} fmt={(v) => `${(v / 72).toFixed(2)} in`}
             onChange={setPrintMargin} />
           <button className={`check-row ${printCaptions ? "on" : ""}`} onClick={() => setPrintCaptions(!printCaptions)}>
             <span className="box">{printCaptions && <I d={icon.check} size={13} />}</span>Captions under photos</button>
@@ -2166,6 +2328,16 @@ export default function Page() {
     return null;
   };
 
+  /* Centre keeps at least 480px: left panel collapses below 1200px,
+     both panels become overlays below 1000px instead of squeezing it. */
+  const leftInline = winW >= 1200 && !layout.leftHide;
+  const leftOverlay = winW < 1200 && leftOpen;
+  const rightInline = winW >= 1000 && !layout.rightHide;
+  const rightOverlay = winW < 1000 && rightOpen;
+  const rightEff = rightInline
+    ? Math.min(layout.rightW, Math.max(260, winW - 480 - (leftInline ? layout.leftW : 0) - 12)) : 0;
+  const leftEff = leftInline
+    ? Math.min(layout.leftW, Math.max(180, winW - 480 - rightEff - 12)) : 0;
   const panelStyle = (side: "left" | "right"): React.CSSProperties => isMobile ? {
     position: "fixed", left: 0, right: 0, bottom: 0, top: "auto", width: "100%",
     maxHeight: "86dvh", zIndex: 56, overflow: "auto",
@@ -2173,60 +2345,103 @@ export default function Page() {
     background: side === "left" ? "var(--panel-left)" : "var(--panel-right)",
     borderTop: "1px solid var(--line)", borderRadius: "22px 22px 0 0",
     boxShadow: "0 -18px 50px rgba(0,0,0,.6)",
+  } as React.CSSProperties : (side === "left" ? leftOverlay : rightOverlay) ? {
+    position: "fixed", top: 44, bottom: 0, zIndex: 56, overflow: "auto",
+    width: "min(320px, 88vw)", padding: "14px 14px 30px",
+    left: side === "left" ? 0 : undefined, right: side === "right" ? 0 : undefined,
+    background: "var(--panel)", boxShadow: "0 18px 50px rgba(0,0,0,.5)",
+    borderRight: side === "left" ? "1px solid var(--divider)" : undefined,
+    borderLeft: side === "right" ? "1px solid var(--divider)" : undefined,
   } as React.CSSProperties : {
     overflow: "auto", minHeight: 0, padding: "16px 14px 30px",
     background: side === "left" ? "var(--panel-left)" : "var(--panel-right)",
-    borderRight: side === "left" ? "1px solid var(--line)" : undefined,
-    borderLeft: side === "right" ? "1px solid var(--line)" : undefined,
+    borderRight: side === "left" ? "1px solid var(--divider)" : undefined,
+    borderLeft: side === "right" ? "1px solid var(--divider)" : undefined,
   };
 
   return (
     <div className={`shell ${isMobile ? "is-mobile" : ""}`} style={{ height: "100dvh", overflow: "hidden" }}>
       {/* module bar: identity plate left, modules right (Classic arrangement) */}
-      {!layout.barsHide && (<header className="topbar lr-topbar" style={{ flex: "none", padding: "6px 14px" }}>
-        <div className="brand"><div className="brand-mark"><LogoMark size={34} /></div>
-          <div><h1 style={{ fontSize: 13 }}>Lightroom</h1></div></div>
-        {isMobile && <>
-          <button className="icon-btn top-icon" aria-label="Panels" onClick={() => { setLeftOpen(!leftOpen); setRightOpen(false); }}>
-            <I d={icon.panel} size={16} /><span className="btn-label">Panels</span></button>
-          {module !== "develop" && <button className="icon-btn top-icon" aria-label="Adjust" onClick={() => { setRightOpen(!rightOpen); setLeftOpen(false); }}>
-            <I d={icon.sliders} size={16} /><span className="btn-label">Adjust</span></button>}
-        </>}
-        {!isMobile && <div className="search top-search"><I d={icon.search} size={16} />
-          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search" aria-label="Search photos" /></div>}
-        <div className="top-actions" style={{ marginLeft: "auto" }}>
-          <span className={`chip save-chip ${mode === "cloud" ? "cloud" : ""}`}
-            title={mode === "cloud" ? "Photos are stored privately and sync to your library." : "Photos are saved only in this browser on this device."}>
-            <span className="dot" />{!online ? "Offline" : mode === "cloud" ? (saveState || "Private library") : "On this device only"}
-          </span>
-          {clipboard.length > 0 && (
-            <button className="icon-btn top-icon" aria-label={`Paste ${clipboard.length}`} onClick={() => duplicateInto(clipboard, activeCollection?.id || null)}>
-              <I d={icon.paste} size={14} /><span className="btn-label">Paste {clipboard.length}</span></button>
-          )}
-          <button className="btn small import-btn" onClick={() => fileRef.current?.click()} disabled={Boolean(busy)} title="Import (I)">
-            <I d={icon.upload} size={16} /><span className="btn-label">{busy || "Import"}</span></button>
-          <button className="icon-btn top-icon" onClick={() => setExportOpen(true)} disabled={!lib.photos.length} title="Export (Ctrl/Cmd+E)" aria-label="Export">
-            <I d={icon.download} size={16} /><span className="btn-label">Export</span></button>
-          {!isMobile && <button className="icon-btn top-icon" aria-label="Reset layout" title="Reset panel sizes (Tab hides panels, T hides bars)"
-            onClick={() => setLayout({ leftW: 240, rightW: 320, filmH: 96, leftHide: false, rightHide: false, barsHide: false, filmHide: false })}>
-            <I d={icon.panel} size={15} /><span className="btn-label">Layout</span></button>}
-          {themeToggle}
-          <a className="icon-btn top-icon" href="https://sabrina-photography.vercel.app/admin" target="_blank" rel="noreferrer"
-            title="Photography portfolio admin" aria-label="Photography portfolio admin" style={{ textDecoration: "none" }}>
-            <I d={icon.image} size={16} /><span className="btn-label">Portfolio</span></a>
-          <button className="icon-btn top-icon" aria-label="Lock" onClick={lock}><I d={icon.lock} size={15} /><span className="btn-label">Lock</span></button>
-        </div>
-        <nav className="module-picker stage-switch" aria-label="Workspace" style={{ margin: 0 }}>
-          {([["library","Cull","G"],["develop","Edit","D"],["print","Deliver",""]] as const).map(([id,label,key]) => (
-            <button key={id} className={(id==="print" ? ["print","book","slideshow","map"].includes(module) : module===id) ? "on" : ""}
-              aria-current={module===id} title={key?`${label} (${key})`:label}
-              onClick={() => goModule(id as Module)}>{label}</button>
-          ))}
-          {!isMobile && <span className="stage-secondary">
-            {([["map","Map"],["book","Book"],["slideshow","Slideshow"]] as const).map(([id,label])=>(
-              <button key={id} className={module===id?"on":""} onClick={()=>goModule(id as Module)}>{label}</button>))}
-          </span>}
+      {!layout.barsHide && (<header className="topbar lr-topbar">
+        <div className="brand"><div className="brand-mark"><LogoMark size={26} /></div>
+          <h1>Darkroom</h1></div>
+        <nav className="module-picker stage-switch" aria-label="Workspace">
+          {([["library", "Cull", "G"], ["develop", "Edit", "D"], ["print", "Deliver", ""]] as const).map(([id, label, key]) => {
+            const active = id === "print"
+              ? ["print", "book", "slideshow"].includes(module)
+              : module === id;
+            return (
+              <button key={id} className={active ? "on" : ""} aria-current={active ? "page" : undefined}
+                title={key ? `${label} (${key})` : label}
+                onClick={() => goModule(id as Module)}>{label}</button>
+            );
+          })}
         </nav>
+        <div className="top-actions">
+          <div className="search top-search"><I d={icon.search} size={15} />
+            <input value={query} onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search" aria-label="Search photos" /></div>
+          <button className="icon-btn top-icon import-btn" onClick={() => fileRef.current?.click()}
+            disabled={Boolean(busy)} title="Import (I)" aria-label="Import">
+            <I d={icon.upload} size={15} /><span className="btn-label">{busy || "Import"}</span></button>
+          <button className="icon-btn top-icon" onClick={openDeliverExport}
+            disabled={!lib.photos.length} title="Export" aria-label="Export">
+            <I d={icon.download} size={15} /><span className="btn-label">Export</span></button>
+          <div className="more-wrap" ref={moreRef}>
+            <button className={`icon-btn top-icon more-btn ${module === "map" ? "on" : ""}`}
+              aria-label="More" aria-haspopup="menu" aria-expanded={moreOpen}
+              onClick={() => setMoreOpen(!moreOpen)}>
+              <I d={icon.more} size={17} /><span className="btn-label">More</span></button>
+            {moreOpen && (
+              <div className="more-menu" role="menu" aria-label="More">
+                <div className="more-status" title={mode === "cloud"
+                  ? "Photos are stored privately and sync to Darkroom."
+                  : "Photos are saved only in this browser on this device."}>
+                  <span className="dot" />
+                  {!online ? "Offline" : mode === "cloud" ? (saveState || "Synced") : "On this device only"}
+                </div>
+                {clipboard.length > 0 && (
+                  <button role="menuitem" onClick={() => { duplicateInto(clipboard, activeCollection?.id || null); setMoreOpen(false); }}>
+                    <I d={icon.paste} size={14} /> Paste {clipboard.length}</button>
+                )}
+                <div className="more-label">Layout</div>
+                <button role="menuitem" onClick={() => {
+                  if (winW >= 1200) setLayout((l) => ({ ...l, leftHide: !l.leftHide }));
+                  else { setLeftOpen(!leftOpen); setRightOpen(false); }
+                  setMoreOpen(false);
+                }}>
+                  <I d={icon.panel} size={14} /> {leftInline || leftOverlay ? "Hide left panel" : "Show left panel"}</button>
+                <button role="menuitem" onClick={() => {
+                  if (winW >= 1000) setLayout((l) => ({ ...l, rightHide: !l.rightHide }));
+                  else { setRightOpen(!rightOpen); setLeftOpen(false); }
+                  setMoreOpen(false);
+                }}>
+                  <I d={icon.sliders} size={14} /> {rightInline || rightOverlay ? "Hide right panel" : "Show right panel"}</button>
+                <button role="menuitem" aria-pressed={layout.filmHide}
+                  onClick={() => setLayout((l) => ({ ...l, filmHide: !l.filmHide }))}>
+                  <I d={icon.image} size={14} /> {layout.filmHide ? "Show filmstrip" : "Hide filmstrip"}</button>
+                <button role="menuitem" onClick={() => {
+                  setLayout({ leftW: 240, rightW: 320, filmH: 96, leftHide: false, rightHide: false, barsHide: false, filmHide: false });
+                  setLeftOpen(false); setRightOpen(false); setMoreOpen(false);
+                }}><I d={icon.panel} size={14} /> Reset layout</button>
+                <div className="more-label">Theme</div>
+                <div className="more-theme">{themeToggle}</div>
+                <div className="more-label">Go to</div>
+                <button role="menuitem" onClick={() => goModule("map")}>
+                  <I d={icon.pin} size={14} /> Map{module === "map" ? " (current)" : ""}</button>
+                <button role="menuitem" onClick={() => goModule("book")}>
+                  <I d={icon.book} size={14} /> Book{module === "book" ? " (current)" : ""}</button>
+                <button role="menuitem" onClick={() => goModule("slideshow")}>
+                  <I d={icon.play} size={14} /> Slideshow{module === "slideshow" ? " (current)" : ""}</button>
+                <a role="menuitem" href="https://sabrina-photography.vercel.app/admin"
+                  target="_blank" rel="noreferrer" onClick={() => setMoreOpen(false)}>
+                  <I d={icon.image} size={14} /> Portfolio</a>
+                <button role="menuitem" onClick={() => { setMoreOpen(false); lock(); }}>
+                  <I d={icon.lock} size={14} /> Lock</button>
+              </div>
+            )}
+          </div>
+        </div>
         <input ref={fileRef} type="file" multiple hidden
           accept="image/*,.dng,.cr3,.cr2,.nef,.arw,.raf,.orf,.rw2"
           onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = ""; }} />
@@ -2238,7 +2453,7 @@ export default function Page() {
       {layout.barsHide && <button className="bars-show" aria-label="Show top and bottom bars (T)" title="Show bars (T)"
         onClick={() => setLayout((l) => ({ ...l, barsHide: false }))}>▾</button>}
 
-      {isMobile && (leftOpen || rightOpen) && (
+      {(leftOverlay || rightOverlay) && (
         <div className="sheet-scrim" aria-hidden="true"
           onClick={() => { setLeftOpen(false); setRightOpen(false); }} />
       )}
@@ -2258,7 +2473,7 @@ export default function Page() {
               saveCoverCrop({ targetType: "collection", targetId: collection.id, targetName: collection.name,
                 photoId: activePhoto.id, focalX: e.focalX, focalY: e.focalY, zoom: Math.min(2.5, e.zoom),
                 syncState: "local", updatedAt: Date.now() });
-              say(`Cover crop for ${collection.name} set from this photo. Stored ${mode === "cloud" ? "in your library" : "on this device"}.`);
+              say(`Cover crop for ${collection.name} set from this photo. Stored ${mode === "cloud" ? "in Darkroom" : "on this device"}.`);
             }}
             publishPanel={publishPanelFor([activePhoto], "this photo", true)}
             onClose={() => setModule("library")}
@@ -2268,21 +2483,22 @@ export default function Page() {
             onDuplicate={() => duplicateInto([activePhoto.id], activeCollection?.id || null, true)}
             onExport={() => exportPhoto(activePhoto)}
             onDelete={() => { deletePhotos([activePhoto.id]); setModule("library"); }}
-            say={say} layout={layout} setLayout={setLayout} dragLayout={dragLayout} isMobile={isMobile} />
+            say={say} layout={layout} setLayout={setLayout} dragLayout={dragLayout} isMobile={isMobile} winW={winW}
+            leftOpen={leftOpen} rightOpen={rightOpen} setLeftOpen={setLeftOpen} setRightOpen={setRightOpen} />
         </div>
       ) : (
         <div className="lr-grid" style={{ flex: 1, minHeight: 0, display: "grid",
-          gridTemplateColumns: isMobile ? "1fr" : `${layout.leftHide ? 0 : layout.leftW}px 6px minmax(0,1fr) 6px ${layout.rightHide ? 0 : layout.rightW}px` }}>
-          {(!isMobile && !layout.leftHide || isMobile && leftOpen) && (
-            <aside className="sidebar" style={{ ...panelStyle("left"), position: isMobile ? "fixed" : "static", maxHeight: isMobile ? "86dvh" : "none" }}
+          gridTemplateColumns: `${leftEff}px ${leftInline && winW >= 1400 ? 6 : 0}px minmax(min(480px,100%),1fr) ${rightInline ? 6 : 0}px ${rightEff}px` }}>
+          {(leftInline || leftOverlay) && (
+            <aside className="sidebar panel-left" style={{ ...panelStyle("left"), maxHeight: isMobile ? "86dvh" : undefined }}
               aria-label={`${module} panels`}>
-              {isMobile && <><span className="sheet-grab" aria-hidden="true" />
+              {(isMobile || leftOverlay) && <><span className="sheet-grab" aria-hidden="true" />
                 <button className="icon-btn sheet-close" onClick={() => setLeftOpen(false)}>
                   <I d={icon.x} size={15} /> Close panels</button></>}
               {leftPanel()}
             </aside>
           )}
-          {!isMobile && <div className="resize-handle vertical" role="separator" aria-label="Resize left panel" title="Drag to resize · double-click to hide/show"
+          {leftInline && winW >= 1400 && <div className="resize-handle vertical handle-left" role="separator" aria-label="Resize left panel" title="Drag to resize · double-click to hide/show"
             onPointerDown={dragLayout("leftW", 180, 400)}
             onDoubleClick={() => setLayout((l) => ({ ...l, leftHide: !l.leftHide }))}><span>{layout.leftHide ? "›" : "‹"}</span></div>}
           {module === "library" ? libraryCenter
@@ -2291,16 +2507,16 @@ export default function Page() {
             : module === "slideshow" ? slideshowCenter()
             : module === "print" ? printCenter
             : <main className="main" style={{ overflow: "auto" }}><div className="empty">
-                <I d={icon.image} size={32} /><h3>Nothing to develop yet</h3>
-                <p>Import a photo in Library, then come back to Develop.</p>
-                <button className="btn" onClick={() => goModule("library")}>Go to Library</button>
+                <I d={icon.image} size={32} /><h3>Nothing to edit yet</h3>
+                <p>Import a photo in Cull, then come back to Edit.</p>
+                <button className="btn" onClick={() => goModule("library")}>Go to Cull</button>
               </div></main>}
-          {!isMobile && <div className="resize-handle vertical" role="separator" aria-label="Resize right panel" title="Drag to resize · double-click to hide/show"
+          {rightInline && <div className="resize-handle vertical handle-right" role="separator" aria-label="Resize right panel" title="Drag to resize · double-click to hide/show"
             onPointerDown={dragLayout("rightW", 260, 480, true)}
             onDoubleClick={() => setLayout((l) => ({ ...l, rightHide: !l.rightHide }))}><span>{layout.rightHide ? "‹" : "›"}</span></div>}
-          {(!isMobile && !layout.rightHide || isMobile && rightOpen) && (
-            <aside style={panelStyle("right")} aria-label={`${module} adjustments`}>
-              {isMobile && <><span className="sheet-grab" aria-hidden="true" />
+          {(rightInline || rightOverlay) && (
+            <aside className="panel-right" style={panelStyle("right")} aria-label={`${module} adjustments`}>
+              {(isMobile || rightOverlay) && <><span className="sheet-grab" aria-hidden="true" />
                 <button className="icon-btn sheet-close" onClick={() => setRightOpen(false)}>
                   <I d={icon.x} size={15} /> Close</button></>}
               {moduleRight()}
@@ -2311,7 +2527,7 @@ export default function Page() {
 
       {/* filter bar + filmstrip, present in every module */}
       {!layout.barsHide && (<div className="bottom-dock" style={{ flex: "none", background: "var(--dock-bg)", borderTop: "1px solid var(--line)", padding: "0 14px 10px", ["--film-h" as any]: `${layout.filmH}px` }}>
-        {!isMobile && <div className="resize-handle horizontal" role="separator" aria-label="Resize filmstrip" title="Drag to resize filmstrip"
+        {winW >= 1400 && <div className="resize-handle horizontal" role="separator" aria-label="Resize filmstrip" title="Drag to resize filmstrip"
           onPointerDown={dragLayout("filmH", 34, 120, true)}><span>—</span></div>}
         <div className="filters dock-filters" style={{ margin: 0, gap: 7 }}>
           {(["all", "pick", "reject", "none"] as const).map((f) => (
@@ -2321,10 +2537,6 @@ export default function Page() {
           <div className="select-wrap"><select value={minRating} onChange={(e) => setMinRating(Number(e.target.value))} aria-label="Minimum rating">
             <option value={0}>Any rating</option><option value={1}>1 star and up</option><option value={3}>3 stars and up</option>
             <option value={4}>4 stars and up</option><option value={5}>5 stars only</option></select></div>
-          {isMobile && <div className="search"><I d={icon.search} size={16} />
-            <input value={query} onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search name, keyword, person" aria-label="Search photos"
-              style={{ width: 150 }} /></div>}
           <div className="select-wrap"><select value={sortMode} onChange={(e) => setSortMode(e.target.value as any)} aria-label="Sort photos">
             <option value="manual">My order</option><option value="newest">Newest first</option>
             <option value="name">Name</option><option value="rating">Highest rated</option></select></div>
@@ -2354,8 +2566,9 @@ export default function Page() {
               onClick={(e) => { setActiveId(ph.id);
                 if (e.metaKey || e.ctrlKey) toggleSelect(ph.id); }}
               onDoubleClick={() => { setActiveId(ph.id); goModule("develop"); }}
-              aria-label={`Photo ${ph.name}`} title={`${ph.name} — double-click to develop`}>
-              <img src={!online && px(ph).smartPreview ? px(ph).smartPreview : ph.src} alt="" draggable={false} loading="lazy" />
+              aria-label={`Photo ${ph.name}`} title={`${ph.name} — double-click to edit`}>
+              <EditedPreview photo={ph} fit="contain" maxDim={360}
+                srcOverride={!online && px(ph).smartPreview ? px(ph).smartPreview : undefined} />
               {ph.flag === "pick" && <span className="film-flag pick" />}
               {ph.flag === "reject" && <span className="film-flag reject" />}
               {edited(ph.edits) && <span className="film-flag" style={{ left: "auto", right: 4, background: "var(--accent)" }} />}
@@ -2389,7 +2602,7 @@ export default function Page() {
           <button onClick={() => patchMany(selectedIds, { flag: "pick" })}><I d={icon.flag} size={14} /> Pick</button>
           <button onClick={() => patchMany(selectedIds, { flag: "reject" })}>Reject</button>
           <button onClick={() => patchMany(selectedIds, { rating: 5 })}><I d={icon.star} size={14} fill /> 5</button>
-          <button onClick={() => setExportOpen(true)}><I d={icon.download} size={14} /> Export…</button>
+          <button onClick={() => openDeliverExport()}><I d={icon.download} size={14} /> Export…</button>
           <button onClick={() => makeSmartPreviews(lib.photos.filter((p) => selectedIds.includes(p.id)))}>
             <I d={icon.sparkle} size={14} /> Smart previews</button>
           <button onClick={() => confirmDelete === "bulk" ? deletePhotos(selectedIds) : setConfirmDelete("bulk")}>
@@ -2410,7 +2623,7 @@ export default function Page() {
         <div className="import-scrim" role="dialog" aria-label="Import photos">
           <div className="import-dialog">
             <div className="import-head">
-              <h3>Import {importPreview.length} photos</h3>
+              <h3>Import {plural(importPreview.length, "photo")}</h3>
               <span>{checked} selected</span>
               <button className="filter-btn" onClick={() => setImportPreview(importPreview.map((x) => ({ ...x, checked: true })))}>Check All</button>
               <button className="filter-btn" onClick={() => setImportPreview(importPreview.map((x) => ({ ...x, checked: false })))}>Uncheck All</button>
@@ -2447,51 +2660,6 @@ export default function Page() {
           <button className="filter-btn" onClick={() => { importCancel.current = true; }}>Cancel</button>
         </div>
       )}
-      {exportOpen && (
-        <div style={{ position: "fixed", inset: 0, zIndex: 70, background: "rgba(10,10,10,.62)",
-          display: "grid", placeItems: "center", padding: 16 }} role="dialog" aria-label="Export photos"
-          onClick={() => setExportOpen(false)}>
-          <div style={{ background: "var(--paper)", border: "1px solid var(--line)", borderRadius: 20,
-            padding: 22, width: "min(460px, 100%)", maxHeight: "90dvh", overflow: "auto" }}
-            onClick={(e) => e.stopPropagation()}>
-            <div className="row" style={{ marginBottom: 6 }}>
-              <h3 style={{ margin: 0, fontFamily: "Georgia, serif", fontWeight: 500, fontSize: 22, flex: 1 }}>
-                Export {workingSet.length} photo{workingSet.length === 1 ? "" : "s"}</h3>
-              <button className="mini-btn" aria-label="Close export" onClick={() => setExportOpen(false)}>
-                <I d={icon.x} size={17} /></button>
-            </div>
-            <p className="hint-text">{selectedIds.length ? "Selected photos" : "Photos shown in the filmstrip"}.</p>
-            <div className="field"><label>File naming template</label>
-              <input value={expTemplate} onChange={(e) => setExpTemplate(e.target.value)}
-                placeholder="{name}-{seq}" />
-              <p className="hint-text" style={{ marginTop: 6 }}>Tokens: {"{name}"} {"{seq}"} {"{date}"} {"{rating}"}</p></div>
-            <div className="field"><label>Watermark (optional)</label>
-              <input value={expWatermark} onChange={(e) => setExpWatermark(e.target.value)}
-                placeholder="e.g. © Sabrina Do" /></div>
-            <div className="field"><label>Colour space</label>
-              <select value={expColor} onChange={(e) => setExpColor(e.target.value)}>
-                <option>sRGB</option><option>Display P3</option><option>Adobe RGB (1998)</option>
-              </select>
-</div>
-            <div className="field"><label>Upscale</label>
-              <div className="chip-row">
-                {[1, 2, 4].map((f) => (
-                  <button key={f} className={`aspect-btn ${expUpscale === f ? "on" : ""}`}
-                    onClick={() => setExpUpscale(f)}>{f}×</button>
-                ))}
-              </div></div>
-            <div className="field"><label>Format</label>
-              <div className="chip-row">
-                {(["jpeg", "png"] as const).map((f) => (
-                  <button key={f} className={`aspect-btn ${expFormat === f ? "on" : ""}`}
-                    onClick={() => setExpFormat(f)}>{f.toUpperCase()}</button>
-                ))}
-              </div></div>
-            <button className="btn block" onClick={batchExport} disabled={!workingSet.length || Boolean(busy)}>
-              <I d={icon.download} size={15} /> Export {workingSet.length} photo{workingSet.length === 1 ? "" : "s"}</button>
-          </div>
-        </div>
-      )}
       {showShortcuts && (
         <div className="shortcuts-scrim" onClick={() => setShowShortcuts(false)}>
           <div className="shortcuts-card" role="dialog" aria-label="Keyboard shortcuts" onClick={(e) => e.stopPropagation()}>
@@ -2500,14 +2668,14 @@ export default function Page() {
               <div><dt>← →</dt><dd>Previous / next photo</dd></div>
               <div><dt>1–5</dt><dd>Star rating</dd></div>
               <div><dt>P / X</dt><dd>Pick / reject</dd></div>
-              <div><dt>\ (hold)</dt><dd>Show original in Develop</dd></div>
+              <div><dt>\ (hold)</dt><dd>Show original in Edit</dd></div>
               <div><dt>Tab</dt><dd>Hide / show side panels</dd></div>
               <div><dt>T</dt><dd>Hide / show top and bottom bars</dd></div>
               <div><dt>Shift + slider</dt><dd>Fine control</dd></div>
               <div><dt>Double-click slider label</dt><dd>Reset slider</dd></div>
               <div><dt>Drag slider number</dt><dd>Scrub value</dd></div>
               <div><dt>Double-click photo</dt><dd>Zoom Fit / 100%</dd></div>
-              <div><dt>Esc</dt><dd>Back to Library / close</dd></div>
+              <div><dt>Esc</dt><dd>Back to Cull / close</dd></div>
               <div><dt>?</dt><dd>This overlay</dd></div>
             </dl>
             <button className="btn block" onClick={() => setShowShortcuts(false)}>Done</button>
@@ -2524,11 +2692,13 @@ type EditorTool = "focal" | "compare" | "crop" | "brush" | "heal" | "redeye";
 function Editor({ photo, collections, activeCollection, presets, mode, publishPanel, filmstrip,
   onSelectPhoto, settingsClipboard, onCopySettings,
   onClose, onPatch, onToggleCollection, onCopy, onDuplicate, onExport, onDelete,
-  onSavePreset, onDeletePreset, onImportPresets, onSetCollectionCover, say, leftExtra, rightExtra, layout, setLayout, dragLayout, isMobile }: {
+  onSavePreset, onDeletePreset, onImportPresets, onSetCollectionCover, say, leftExtra, rightExtra, layout, setLayout, dragLayout, isMobile, winW, leftOpen, rightOpen, setLeftOpen, setRightOpen }: {
   layout: { leftW: number; rightW: number; filmH: number; leftHide: boolean; rightHide: boolean; barsHide: boolean; filmHide: boolean };
   setLayout: React.Dispatch<React.SetStateAction<{ leftW: number; rightW: number; filmH: number; leftHide: boolean; rightHide: boolean; barsHide: boolean; filmHide: boolean }>>;
   dragLayout: (key: "leftW" | "rightW" | "filmH", min: number, max: number, invert?: boolean) => (ev: React.PointerEvent) => void;
-  isMobile: boolean;
+  isMobile: boolean; winW: number;
+  leftOpen: boolean; rightOpen: boolean;
+  setLeftOpen: (v: boolean) => void; setRightOpen: (v: boolean) => void;
   photo: Photo; collections: Collection[]; activeCollection: Collection | null;
   presets: Preset[]; mode: "device" | "cloud"; publishPanel: React.ReactNode;
   filmstrip: Photo[]; onSelectPhoto: (id: string) => void;
@@ -2545,6 +2715,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   const [tool, setTool] = useState<EditorTool>("focal");
   const [zoomMode, setZoomMode] = useState<"fit" | "50" | "100">("fit");
   const [sheetH, setSheetH] = useState(52);
+  const [histOpen, setHistOpen] = useState(false);
   const [comparePos, setComparePos] = useState(50);
   const [showOriginal, setShowOriginal] = useState(false);
   const [navBox, setNavBox] = useState({ x: 0, y: 0, w: 100, h: 100 });
@@ -2625,7 +2796,9 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   const patchMask = (id: string, patch: Partial<Mask>) =>
     setEdit({ masks: e.masks.map((m) => (m.id === id ? { ...m, ...patch } : m)) });
   const addMask = (type: MaskType) => {
-    const mask = newMask(type, uid(), e.masks.length + 1);
+    const mask = { ...newMask(type, uid(), e.masks.length + 1),
+      exposure: type === "background" ? -18
+        : ["subject", "sky", "people"].includes(type) ? 22 : 0 };
     setEdit({ masks: [...e.masks, mask] });
     setActiveMaskId(mask.id);
     if (type === "brush") setTool("brush");
@@ -2694,9 +2867,20 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
     setEdit({ aspect: "free", cropRect: { x: Math.round(r.x * 10) / 10, y: Math.round(r.y * 10) / 10, w: Math.round(r.w * 10) / 10, h: Math.round(r.h * 10) / 10 } });
   };
   const slider = (label: string, value: number, min: number, max: number, step: number,
-    fmt: (v: number) => string, onChange: (v: number) => void) => (
-    <Range key={label} label={label} value={value} min={min} max={max} step={step} fmt={fmt} onChange={onChange} />
+    fmt: (v: number) => string, onChange: (v: number) => void, defaultValue?: number) => (
+    <Range key={label} label={label} value={value} min={min} max={max} step={step} fmt={fmt}
+      onChange={onChange} defaultValue={defaultValue} />
   );
+  const dflt = defaultEdits();
+  const differs = (a: any, b: any) => JSON.stringify(a) !== JSON.stringify(b);
+  const leftInlineE = winW >= 1200 && !layout.leftHide;
+  const leftOverlayE = winW < 1200 && leftOpen;
+  const rightInlineE = winW >= 1000 && !layout.rightHide;
+  const rightOverlayE = winW < 1000 && rightOpen && !isMobile;
+  const rightEffE = rightInlineE
+    ? Math.min(layout.rightW, Math.max(260, winW - 480 - (leftInlineE ? layout.leftW : 0) - 12)) : 0;
+  const leftEffE = leftInlineE
+    ? Math.min(layout.leftW, Math.max(180, winW - 480 - rightEffE - 12)) : 0;
   const signed = (v: number) => (v > 0 ? "+" : "") + v;
   const imgStyle: React.CSSProperties = {
     filter: filterCss(e), objectPosition: `${e.focalX}% ${e.focalY}%`,
@@ -2710,7 +2894,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   const exportPresets = () => {
     const blob = new Blob([JSON.stringify({ app: "sabrina-lightroom", version: 1, presets }, null, 2)], { type: "application/json" });
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob); a.download = "lightroom-presets.json"; a.click();
+    a.href = URL.createObjectURL(blob); a.download = "darkroom-presets.json"; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
     say("Presets exported as JSON. Import that file here any time to bring them back.");
   };
@@ -2720,10 +2904,15 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   };
 
   return (
-    <div className="develop" role="region" aria-label={`Develop ${photo.name}`}
+    <div className="develop" role="region" aria-label={`Edit ${photo.name}`}
       style={{ position: "relative", inset: "auto", zIndex: "auto", flex: 1, minHeight: 0, width: "100%",
-        gridTemplateColumns: isMobile ? undefined : `${layout.leftHide ? 0 : layout.leftW}px 6px minmax(0,1fr) 6px ${layout.rightHide ? 44 : layout.rightW + 44}px` }}>
-      {(!isMobile && !layout.leftHide || isMobile) && (<aside className="develop-left">
+        gridTemplateColumns: isMobile ? undefined
+          : `${leftEffE}px ${leftInlineE && winW >= 1400 ? 6 : 0}px minmax(min(480px,100%),1fr) ${rightInlineE ? 6 : 0}px ${rightEffE}px` }}>
+      {(leftInlineE || leftOverlayE) && (<aside className="develop-left panel-left"
+        style={leftOverlayE ? { position: "fixed", left: 0, top: 44, bottom: 0, zIndex: 56,
+          width: "min(320px,88vw)", boxShadow: "0 18px 50px rgba(0,0,0,.5)" } : undefined}>
+        {leftOverlayE && <button className="icon-btn sheet-close" onClick={() => setLeftOpen(false)}>
+          <I d={icon.x} size={15} /> Close panels</button>}
         <div className="side-label">Presets</div>
         {presets.length === 0
           ? <p className="side-note">No presets yet. Save one from the Presets section.</p>
@@ -2754,7 +2943,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         }}><I d={icon.paste} size={15} /><span className="grow">Paste settings</span></button>
         {leftExtra}
       </aside>)}
-      {!isMobile && <div className="resize-handle vertical" role="separator" aria-label="Resize left panel" title="Drag to resize · double-click to hide/show"
+      {leftInlineE && winW >= 1400 && <div className="resize-handle vertical handle-left" role="separator" aria-label="Resize left panel" title="Drag to resize · double-click to hide/show"
         onPointerDown={dragLayout("leftW", 180, 400)}
         onDoubleClick={() => setLayout((l) => ({ ...l, leftHide: !l.leftHide }))}><span>{layout.leftHide ? "›" : "‹"}</span></div>}
 
@@ -2776,7 +2965,13 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             onPatch({ edits: normalizeEdits({ ...settingsClipboard, focalX: e.focalX, focalY: e.focalY, cropRect: e.cropRect, masks: e.masks, heals: e.heals, redeye: e.redeye }) });
             say("Settings pasted onto this photo.");
           }}><I d={icon.paste} size={14} /> Paste</button>
-          <button className="icon-btn" onClick={onClose}><I d={icon.x} size={15} /> Library</button>
+          {winW < 1200 && <button className="icon-btn" aria-label="Panels"
+            onClick={() => { setLeftOpen(!leftOpen); setRightOpen(false); }}>
+            <I d={icon.panel} size={14} /><span className="btn-label">Panels</span></button>}
+          {winW < 1000 && !isMobile && <button className="icon-btn" aria-label="Adjust"
+            onClick={() => { setRightOpen(!rightOpen); setLeftOpen(false); }}>
+            <I d={icon.sliders} size={14} /><span className="btn-label">Adjust</span></button>}
+          <button className="icon-btn" onClick={onClose}><I d={icon.x} size={15} /> Cull</button>
         </div>
         <div className="develop-canvas" ref={canvasRef} onScroll={(ev) => {
           const el = ev.currentTarget;
@@ -2889,9 +3084,9 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             {slider("Spot size", healSize, 1, 15, 0.5, (v) => v + "%", setHealSize)}
           </>
         )}
-        <div className="chip-row reset-row" style={{ marginTop: 10 }}>
+        {edited(e) && <div className="chip-row reset-row" style={{ marginTop: 10 }}>
           <button className="aspect-btn" onClick={() => { onPatch({ edits: defaultEdits() }); setActiveMaskId(null); setActiveHealId(null); say("All edits reset."); }}>Reset all edits</button>
-        </div>
+        </div>}
 
 
         {tool === "crop" && (
@@ -2915,22 +3110,14 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         </div>
       </main>
 
-      {!isMobile && <div className="resize-handle vertical" role="separator" aria-label="Resize right panel" title="Drag to resize · double-click to hide/show"
+      {rightInlineE && <div className="resize-handle vertical handle-right" role="separator" aria-label="Resize right panel" title="Drag to resize · double-click to hide/show"
         onPointerDown={dragLayout("rightW", 260, 480, true)}
         onDoubleClick={() => setLayout((l) => ({ ...l, rightHide: !l.rightHide }))}><span>{layout.rightHide ? "‹" : "›"}</span></div>}
-      <div className="develop-right-wrap">
-      {!isMobile && (
-        <nav className="icon-rail" aria-label="Develop tools">
-          {([[ "focal", "Focal", icon.eye], ["compare", "Compare", icon.compare], ["crop", "Crop", icon.crop],
-             ["brush", "Mask", icon.brush], ["heal", "Heal", icon.heal], ["redeye", "Red-eye", icon.eye]] as const).map(([t, label, ic]) => (
-            <button key={t} title={label} aria-label={label} className={tool === t ? "on" : ""} onClick={() => setTool(t)}>
-              <I d={ic} size={19} /></button>))}
-          <span className="rail-spacer" />
-          <button title="Reset all edits" aria-label="Reset all edits"
-            onClick={() => { onPatch({ edits: defaultEdits() }); say("All edits reset."); }}><I d={icon.undo} size={18} /></button>
-        </nav>)}
-      {(!isMobile && !layout.rightHide || isMobile) && (
-      <aside className="develop-right" aria-label="Develop adjustments"
+      <div className="develop-right-wrap panel-right"
+        style={rightOverlayE ? { position: "fixed", right: 0, top: 44, bottom: 0, zIndex: 56,
+          width: "min(340px,88vw)", boxShadow: "0 18px 50px rgba(0,0,0,.5)" } : undefined}>
+      {(rightInlineE || rightOverlayE || isMobile) && (
+      <aside className="develop-right" aria-label="Edit adjustments"
         style={isMobile ? { maxHeight: `${sheetH}dvh` } : undefined}>
         {isMobile && <div className="sheet-drag" aria-label="Drag to resize adjustments sheet"
           onPointerDown={(ev) => { ev.preventDefault(); const y0 = ev.clientY, h0 = sheetH;
@@ -2938,20 +3125,28 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up);
               setSheetH((h) => h < 38 ? 28 : h < 66 ? 52 : 84); };
             window.addEventListener("pointermove", move); window.addEventListener("pointerup", up); }}><span /></div>}
+        {rightOverlayE && <button className="icon-btn sheet-close" onClick={() => setRightOpen(false)}>
+          <I d={icon.x} size={15} /> Close</button>}
         <div className="edit-head"><span>Edit</span>
           <button className="auto-btn" onClick={() => { setEdit({ exposure: 8, contrast: 12, basic: { ...e.basic, highlights: -18, shadows: 18, whites: 8, blacks: -8, vibrance: 10 } }); say("Auto tone applied. Fine-tune with the sliders."); }}>Auto</button>
         </div>
-        <Histogram photo={{ ...photo, edits: e }} />
-        <div className="tool-strip" role="tablist" aria-label="Develop tools">
-          {([["focal", "Focal", icon.eye], ["compare", "Compare", icon.compare], ["crop", "Crop", icon.crop],
-             ["brush", "Mask", icon.brush], ["heal", "Heal", icon.heal], ["redeye", "Red-eye", icon.eye]] as const).map(([t, label, ic]) => (
+        {winW < 1200 && !histOpen
+          ? <button className="histogram-toggle" aria-expanded={false} onClick={() => setHistOpen(true)}>
+              Histogram</button>
+          : <>
+              <Histogram photo={{ ...photo, edits: e }} />
+              {winW < 1200 && <button className="mini-link" onClick={() => setHistOpen(false)}>Hide histogram</button>}
+            </>}
+        <div className="tool-strip" role="tablist" aria-label="Edit tools">
+          {([["focal", "Focal", icon.focal], ["compare", "Compare", icon.compare], ["crop", "Crop", icon.crop],
+             ["brush", "Mask", icon.brush], ["heal", "Heal", icon.heal], ["redeye", "Red-eye", icon.redeye]] as const).map(([t, label, ic]) => (
             <button key={t} role="tab" aria-selected={tool === t} title={label}
               className={`tool-btn ${tool === t ? "on" : ""}`} onClick={() => setTool(t)}>
               <I d={ic} size={18} /><span>{label}</span>
             </button>
           ))}
         </div>
-        <Section title="Light" defaultOpen={true} onReset={() => setEdit({ basic: defaultEdits().basic, exposure: 0, contrast: 0, saturation: 0 })}>
+        <Section title="Light" defaultOpen={true} changed={differs(e.basic, dflt.basic) || e.exposure !== 0 || e.contrast !== 0 || e.saturation !== 0} onReset={() => setEdit({ basic: defaultEdits().basic, exposure: 0, contrast: 0, saturation: 0 })}>
 
         {slider("Temp", e.basic.temp, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, temp: v } }))}
         {slider("Tint", e.basic.tint, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, tint: v } }))}
@@ -2969,10 +3164,10 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
 
 </Section>
 {rightExtra}
-<Section title="Tone Curve" defaultOpen={false} onReset={() => setEdit({ curves: defaultEdits().curves })}>
+<Section title="Tone Curve" defaultOpen={false} changed={differs(e.curves, dflt.curves)} onReset={() => setEdit({ curves: defaultEdits().curves })}>
         <ToneCurve curves={e.curves} onChange={(curves) => setEdit({ curves })} />
 </Section>
-<Section title="HSL / Color Grading" defaultOpen={false} onReset={() => setEdit({ grading: defaultEdits().grading })}>
+<Section title="HSL / Color Grading" defaultOpen={false} changed={differs(e.grading, dflt.grading)} onReset={() => setEdit({ grading: defaultEdits().grading })}>
         <div className="wheels">
           {(["shadows", "midtones", "highlights"] as const).map((zone) => (
             <ColorWheel key={zone} label={zone[0].toUpperCase() + zone.slice(1)}
@@ -2993,26 +3188,25 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           (v) => setEdit({ grading: { ...e.grading, hsl: { ...e.grading.hsl, [hslBand]: { ...e.grading.hsl[hslBand], saturation: v } } } }))}
         {slider(`${hslBand} luminance`, e.grading.hsl[hslBand].luminance, -100, 100, 1, signed,
           (v) => setEdit({ grading: { ...e.grading, hsl: { ...e.grading.hsl, [hslBand]: { ...e.grading.hsl[hslBand], luminance: v } } } }))}
-        <button className="mini-link" onClick={() => setEdit({ grading: defaultEdits().grading })}>Reset grading and HSL</button>
 </Section>
-<Section title="Detail" defaultOpen={false} onReset={() => setEdit({ detail: defaultEdits().detail })}>
+<Section title="Detail" defaultOpen={false} changed={differs(e.detail, dflt.detail)} onReset={() => setEdit({ detail: defaultEdits().detail })}>
 
         {slider("Sharpening", e.detail.sharpen, 0, 150, 1, (v) => String(v), (v) => setEdit({ detail: { ...e.detail, sharpen: v } }))}
-        {slider("Radius", e.detail.radius, 0.5, 3, 0.1, (v) => v.toFixed(1), (v) => setEdit({ detail: { ...e.detail, radius: v } }))}
+        {slider("Radius", e.detail.radius, 0.5, 3, 0.1, (v) => v.toFixed(1), (v) => setEdit({ detail: { ...e.detail, radius: v } }), 1)}
         {slider("Noise reduction", e.detail.noise, 0, 100, 1, (v) => String(v), (v) => setEdit({ detail: { ...e.detail, noise: v } }))}
         {slider("Colour noise", e.detail.noiseColor, 0, 100, 1, (v) => String(v), (v) => setEdit({ detail: { ...e.detail, noiseColor: v } }))}
 
 </Section>
-<Section title="Lens Corrections" defaultOpen={false} onReset={() => setEdit({ lens: defaultEdits().lens })}>
+<Section title="Lens Corrections" defaultOpen={false} changed={differs(e.lens, dflt.lens)} onReset={() => setEdit({ lens: defaultEdits().lens })}>
         {slider("Distortion", e.lens.distortion, -100, 100, 1, signed, (v) => setEdit({ lens: { ...e.lens, distortion: v } }))}
         {slider("Vignette", e.lens.vignette, -100, 100, 1, signed, (v) => setEdit({ lens: { ...e.lens, vignette: v } }))}
         {slider("Chromatic fringe", e.lens.chromatic, -100, 100, 1, signed, (v) => setEdit({ lens: { ...e.lens, chromatic: v } }))}
 </Section>
-<Section title="Transform" defaultOpen={false} onReset={() => setEdit({ transform: defaultEdits().transform, straighten: 0, flipH: false, flipV: false, rotate: 0 })}>
+<Section title="Transform" defaultOpen={false} changed={differs(e.transform, dflt.transform) || e.straighten !== 0 || e.flipH || e.flipV || e.rotate !== 0} onReset={() => setEdit({ transform: defaultEdits().transform, straighten: 0, flipH: false, flipV: false, rotate: 0 })}>
 
         {slider("Vertical", e.transform.vertical, -100, 100, 1, signed, (v) => setEdit({ transform: { ...e.transform, vertical: v } }))}
         {slider("Horizontal", e.transform.horizontal, -100, 100, 1, signed, (v) => setEdit({ transform: { ...e.transform, horizontal: v } }))}
-        {slider("Scale", e.transform.scale, 50, 150, 1, (v) => v + "%", (v) => setEdit({ transform: { ...e.transform, scale: v } }))}
+        {slider("Scale", e.transform.scale, 50, 150, 1, (v) => v + "%", (v) => setEdit({ transform: { ...e.transform, scale: v } }), 100)}
         {slider("Straighten", e.straighten, -45, 45, 0.1, (v) => v.toFixed(1) + "°", (v) => setEdit({ straighten: v }))}
         <div className="chip-row">
           <button className={`aspect-btn ${e.flipH ? "on" : ""}`} onClick={() => setEdit({ flipH: !e.flipH })}><I d={icon.flip} size={14} /> Flip horizontal</button>
@@ -3021,17 +3215,17 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         </div>
 
 </Section>
-<Section title="Effects" defaultOpen={false} onReset={() => setEdit({ effects: defaultEdits().effects })}>
+<Section title="Effects" defaultOpen={false} changed={differs(e.effects, dflt.effects)} onReset={() => setEdit({ effects: defaultEdits().effects })}>
 
         {slider("Grain", e.effects.grain, 0, 100, 1, (v) => String(v), (v) => setEdit({ effects: { ...e.effects, grain: v } }))}
-        {slider("Grain size", e.effects.grainSize, 0, 100, 1, (v) => String(v), (v) => setEdit({ effects: { ...e.effects, grainSize: v } }))}
-        {slider("Grain roughness", e.effects.grainRoughness, 0, 100, 1, (v) => String(v), (v) => setEdit({ effects: { ...e.effects, grainRoughness: v } }))}
+        {slider("Grain size", e.effects.grainSize, 0, 100, 1, (v) => String(v), (v) => setEdit({ effects: { ...e.effects, grainSize: v } }), 25)}
+        {slider("Grain roughness", e.effects.grainRoughness, 0, 100, 1, (v) => String(v), (v) => setEdit({ effects: { ...e.effects, grainRoughness: v } }), 50)}
         {slider("Vignette", e.effects.vignette, -100, 100, 1, signed, (v) => setEdit({ effects: { ...e.effects, vignette: v } }))}
-        {slider("Vignette midpoint", e.effects.vignetteMidpoint, 0, 100, 1, (v) => String(v), (v) => setEdit({ effects: { ...e.effects, vignetteMidpoint: v } }))}
-        {slider("Vignette feather", e.effects.vignetteFeather, 0, 100, 1, (v) => String(v), (v) => setEdit({ effects: { ...e.effects, vignetteFeather: v } }))}
+        {slider("Vignette midpoint", e.effects.vignetteMidpoint, 0, 100, 1, (v) => String(v), (v) => setEdit({ effects: { ...e.effects, vignetteMidpoint: v } }), 50)}
+        {slider("Vignette feather", e.effects.vignetteFeather, 0, 100, 1, (v) => String(v), (v) => setEdit({ effects: { ...e.effects, vignetteFeather: v } }), 50)}
 
 </Section>
-<Section title="Calibration" defaultOpen={false} onReset={() => setEdit({ calibration: defaultEdits().calibration })}>
+<Section title="Calibration" defaultOpen={false} changed={differs(e.calibration, dflt.calibration)} onReset={() => setEdit({ calibration: defaultEdits().calibration })}>
 
         {slider("Shadow tint", e.calibration.shadowTint, -100, 100, 1, signed, (v) => setEdit({ calibration: { ...e.calibration, shadowTint: v } }))}
         {slider("Red primary hue", e.calibration.redHue, -100, 100, 1, signed, (v) => setEdit({ calibration: { ...e.calibration, redHue: v } }))}
@@ -3042,15 +3236,19 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         {slider("Blue primary sat", e.calibration.blueSat, -100, 100, 1, signed, (v) => setEdit({ calibration: { ...e.calibration, blueSat: v } }))}
 
 </Section>
-<Section title="Masking" defaultOpen={false} onReset={() => setEdit({ masks: [] })}>
+<Section title="Masking" defaultOpen={false} changed={e.masks.length > 0} onReset={() => setEdit({ masks: [] })}>
+        <p className="hint-text" style={{ marginTop: 0 }}>Smart masks</p>
+        <div className="chip-row" style={{ marginBottom: 12 }}>
+          <button className="aspect-btn" onClick={() => addMask("subject")}><I d={icon.sparkle} size={13} /> Subject</button>
+          <button className="aspect-btn" onClick={() => addMask("sky")}><I d={icon.sparkle} size={13} /> Sky</button>
+          <button className="aspect-btn" onClick={() => addMask("background")}><I d={icon.sparkle} size={13} /> Background</button>
+          <button className="aspect-btn" onClick={() => addMask("people")}><I d={icon.sparkle} size={13} /> People</button>
+        </div>
+        <p className="hint-text">Manual masks</p>
         <div className="chip-row" style={{ marginBottom: 12 }}>
           <button className="aspect-btn" onClick={() => addMask("brush")}><I d={icon.plus} size={13} /> Brush</button>
           <button className="aspect-btn" onClick={() => addMask("radial")}><I d={icon.plus} size={13} /> Radial</button>
           <button className="aspect-btn" onClick={() => addMask("linear")}><I d={icon.plus} size={13} /> Linear</button>
-          <button className="aspect-btn" onClick={() => addMask("subject")}><I d={icon.plus} size={13} /> Subject</button>
-          <button className="aspect-btn" onClick={() => addMask("sky")}><I d={icon.plus} size={13} /> Sky</button>
-          <button className="aspect-btn" onClick={() => addMask("background")}><I d={icon.plus} size={13} /> Background</button>
-          <button className="aspect-btn" onClick={() => addMask("people")}><I d={icon.plus} size={13} /> People</button>
         </div>
         {e.masks.length > 0 && (
           <div className="chip-row" style={{ marginBottom: 12 }}>
@@ -3112,7 +3310,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           </div>
         )}
 </Section>
-<Section title="Healing and Clone" defaultOpen={false} onReset={() => setEdit({ heals: [], redeye: [] })}>
+<Section title="Healing and Clone" defaultOpen={false} changed={e.heals.length > 0 || e.redeye.length > 0} onReset={() => setEdit({ heals: [], redeye: [] })}>
         {e.heals.length === 0
           ? <p className="hint-text">No spots removed yet.</p>
           : (<>
@@ -3144,16 +3342,16 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             )}
           </>)}
 </Section>
-<Section title="Crop and Straighten" defaultOpen={false} onReset={() => setEdit({ aspect: 'original', zoom: 1, focalX: 50, focalY: 50, cropRect: null, straighten: 0 })}>
+<Section title="Crop and Straighten" defaultOpen={false} changed={e.aspect !== "original" || e.zoom !== 1 || e.focalX !== 50 || e.focalY !== 50 || Boolean(e.cropRect) || e.straighten !== 0} onReset={() => setEdit({ aspect: 'original', zoom: 1, focalX: 50, focalY: 50, cropRect: null, straighten: 0 })}>
 <div className="chip-row" style={{ marginBottom: 14 }}>
           {(["free", "original", "1:1", "4:5", "3:2", "16:9"] as Aspect[]).map((a) => (
             <button key={a} className={`aspect-btn ${e.aspect === a ? "on" : ""}`} onClick={() => setEdit({ aspect: a })}>
               {a === "original" ? "Original shape" : a === "free" ? "Free (drag handles)" : a}</button>
           ))}
         </div>
-        {slider("Crop zoom", e.zoom, 1, 3, 0.01, (v) => v.toFixed(2) + "×", (v) => setEdit({ zoom: v }))}
-        {slider("Focal across", e.focalX, 0, 100, 1, (v) => v + "%", (v) => setEdit({ focalX: v }))}
-        {slider("Focal down", e.focalY, 0, 100, 1, (v) => v + "%", (v) => setEdit({ focalY: v }))}
+        {slider("Crop zoom", e.zoom, 1, 3, 0.01, (v) => v.toFixed(2) + "x", (v) => setEdit({ zoom: v }), 1)}
+        {slider("Focal across", e.focalX, 0, 100, 1, (v) => v + "%", (v) => setEdit({ focalX: v }), 50)}
+        {slider("Focal down", e.focalY, 0, 100, 1, (v) => v + "%", (v) => setEdit({ focalY: v }), 50)}
         {slider("Straighten", e.straighten, -45, 45, 0.1, (v) => v.toFixed(1) + "°", (v) => setEdit({ straighten: v }))}
         <div className="chip-row">
           <button className="aspect-btn" onClick={() => setTool("crop")}><I d={icon.crop} size={14} /> Crop overlay and handles</button>
@@ -3162,7 +3360,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         </div>
 
 </Section>
-<Section title="Presets" defaultOpen={false} onReset={() => { /* presets are a library, not a per-photo reset */ }}>
+<Section title="Presets" defaultOpen={false}>
         <div className="row wrap">
           <input className="text-input grow" value={presetName} onChange={(ev) => setPresetName(ev.target.value)}
             placeholder="Preset name, e.g. Warm coast" aria-label="Preset name" />
@@ -3188,7 +3386,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             onChange={(ev) => { if (ev.target.files?.[0]) importFile(ev.target.files[0]); ev.target.value = ""; }} />
         </div>
 </Section>
-<Section title="Rating and Flag" defaultOpen={false} onReset={() => onPatch({ rating: 0, flag: 'none' })}>
+<Section title="Rating and Flag" defaultOpen={false} changed={photo.rating !== 0 || photo.flag !== "none"} onReset={() => onPatch({ rating: 0, flag: 'none' })}>
 <div className="flag-row">
           <span className="big-stars">{[1, 2, 3, 4, 5].map((n) => (
             <button key={n} className={photo.rating >= n ? "filled" : ""} aria-label={`${n} star${n === 1 ? "" : "s"}`}
@@ -3201,13 +3399,13 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             onClick={() => onPatch({ flag: photo.flag === "reject" ? "none" : "reject" })}><I d={icon.x} size={15} /> Reject</button>
         </div>
 </Section>
-<Section title="Name and Caption" defaultOpen={false} onReset={() => onPatch({ caption: '' })}>
+<Section title="Name and Caption" defaultOpen={false} changed={Boolean(photo.caption)} onReset={() => onPatch({ caption: '' })}>
 <div className="field"><label htmlFor="pname">Name</label>
           <input id="pname" value={photo.name} onChange={(ev) => onPatch({ name: ev.target.value })} /></div>
         <div className="field"><label htmlFor="pcap">Caption (used when publishing)</label>
           <input id="pcap" value={photo.caption} onChange={(ev) => onPatch({ caption: ev.target.value })} placeholder="A short caption" /></div>
 </Section>
-<Section title="Collections" defaultOpen={false} onReset={() => onPatch({ memberships: [] })}>
+<Section title="Collections" defaultOpen={false} changed={photo.memberships.length > 0} onReset={() => onPatch({ memberships: [] })}>
 {collections.length === 0
           ? <p style={{ color: "var(--muted)", fontSize: 13.5, lineHeight: 1.55, margin: 0 }}>No collections yet. Make one in the list, then tick it here — or drag this photo onto it.</p>
           : collections.map((c) => {
@@ -3226,7 +3424,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             })}
         {photo.memberships.length === 0 && <p style={{ color: "var(--muted)", fontSize: 13, margin: "4px 2px 0" }}>Currently in your Unassigned pool.</p>}
 </Section>
-<Section title="Use This Photo" defaultOpen={true} onReset={() => { onPatch({ edits: defaultEdits() }); say('All edits reset.'); }}>
+<Section title="Use This Photo" defaultOpen={true}>
 <div className="action-grid">
           <button className="btn" onClick={onExport}><I d={icon.download} size={15} /> Export edited JPEG</button>
           <button className="btn ghost" onClick={onCopy}><I d={icon.copy} size={15} /> Copy</button>

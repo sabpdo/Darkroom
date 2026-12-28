@@ -3,10 +3,10 @@ import "./globals.css";
 import { Inter } from "next/font/google";
 const inter = Inter({ subsets: ["latin"], variable: "--font-inter", display: "swap" });
 export const metadata: Metadata = {
-  title: "Lightroom",
-  description: "Private photo library.",
+  title: "Darkroom",
+  description: "Your private darkroom: cull, edit and deliver photos.",
   robots: { index: false, follow: false },
-  appleWebApp: { capable: true, title: "Lightroom", statusBarStyle: "black-translucent" },
+  appleWebApp: { capable: true, title: "Darkroom", statusBarStyle: "black-translucent" },
 };
 export const viewport: Viewport = {
   width: "device-width",

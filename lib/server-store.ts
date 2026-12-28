@@ -1,10 +1,13 @@
 import { neon } from "@neondatabase/serverless";
 import { normalizeLibrary, type Library } from "./types";
 
-// Same Neon database as sabrina-photography (DATABASE_URL / POSTGRES_URL).
-// Lightroom state lives in its own table so the portfolio tables stay untouched
-// until Sabrina explicitly publishes a photo.
+// Lightroom's own Neon database (DATABASE_URL / POSTGRES_URL). Lightroom
+// state lives in its own table there.
+// The photography portfolio lives in a DIFFERENT Neon database, reached only
+// for publishing via PORTFOLIO_DATABASE_URL. (Pointing publish at
+// DATABASE_URL fails: the portfolio tables do not exist in this database.)
 export const dbUrl = () => process.env.DATABASE_URL || process.env.POSTGRES_URL || "";
+export const portfolioDbUrl = () => (process.env.PORTFOLIO_DATABASE_URL || "").trim();
 // Vercel Blob connections now default to OIDC: connecting a store sets
 // BLOB_STORE_ID (plus a runtime VERCEL_OIDC_TOKEN) instead of a static
 // BLOB_READ_WRITE_TOKEN. Either credential shape counts as connected.
@@ -23,6 +26,16 @@ export function sql() {
     })().catch((e) => { ready = null; throw e; });
   }
   return ready;
+}
+
+let portfolioReady: Promise<any> | null = null;
+export function portfolioSql() {
+  if (!portfolioDbUrl()) return Promise.resolve(null);
+  if (!portfolioReady) {
+    portfolioReady = Promise.resolve(neon(portfolioDbUrl()))
+      .catch((e) => { portfolioReady = null; throw e; });
+  }
+  return portfolioReady;
 }
 
 export async function getLibrary(): Promise<Library | null> {
