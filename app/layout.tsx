@@ -3,8 +3,8 @@ import "./globals.css";
 import { Inter } from "next/font/google";
 const inter = Inter({ subsets: ["latin"], variable: "--font-inter", display: "swap" });
 export const metadata: Metadata = {
-  title: "Sabrina — Lightroom",
-  description: "A private photo library for Sabrina Do.",
+  title: "Lightroom",
+  description: "Private photo library.",
   robots: { index: false, follow: false },
   appleWebApp: { capable: true, title: "Lightroom", statusBarStyle: "black-translucent" },
 };

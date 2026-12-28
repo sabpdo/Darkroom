@@ -2,9 +2,9 @@ import type { MetadataRoute } from "next";
 
 export default function manifest(): MetadataRoute.Manifest {
   return {
-    name: "Sabrina — Lightroom",
+    name: "Lightroom",
     short_name: "Lightroom",
-    description: "A private photo library for Sabrina Do.",
+    description: "Private photo library.",
     start_url: "/",
     display: "standalone",
     background_color: "#181818",

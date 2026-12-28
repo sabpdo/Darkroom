@@ -198,7 +198,7 @@ function rawPlaceholder(name: string): string {
   x.font = "30px sans-serif"; x.fillStyle = "#A99F8D";
   x.fillText(name.slice(0, 42), 600, 470);
   x.font = "24px sans-serif";
-  x.fillText("Embedded preview not readable in this browser.", 600, 530);
+  x.fillText("No preview", 600, 530);
   x.fillText("Export a JPEG from your camera app to edit it here.", 600, 570);
   return c.toDataURL("image/jpeg", 0.9);
 }
@@ -730,7 +730,7 @@ export default function Page() {
     const name = newName.trim(); if (!name) return;
     const c: Collection = { id: uid(), name, sort: Math.max(0, ...collections.map((x) => x.sort)) + 10 };
     setLib((l) => ({ ...l, collections: [...l.collections, c] }));
-    setNewName(""); setView(c.id); say(`Collection “${name}” created. Drag photos onto it, or add them from a photo.`);
+    setNewName(""); setView(c.id); say(`Collection “${name}” created.`);
   };
   const deleteCollection = (id: string) => {
     setLib((l) => ({ ...l,
@@ -802,7 +802,7 @@ export default function Page() {
           else { src = rawPlaceholder(file.name); rawNotes++; }
           if (!rawInfo) rawInfo = { format: (file.name.split(".").pop() || "RAW").toUpperCase(),
             preview: rawPreview,
-            note: rawPreview ? "Editing the embedded JPEG preview; the RAW data is not developed here."
+            note: rawPreview ? "Embedded preview."
               : "No embedded JPEG preview found, so there is nothing to edit here yet." };
         } else if (mode === "cloud") {
           const up = await shrinkForUpload(file);
@@ -841,7 +841,7 @@ export default function Page() {
       setLib((l) => ({ ...l, photos: [...l.photos, ...added] }));
       setActiveId(added[0].id);
       say(rawNotes
-        ? `Imported ${added.length}. ${rawNotes} RAW file${rawNotes === 1 ? "" : "s"} had no readable embedded preview in this browser, so a labelled placeholder stands in — the RAW file itself was not developed.`
+        ? `Imported ${added.length}. ${rawNotes} RAW file${rawNotes === 1 ? "" : "s"} had no preview.`
         : activeCollection ? `Added to ${activeCollection.name}.` : "Added to your Unassigned pool.");
     }
     setBusy(""); setImportProgress(null);
@@ -855,7 +855,7 @@ export default function Page() {
       const handle = await picker();
       watchHandle.current = handle; watchSeen.current = new Set();
       setWatchName(handle.name);
-      say(`Watching “${handle.name}”. New photos dropped there import automatically while this page stays open.`);
+      say(`Watching “${handle.name}”.`);
     } catch { /* user cancelled */ }
   };
   useEffect(() => {
@@ -945,7 +945,7 @@ export default function Page() {
       } catch { /* keep going with the rest */ }
     }
     setBusy("");
-    say(`Exported ${done} of ${set.length} photos (${expColor}${expColor !== "sRGB" ? " matrix approximation, no ICC tag" : ""}${expUpscale > 1 ? `, ${expUpscale}× upscale (interpolated, not AI detail)` : ""}).`);
+    say(`Exported ${done} of ${set.length} photos.`);
   };
 
   const toggleSelect = (id: string) =>
@@ -959,7 +959,7 @@ export default function Page() {
   const savePreset = (name: string, edits: Edits) => {
     const preset: Preset = { id: uid(), name: name.trim() || "Untitled preset", createdAt: Date.now(), settings: presetFromEdits(edits) };
     setLib((l) => ({ ...l, presets: [...l.presets, preset] }));
-    say(`Preset “${preset.name}” saved. It keeps light, colour, crop, lens and grading settings; masks and healing stay with their photo.`);
+    say(`Preset “${preset.name}” saved.`);
   };
   const deletePreset = (id: string) => setLib((l) => ({ ...l, presets: l.presets.filter((x) => x.id !== id) }));
   const importPresets = (raw: any) => {
@@ -997,7 +997,7 @@ export default function Page() {
       } catch { /* skip unreadable */ }
     }
     setBusy("");
-    say(`Smart previews built for ${done} photo${done === 1 ? "" : "s"} (small 512px copies stored with the catalog, so the grid still shows offline).`);
+    say(`Smart previews built for ${done} photo${done === 1 ? "" : "s"}.`);
   };
   const exportCatalog = async () => {
     const serialized = await auditCall(["serializeCatalog"], lib);
@@ -1190,12 +1190,11 @@ export default function Page() {
       const mask: Mask = { ...newMask(kind, uid(), e.masks.length + 1),
         exposure: kind === "background" ? -18 : 22 };
       patchPhoto(photo.id, { edits: { ...e, masks: [...e.masks, mask] } });
-      say(`${label} mask added. It is a colour/position approximation, not AI segmentation — tune its threshold and sliders in Masking.`);
+      say(`${label} mask added.`);
     };
     return (
       <>
         <Section title="Enhance" defaultOpen={false}>
-          <p className="hint-text" style={{ marginTop: 0 }}>Approximations, not AI models: denoise blur-blends, sharpen overlays, upscale interpolates at export (no invented detail).</p>
           <Range label="Denoise" value={enh.denoise} min={0} max={100} fmt={(v) => String(v)}
             onChange={(v) => setEnh({ denoise: v })} />
           <Range label="Sharpen" value={enh.enhanceSharpen} min={0} max={100} fmt={(v) => String(v)}
@@ -1212,20 +1211,18 @@ export default function Page() {
             onClick={() => setEnh({ contentAware: !enh.contentAware })}>
             <span className="box">{enh.contentAware && <I d={icon.check} size={13} />}</span>
             Content-aware heal
-            <span className="hint">{enh.contentAware ? "Heal spots inpaint from surroundings" : "Off"}</span>
+            <span className="hint">{enh.contentAware ? "On" : "Off"}</span>
           </button>
           {enh.contentAware && <Range label="Fill strength" value={enh.contentAwareStrength} min={0} max={100}
             fmt={(v) => String(v)} onChange={(v) => setEnh({ contentAwareStrength: v })} />}
-          <p className="hint-text">Or pick Content-aware in the Heal tool and tap a spot. The fill is inpainted from the ring of pixels around it — an approximation, not generative fill.</p>
         </Section>
-        <Section title="AI Masks (approx.)" defaultOpen={false}>
+        <Section title="AI Masks" defaultOpen={false}>
           <div className="chip-row">
             {([["subject", "Subject"], ["sky", "Sky"], ["background", "Background"], ["people", "People"]] as const).map(([kind, label]) => (
               <button key={kind} className="aspect-btn" onClick={() => aiMask(kind, label)}>
                 <I d={icon.sparkle} size={13} /> {label}</button>
             ))}
           </div>
-          <p className="hint-text" style={{ marginTop: 10 }}>Colour, brightness and position heuristics (sky = blue + bright + high in frame; subject = centre-weighted; people = placed zones + skin-tone hues). No machine-learning model — refine threshold, position and feather in Masking below.</p>
         </Section>
         <Section title="Profiles" defaultOpen={false}>
           <div className="field"><label>Lens profile</label>
@@ -1264,34 +1261,33 @@ export default function Page() {
               <option value="">Apply calibration preset…</option>
               {CALIBRATION_PRESETS.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
             </select></div>
-          <p className="hint-text">Generic starting points that set the manual sliders — not measured per-lens or per-camera profiles.</p>
         </Section>
       </>
     );
   };
 
   /* ---------- login / setup screens ---------- */
-  if (phase === "loading") return <div className="login-wrap"><div className="login-card"><div className="login-mark"><LogoMark size={52} /></div><h1>Photo Editor</h1><p>Opening your private library…</p></div></div>;
+  if (phase === "loading") return <div className="login-wrap"><div className="login-card"><div className="login-mark"><LogoMark size={52} /></div><h1>Lightroom</h1><p>Opening…</p></div></div>;
   if (phase === "setup") return (
     <div className="login-wrap"><div className="login-card">
-      <div className="login-mark"><LogoMark size={52} /></div><h1>Photo Editor</h1>
-      <p>Your private photo library.</p>
+      <div className="login-mark"><LogoMark size={52} /></div><h1>Lightroom</h1>
+      <p>Private photo library.</p>
       <div className="login-theme">{themeToggle}</div>
-      <div className="setup-note">This library is not set up yet, so it stays locked. Add your password in your site settings, then redeploy — after that, this page will ask for that password.</div>
+      <div className="setup-note">Not set up yet. Add a password in site settings, then redeploy.</div>
     </div></div>
   );
   if (phase === "locked") return (
     <div className="login-wrap"><form className="login-card" onSubmit={login}>
-      <div className="login-mark"><LogoMark size={52} /></div><h1>Photo Editor</h1>
-      <p>Your private photo library. Nothing here is public until you publish it.</p>
+      <div className="login-mark"><LogoMark size={52} /></div><h1>Lightroom</h1>
+      <p>Private photo library.</p>
       <div className="login-theme">{themeToggle}</div>
-      {localPreview && <div className="setup-note">Local preview: no password is set on this computer yet, so you can open the library to try it. The live site stays locked until a password is added.</div>}
+      {localPreview && <div className="setup-note">Local preview — no password set on this computer.</div>}
       {loginError && <div className="error-note" role="alert">{loginError}</div>}
       {!localPreview && (
         <div className="field"><label htmlFor="pw">Password</label>
-          <input id="pw" type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Your private password" autoFocus /></div>
+          <input id="pw" type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" autoFocus /></div>
       )}
-      <button className="btn block" type="submit"><I d={icon.lock} /> {localPreview ? "Open local preview" : "Open my library"}</button>
+      <button className="btn block" type="submit"><I d={icon.lock} /> {localPreview ? "Open local preview" : "Open library"}</button>
     </form></div>
   );
 
@@ -1419,7 +1415,7 @@ export default function Page() {
             </button>
           ))}
         {mode === "device" && <p className="side-note" style={{ marginTop: 14 }}>
-          Photos live only in this browser right now. Once private storage is connected, they sync to your library instead.</p>}
+          On this device only.</p>}
       </>
     );
     if (module === "map") {
@@ -1431,7 +1427,6 @@ export default function Page() {
             <span className="grow">With GPS</span><span className="count">{withGps}</span></div>
           <div className="side-item" style={{ cursor: "default" }}><I d={icon.image} size={15} />
             <span className="grow">No location yet</span><span className="count">{lib.photos.length - withGps}</span></div>
-          <p className="side-note">A coordinate plot, not a street map — no map tiles are loaded, so nothing about your locations leaves this page. Set GPS manually on the right, or import photos whose EXIF carries it.</p>
           {collectionsBlock(false)}
         </>
       );
@@ -1452,7 +1447,6 @@ export default function Page() {
         ))}
         <button className={`side-item ${bookCaptions ? "active" : ""}`} onClick={() => setBookCaptions(!bookCaptions)}>
           <I d={icon.comment} size={15} /><span className="grow">Captions {bookCaptions ? "on" : "off"}</span></button>
-        <p className="side-note">Pages use {selectedIds.length ? `the ${selectedIds.length} selected photos` : "the photos shown in the filmstrip"}, in filmstrip order.</p>
         {collectionsBlock(false)}
       </>
     );
@@ -1467,7 +1461,6 @@ export default function Page() {
           <span className="grow">{showPlaying ? "Pause" : "Play"} slideshow</span></button>
         <button className="side-item" onClick={() => stageRef.current?.requestFullscreen?.().catch(() => say("Fullscreen was blocked by the browser."))}>
           <I d={icon.expand} size={15} /><span className="grow">Fullscreen</span></button>
-        <p className="side-note">Source: {selectedIds.length ? `${selectedIds.length} selected photos` : `${visible.length} photos shown`}. Arrow keys move, space plays/pauses.</p>
         {collectionsBlock(false)}
       </>
     );
@@ -1595,10 +1588,8 @@ export default function Page() {
                 ))}
               </div>) : null;
           })()}
-          <p className="hint-text" style={{ marginTop: 8 }}>Keywords are searchable from the filter bar{targets.length > 1 ? ` and apply to all ${targets.length} selected` : ""}.</p>
         </Section>
         <Section title="Faces (manual)" defaultOpen={false}>
-          <p className="hint-text" style={{ marginTop: 0 }}>Name the people in this photo by hand — there is no automatic face recognition here.</p>
           {facesOf(photo).map((f: any) => (
             <div key={f.id} className="preset-row">
               <I d={icon.face} size={15} /><span className="grow">{f.name}</span>
@@ -1635,9 +1626,8 @@ export default function Page() {
           {metaRow("Virtual copy of", px(photo).virtualCopyOf
             ? (lib.photos.find((p) => p.id === px(photo).virtualCopyOf)?.name || "another photo") : undefined)}
           {metaRow("Smart preview", px(photo).smartPreview ? "Built (offline-ready)" : "Not built")}
-          {metaRow("RAW", px(photo).raw ? `${px(photo).raw.format} — ${px(photo).raw.preview ? "embedded preview" : "no preview found"}` : undefined)}
-          {!exif.make && !exif.dateTime && <p className="hint-text" style={{ marginTop: 8 }}>
-            No EXIF found in this file (screenshots and exports often strip it). Keywords, caption and manual GPS still work.</p>}
+          {metaRow("RAW", px(photo).raw ? px(photo).raw.format : undefined)}
+          {!exif.make && !exif.dateTime && <p className="hint-text" style={{ marginTop: 8 }}>No EXIF in this file.</p>}
           <div className="chip-row" style={{ marginTop: 10 }}>
             <button className="aspect-btn" onClick={() => makeSmartPreviews([photo])}>
               <I d={icon.sparkle} size={13} /> Smart preview</button>
@@ -1677,7 +1667,7 @@ export default function Page() {
   const addFace = (photo: Photo) => {
     const name = faceText.trim(); if (!name) return;
     patchPhoto(photo.id, { faceTags: [...facesOf(photo), { id: uid(), name, x: 50, y: 40, r: 8 }] });
-    setFaceText(""); say(`${name} tagged in this photo (manual tag, searchable).`);
+    setFaceText(""); say(`${name} tagged.`);
   };
   const addComment = (photo: Photo) => {
     const text = commentText.trim(); if (!text) return;
@@ -1826,13 +1816,12 @@ export default function Page() {
     <main className="main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 24 }}>
       <div className="main-head"><h2>{viewTitle}</h2>
         <span className="sub">{folderFilter ? `Folder: ${folderFilter} · ` : ""}{visible.length} photo{visible.length === 1 ? "" : "s"}
-          {view === "pool" ? " · your private pool, not in any collection yet" : ""}
-          {" "}· click to select, double-click to develop</span></div>
+          </span></div>
       <div className={`dropzone ${fileOver ? "over" : ""}`}
         onDragOver={(e) => { e.preventDefault(); setFileOver(true); }}
         onDragLeave={() => setFileOver(false)}
         onDrop={(e) => { e.preventDefault(); setFileOver(false); if (e.dataTransfer.files.length) addFiles(e.dataTransfer.files); }}>
-        <strong>Drop photos or RAW files here</strong> or use Import. {activeCollection ? `They will land in ${activeCollection.name}.` : "They land in Unassigned until you sort them."}
+        <strong>Drop photos here</strong> or use Import.{activeCollection ? ` They land in ${activeCollection.name}.` : ""}
       </div>
       {activeCollection && (
         <CollectionCoverPanel collection={activeCollection}
@@ -1848,8 +1837,8 @@ export default function Page() {
           <I d={icon.image} size={34} />
           <h3>{lib.photos.length === 0 ? "Your private pool is empty" : "Nothing here yet"}</h3>
           <p>{lib.photos.length === 0
-            ? "Import photos and they stay private here — rate them, flag picks, gather collections, and edit without touching the originals. Publish only what you choose."
-            : activeCollection ? "Drag photos onto this collection in the list, or open a photo and tick this collection."
+            ? "Import photos to get started."
+            : activeCollection ? "Drag photos onto this collection, or add them from a photo."
             : "Try a different search or filter, or import more photos."}</p>
           <div className="row">
             <button className="btn" onClick={() => fileRef.current?.click()}><I d={icon.upload} size={15} /> Import photos</button>
@@ -1942,8 +1931,7 @@ export default function Page() {
                 <title>{p.name} — {g.lat.toFixed(4)}, {g.lon.toFixed(4)}</title>
               </g> ); })}
           </svg>
-          {located.length === 0 && <p className="hint-text" style={{ margin: "8px 4px 2px" }}>
-            No GPS in the photos shown. Import camera files with location EXIF, or set coordinates manually for the active photo on the right.</p>}
+          {located.length === 0 && <p className="hint-text" style={{ margin: "8px 4px 2px" }}>No GPS in the photos shown.</p>}
         </div>
         <div className="side-label"><span>Located photos</span></div>
         {located.map((p) => { const g = gpsOf(p)!; return (
@@ -1993,8 +1981,7 @@ export default function Page() {
                 </figure>
               ))}
             </div>
-            <div className="hint-text" style={{ textAlign: "center", marginTop: 6 }}>Page {pi + 1}</div>
-          </div>
+                      </div>
         ))}
       </div>
     );
@@ -2023,7 +2010,7 @@ export default function Page() {
     return (
       <main className="main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 24 }}>
         <div className="main-head"><h2>Slideshow</h2>
-          <span className="sub">{set.length ? `${idx + 1} of ${set.length}` : "No photos"} · {showInterval}s interval</span></div>
+          <span className="sub">{set.length ? `${set.length} photos` : "No photos"} · {showInterval}s interval</span></div>
         <div ref={stageRef} style={{ background: "#0E0E0E", border: "1px solid var(--line)", borderRadius: 16,
           minHeight: "min(62dvh, 640px)", display: "flex", flexDirection: "column", alignItems: "center",
           justifyContent: "center", padding: 18, position: "relative" }}>
@@ -2119,7 +2106,6 @@ export default function Page() {
             {" "}{Math.ceil(workingSet.length / bookPerPage) + (workingSet.length ? 1 : 0)} pages total.</p>
           <button className="btn block" onClick={exportBookPdf} disabled={Boolean(busy) || !workingSet.length}>
             <I d={icon.download} size={15} /> {busy || "Export book PDF"}</button>
-          <p className="hint-text" style={{ marginTop: 10 }}>The PDF carries your edits and captions, ready to send to a printer or share as a file.</p>
         </Section>
         {activePhoto && <Section title="Active Photo Caption" defaultOpen={true}>
           <div className="field"><label>{activePhoto.name}</label>
@@ -2174,7 +2160,6 @@ export default function Page() {
             <button className="btn ghost" onClick={() => exportPrintPdf(false)} disabled={Boolean(busy) || !workingSet.length}>
               <I d={icon.download} size={15} /> PDF</button>
           </div>
-          <p className="hint-text" style={{ marginTop: 10 }}>Print opens a print-ready PDF; your printer dialog handles paper tray, quality and colour management.</p>
         </Section>
       </>
     );
@@ -2200,7 +2185,7 @@ export default function Page() {
       {/* module bar: identity plate left, modules right (Classic arrangement) */}
       {!layout.barsHide && (<header className="topbar lr-topbar" style={{ flex: "none", padding: "6px 14px" }}>
         <div className="brand"><div className="brand-mark"><LogoMark size={34} /></div>
-          <div><h1 style={{ fontSize: 13 }}>Sabrina</h1></div></div>
+          <div><h1 style={{ fontSize: 13 }}>Lightroom</h1></div></div>
         {isMobile && <>
           <button className="icon-btn top-icon" aria-label="Panels" onClick={() => { setLeftOpen(!leftOpen); setRightOpen(false); }}>
             <I d={icon.panel} size={16} /><span className="btn-label">Panels</span></button>
@@ -2475,7 +2460,7 @@ export default function Page() {
               <button className="mini-btn" aria-label="Close export" onClick={() => setExportOpen(false)}>
                 <I d={icon.x} size={17} /></button>
             </div>
-            <p className="hint-text">{selectedIds.length ? "Selected photos" : "Photos shown in the filmstrip"}, downloaded one at a time with edits baked in. Originals stay untouched.</p>
+            <p className="hint-text">{selectedIds.length ? "Selected photos" : "Photos shown in the filmstrip"}.</p>
             <div className="field"><label>File naming template</label>
               <input value={expTemplate} onChange={(e) => setExpTemplate(e.target.value)}
                 placeholder="{name}-{seq}" />
@@ -2487,12 +2472,12 @@ export default function Page() {
               <select value={expColor} onChange={(e) => setExpColor(e.target.value)}>
                 <option>sRGB</option><option>Display P3</option><option>Adobe RGB (1998)</option>
               </select>
-              <p className="hint-text" style={{ marginTop: 6 }}>Display P3 / Adobe RGB use a matrix approximation on sRGB values; the JPEG is not tagged with a real ICC profile, so other apps may still show it as sRGB.</p></div>
+</div>
             <div className="field"><label>Upscale</label>
               <div className="chip-row">
                 {[1, 2, 4].map((f) => (
                   <button key={f} className={`aspect-btn ${expUpscale === f ? "on" : ""}`}
-                    onClick={() => setExpUpscale(f)}>{f}×{f > 1 ? " (interpolated)" : ""}</button>
+                    onClick={() => setExpUpscale(f)}>{f}×</button>
                 ))}
               </div></div>
             <div className="field"><label>Format</label>
@@ -2883,29 +2868,29 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           </div>
         )}
         <p className="preview-hint">
-          {tool === "crop" ? "Drag the crop frame or its corner handles. Choose an aspect ratio, straighten, flip or rotate in the Crop section."
-            : tool === "redeye" ? "Tap each red pupil to remove the red flash reflection."
-            : tool === "compare" ? "Drag across the photo (or use the slider) to compare the original with your edit."
-            : tool === "brush" ? "Paint where the active brush mask should apply. Its sliders below change only that area."
+          {tool === "crop" ? "Drag the crop frame or its corners."
+            : tool === "redeye" ? "Tap each red pupil."
+            : tool === "compare" ? "Drag across the photo to compare."
+            : tool === "brush" ? "Paint where the mask should apply."
             : tool === "heal" ? healMode === "content"
-              ? "Tap a spot and it is inpainted from the pixels around it (approximation, not generative fill)."
-              : `Tap a spot to ${healMode === "heal" ? "heal" : "clone over"} it. Drag to move the spot; adjust its source below.`
-            : "Tap or drag on the photo to set the focal point. Every edit is non-destructive and saved with the photo; the original never changes."}
+              ? "Tap a spot to fill it."
+              : `Tap a spot to ${healMode === "heal" ? "heal" : "clone over"} it.`
+            : "Tap or drag to set the focal point."}
         </p>
         {tool === "compare" && slider("Compare", comparePos, 0, 100, 1, (v) => v + "%", setComparePos)}
         {tool === "brush" && slider("Brush size", brushSize, 1, 25, 0.5, (v) => v + "%", setBrushSize)}
         {tool === "heal" && (
           <>
             <div className="chip-row" style={{ margin: "10px 0" }}>
-              <button className={`aspect-btn ${healMode === "heal" ? "on" : ""}`} onClick={() => setHealMode("heal")}>Heal (soft blend)</button>
-              <button className={`aspect-btn ${healMode === "clone" ? "on" : ""}`} onClick={() => setHealMode("clone")}>Clone (exact copy)</button>
-              <button className={`aspect-btn ${healMode === "content" ? "on" : ""}`} onClick={() => setHealMode("content")}>Content-aware (approx.)</button>
+              <button className={`aspect-btn ${healMode === "heal" ? "on" : ""}`} onClick={() => setHealMode("heal")}>Heal</button>
+              <button className={`aspect-btn ${healMode === "clone" ? "on" : ""}`} onClick={() => setHealMode("clone")}>Clone</button>
+              <button className={`aspect-btn ${healMode === "content" ? "on" : ""}`} onClick={() => setHealMode("content")}>Content-aware</button>
             </div>
             {slider("Spot size", healSize, 1, 15, 0.5, (v) => v + "%", setHealSize)}
           </>
         )}
         <div className="chip-row reset-row" style={{ marginTop: 10 }}>
-          <button className="aspect-btn" onClick={() => { onPatch({ edits: defaultEdits() }); setActiveMaskId(null); setActiveHealId(null); say("All edits reset, including masks, healing, lens and grading."); }}>Reset all edits</button>
+          <button className="aspect-btn" onClick={() => { onPatch({ edits: defaultEdits() }); setActiveMaskId(null); setActiveHealId(null); say("All edits reset."); }}>Reset all edits</button>
         </div>
 
 
@@ -2988,8 +2973,6 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         <ToneCurve curves={e.curves} onChange={(curves) => setEdit({ curves })} />
 </Section>
 <Section title="HSL / Color Grading" defaultOpen={false} onReset={() => setEdit({ grading: defaultEdits().grading })}>
-<p className="hint-text" style={{ marginTop: 0 }}>Tint shadows, midtones and highlights separately.
-          Drag inside a wheel: direction picks the colour, distance from centre sets strength.</p>
         <div className="wheels">
           {(["shadows", "midtones", "highlights"] as const).map((zone) => (
             <ColorWheel key={zone} label={zone[0].toUpperCase() + zone.slice(1)}
@@ -2997,7 +2980,6 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
               onChange={(hue, saturation) => setEdit({ grading: { ...e.grading, [zone]: { hue, saturation } } })} />
           ))}
         </div>
-        <p className="hint-text" style={{ marginBottom: 8 }}>HSL — adjust one colour family at a time:</p>
         <div className="chip-row" style={{ marginBottom: 12 }}>
           {HSL_BANDS.map((band) => (
             <button key={band} className={`aspect-btn ${hslBand === band ? "on" : ""}`} onClick={() => setHslBand(band)}>
@@ -3019,19 +3001,15 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         {slider("Radius", e.detail.radius, 0.5, 3, 0.1, (v) => v.toFixed(1), (v) => setEdit({ detail: { ...e.detail, radius: v } }))}
         {slider("Noise reduction", e.detail.noise, 0, 100, 1, (v) => String(v), (v) => setEdit({ detail: { ...e.detail, noise: v } }))}
         {slider("Colour noise", e.detail.noiseColor, 0, 100, 1, (v) => String(v), (v) => setEdit({ detail: { ...e.detail, noiseColor: v } }))}
-        <p className="hint-text">Sharpening and noise reduction are gentle canvas approximations; heavy settings can soften fine detail.</p>
 
 </Section>
 <Section title="Lens Corrections" defaultOpen={false} onReset={() => setEdit({ lens: defaultEdits().lens })}>
-<p className="hint-text" style={{ marginTop: 0 }}>Manual sliders, not automatic lens profiles: straighten bowed
-          lines, lift or deepen corner shading, and pull red/blue fringes back together.</p>
         {slider("Distortion", e.lens.distortion, -100, 100, 1, signed, (v) => setEdit({ lens: { ...e.lens, distortion: v } }))}
         {slider("Vignette", e.lens.vignette, -100, 100, 1, signed, (v) => setEdit({ lens: { ...e.lens, vignette: v } }))}
         {slider("Chromatic fringe", e.lens.chromatic, -100, 100, 1, signed, (v) => setEdit({ lens: { ...e.lens, chromatic: v } }))}
 </Section>
 <Section title="Transform" defaultOpen={false} onReset={() => setEdit({ transform: defaultEdits().transform, straighten: 0, flipH: false, flipV: false, rotate: 0 })}>
 
-        <p className="hint-text" style={{ marginTop: 0 }}>Perspective correction for leaning buildings and tilted horizons (slice-warp approximation).</p>
         {slider("Vertical", e.transform.vertical, -100, 100, 1, signed, (v) => setEdit({ transform: { ...e.transform, vertical: v } }))}
         {slider("Horizontal", e.transform.horizontal, -100, 100, 1, signed, (v) => setEdit({ transform: { ...e.transform, horizontal: v } }))}
         {slider("Scale", e.transform.scale, 50, 150, 1, (v) => v + "%", (v) => setEdit({ transform: { ...e.transform, scale: v } }))}
@@ -3062,12 +3040,9 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         {slider("Green primary sat", e.calibration.greenSat, -100, 100, 1, signed, (v) => setEdit({ calibration: { ...e.calibration, greenSat: v } }))}
         {slider("Blue primary hue", e.calibration.blueHue, -100, 100, 1, signed, (v) => setEdit({ calibration: { ...e.calibration, blueHue: v } }))}
         {slider("Blue primary sat", e.calibration.blueSat, -100, 100, 1, signed, (v) => setEdit({ calibration: { ...e.calibration, blueSat: v } }))}
-        <p className="hint-text">Calibration here is a channel-gain approximation, not a camera profile.</p>
 
 </Section>
 <Section title="Masking" defaultOpen={false} onReset={() => setEdit({ masks: [] })}>
-<p className="hint-text" style={{ marginTop: 0 }}>Adjust one area without touching the rest: paint a brush mask,
-          or place a radial or linear gradient. Each mask has its own exposure, contrast and saturation.</p>
         <div className="chip-row" style={{ marginBottom: 12 }}>
           <button className="aspect-btn" onClick={() => addMask("brush")}><I d={icon.plus} size={13} /> Brush</button>
           <button className="aspect-btn" onClick={() => addMask("radial")}><I d={icon.plus} size={13} /> Radial</button>
@@ -3101,7 +3076,6 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             {["subject", "sky", "background", "people"].includes(activeMask.type) && (<>
               {slider("Threshold", (activeMask as any).threshold ?? 50, 0, 100, 1, (v) => String(v),
                 (v) => patchMask(activeMask.id, { threshold: v } as any))}
-              <p className="hint-text">Approximation mask: higher threshold = smaller, stricter area. No AI segmentation.</p>
             </>)}
             {activeMask.type === "people" && (<>
               {slider("Zone across", activeMask.cx, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cx: v, zones: [{ x: v, y: activeMask.cy, rx: activeMask.rx, ry: activeMask.ry }] } as any))}
@@ -3111,7 +3085,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             </>)}
             {activeMask.type === "brush" && (
               <div className="row wrap">
-                <span className="hint-text grow">{activeMask.points.length ? `${activeMask.points.length} brush dabs painted.` : "Nothing painted yet — choose Brush mask above the photo and paint."}</span>
+                <span className="hint-text grow">{activeMask.points.length ? `${activeMask.points.length} brush dabs painted.` : "Nothing painted yet."}</span>
                 {activeMask.points.length > 0 && (
                   <button className="mini-link" onClick={() => patchMask(activeMask.id, { points: activeMask.points.slice(0, -12) })}>Undo last strokes</button>
                 )}
@@ -3139,8 +3113,6 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         )}
 </Section>
 <Section title="Healing and Clone" defaultOpen={false} onReset={() => setEdit({ heals: [], redeye: [] })}>
-<p className="hint-text" style={{ marginTop: 0 }}>Remove spots, dust or small distractions. Heal blends a softened
-          copy of nearby texture; clone copies it exactly. Choose Heal / clone above the photo and tap a spot.</p>
         {e.heals.length === 0
           ? <p className="hint-text">No spots removed yet.</p>
           : (<>
@@ -3148,7 +3120,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
               {e.heals.map((h, i) => (
                 <button key={h.id} className={`aspect-btn ${activeHeal?.id === h.id ? "on" : ""}`}
                   onClick={() => { setActiveHealId(h.id); setTool("heal"); }}>
-                  {h.mode === "heal" ? "Heal" : h.mode === "content" ? "Content-aware" : "Clone"} {i + 1}</button>
+                  {h.mode === "heal" ? "Heal" : h.mode === "content" ? "Content-aware" : "Clone"}</button>
               ))}
             </div>
             {activeHeal && (
@@ -3191,15 +3163,13 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
 
 </Section>
 <Section title="Presets" defaultOpen={false} onReset={() => { /* presets are a library, not a per-photo reset */ }}>
-<p className="hint-text" style={{ marginTop: 0 }}>Presets save light, colour, crop, lens and grading settings
-          {mode === "cloud" ? " in your library, so they sync" : " on this device"}. Masks and healing stay with their photo.</p>
         <div className="row wrap">
           <input className="text-input grow" value={presetName} onChange={(ev) => setPresetName(ev.target.value)}
             placeholder="Preset name, e.g. Warm coast" aria-label="Preset name" />
           <button className="btn small" onClick={() => { onSavePreset(presetName, e); setPresetName(""); }}>Save preset</button>
         </div>
         {presets.length === 0
-          ? <p className="hint-text">No presets yet. Dial in a look, name it, and save it.</p>
+          ? <p className="hint-text">No presets yet.</p>
           : presets.map((preset) => (
             <div key={preset.id} className="preset-row">
               <span className="grow">{preset.name}</span>

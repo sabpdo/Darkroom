@@ -38,8 +38,8 @@ export type Mask = {
 };
 const MASK_LABELS: Record<MaskType, string> = {
   brush: "Brush", radial: "Radial", linear: "Linear",
-  subject: "Subject (approx.)", sky: "Sky (approx.)",
-  background: "Background (approx.)", people: "People (approx.)",
+  subject: "Subject", sky: "Sky",
+  background: "Background", people: "People",
 };
 export const newMask = (type: MaskType, id: string, n: number): Mask => ({
   id, name: `${MASK_LABELS[type]} mask ${n}`,
@@ -105,22 +105,22 @@ export type LensProfile = { id: string; name: string; lens: Lens; note: string }
 export const LENS_PROFILES: LensProfile[] = [
   { id: "none", name: "None (manual)", lens: { distortion: 0, vignette: 0, chromatic: 0 },
     note: "No profile; the manual sliders below are left as they are." },
-  { id: "phone-ultrawide", name: "Phone ultrawide ~13mm (approx.)", lens: { distortion: 38, vignette: 34, chromatic: 18 },
-    note: "Generic approximation for phone ultrawide barrel distortion and corner falloff." },
-  { id: "phone-main", name: "Phone main ~24mm (approx.)", lens: { distortion: 14, vignette: 16, chromatic: 8 },
-    note: "Generic approximation for a typical phone main camera." },
-  { id: "wide-16", name: "Wide 16mm (approx.)", lens: { distortion: 30, vignette: 28, chromatic: 16 },
-    note: "Generic approximation for a 16mm full-frame wide angle." },
-  { id: "wide-24", name: "Wide 24mm (approx.)", lens: { distortion: 16, vignette: 18, chromatic: 10 },
-    note: "Generic approximation for a 24mm full-frame lens." },
-  { id: "prime-35", name: "Prime 35mm (approx.)", lens: { distortion: 7, vignette: 12, chromatic: 6 },
-    note: "Generic approximation for a 35mm prime." },
-  { id: "prime-50", name: "Prime 50mm (approx.)", lens: { distortion: 3, vignette: 8, chromatic: 4 },
-    note: "Generic approximation for a 50mm prime; usually nearly distortion-free." },
-  { id: "prime-85", name: "Portrait 85mm (approx.)", lens: { distortion: -4, vignette: 10, chromatic: 8 },
-    note: "Generic approximation for an 85mm portrait lens (slight pincushion)." },
-  { id: "tele-135", name: "Telephoto 135mm (approx.)", lens: { distortion: -6, vignette: 8, chromatic: 10 },
-    note: "Generic approximation for a 135mm telephoto." },
+  { id: "phone-ultrawide", name: "Phone ultrawide ~13mm", lens: { distortion: 38, vignette: 34, chromatic: 18 },
+    note: "Phone ultrawide." },
+  { id: "phone-main", name: "Phone main ~24mm", lens: { distortion: 14, vignette: 16, chromatic: 8 },
+    note: "Phone main camera." },
+  { id: "wide-16", name: "Wide 16mm", lens: { distortion: 30, vignette: 28, chromatic: 16 },
+    note: "16mm wide angle." },
+  { id: "wide-24", name: "Wide 24mm", lens: { distortion: 16, vignette: 18, chromatic: 10 },
+    note: "24mm lens." },
+  { id: "prime-35", name: "Prime 35mm", lens: { distortion: 7, vignette: 12, chromatic: 6 },
+    note: "35mm prime." },
+  { id: "prime-50", name: "Prime 50mm", lens: { distortion: 3, vignette: 8, chromatic: 4 },
+    note: "50mm prime." },
+  { id: "prime-85", name: "Portrait 85mm", lens: { distortion: -4, vignette: 10, chromatic: 8 },
+    note: "85mm portrait lens." },
+  { id: "tele-135", name: "Telephoto 135mm", lens: { distortion: -6, vignette: 8, chromatic: 10 },
+    note: "135mm telephoto." },
 ];
 
 /* ---------- colour grading + HSL ---------- */
@@ -370,14 +370,14 @@ export type CalibrationPreset = { id: string; name: string; note: string;
 export const CALIBRATION_PRESETS: CalibrationPreset[] = [
   { id: "cal-neutral", name: "Neutral calibration", note: "Resets calibration sliders to zero.",
     calibration: defaultCalibration() },
-  { id: "cal-teal-orange", name: "Teal & orange (approx.)", note: "Shifts blues toward teal and warms reds.",
+  { id: "cal-teal-orange", name: "Teal & orange", note: "Shifts blues toward teal and warms reds.",
     calibration: { shadowTint: -18, redHue: 14, redSat: 12, greenHue: -8, greenSat: -6, blueHue: -22, blueSat: 10 } },
-  { id: "cal-faded-film", name: "Faded film (approx.)", note: "Muted primaries with a green-leaning shadow tint.",
+  { id: "cal-faded-film", name: "Faded film", note: "Muted primaries with a green-leaning shadow tint.",
     calibration: { shadowTint: 16, redHue: -10, redSat: -18, greenHue: 8, greenSat: -12, blueHue: 6, blueSat: -16 },
     basic: { blacks: 18, highlights: -10 } },
   { id: "cal-vivid-primaries", name: "Vivid primaries", note: "Pushes all three primaries harder.",
     calibration: { shadowTint: 0, redHue: 0, redSat: 22, greenHue: 0, greenSat: 18, blueHue: 0, blueSat: 22 } },
-  { id: "cal-soft-pastel", name: "Soft pastel (approx.)", note: "Desaturated primaries, gentle shadow tint.",
+  { id: "cal-soft-pastel", name: "Soft pastel", note: "Desaturated primaries, gentle shadow tint.",
     calibration: { shadowTint: 8, redHue: 6, redSat: -22, greenHue: -6, greenSat: -20, blueHue: -8, blueSat: -18 } },
 ];
 /** Apply a built-in lens profile's sliders, leaving everything else alone. */

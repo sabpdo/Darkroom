@@ -191,10 +191,7 @@ export function CollectionCoverPanel({ collection, photos, cover, mode, onSave, 
       </button>
       {open && (
         <div className="panel-body">
-          <p>Frame how this collection&rsquo;s cover photo is cropped. The crop is stored
-            {mode === "cloud" ? " in your private library" : " on this device only"} and travels with the
-            collection; when you publish to a portfolio section, set that section&rsquo;s cover crop in the
-            publish queue below and it syncs on publish.</p>
+
           {photos.length > 0 && (
             <div className="row wrap">
               <div className="select-wrap grow"><select value={photo?.id || ""} aria-label="Cover photo"
@@ -263,14 +260,14 @@ export function PublishQueuePanel({ candidates, candidateLabel, queue, publishIn
         <div className="panel-body">
           <p>{publishInfo === null ? "Checking your portfolio sections…"
             : configured
-              ? `Queue ${candidateLabel} for a portfolio section, then process the queue. Edited copies are published; private originals stay here.`
-              : `Publishing is not connected yet (setup needed), so nothing can go public from here. You can still queue ${candidateLabel} for a section by name — the queue is stored ${mode === "cloud" ? "in your library" : "on this device"} and will be ready to process once the portfolio connection is set up. Exporting works now.${
+              ? `Queue ${candidateLabel} for a portfolio section, then process the queue.`
+              : `Publishing is not connected yet. You can still queue ${candidateLabel} by section name.${
                   publishInfo?.reason === "portfolio-token-missing"
-                    ? " What is missing: the portfolio photo storage token (PORTFOLIO_BLOB_READ_WRITE_TOKEN) in the site settings, then a redeploy."
+                    ? " Missing: PORTFOLIO_BLOB_READ_WRITE_TOKEN in site settings, then redeploy."
                     : publishInfo?.reason === "database-missing"
-                      ? " What is missing: the library database connection (DATABASE_URL) in the site settings, then a redeploy."
+                      ? " Missing: DATABASE_URL in site settings, then redeploy."
                       : publishInfo?.reason === "portfolio-database-error"
-                        ? " The portfolio database could not be reached just now — this panel rechecks when you come back to the tab."
+                        ? " The portfolio database could not be reached just now."
                         : ""}`}
           </p>
           {publishInfo?.portfolio && <p className="hint-text">Portfolio: {publishInfo.portfolio.total} photos · {publishInfo.portfolio.pool} in pool · {publishInfo.portfolio.hidden} hidden.{" "}
@@ -315,8 +312,7 @@ export function PublishQueuePanel({ candidates, candidateLabel, queue, publishIn
                       const c = { ...cover, targetId: coverTargetId, targetName: targetTitle, photoId: coverPhoto?.id || cover.photoId };
                       onSaveCover(c); onSyncCover(c);
                     }}><I d={ic.refresh} size={14} /> {configured ? "Sync cover crop now" : "Store cover crop"}</button>
-                    <span className="hint-text">The crop syncs to the section on publish{configured ? ", or right away with this button" : " once setup is connected"}.
-                      The section&rsquo;s cover photo itself stays whichever photo is first in that section.</span>
+
                   </div>
                 </>
               )}
@@ -434,7 +430,6 @@ export function ToneCurve({ curves, onChange }: {
           <span key={i} className="curve-point" style={{ left: `${(p.x / 255) * 100}%`, top: `${100 - (p.y / 255) * 100}%` }} />
         ))}
       </div>
-      <p className="hint-text" style={{ marginTop: 8 }}>Click to add a point, drag to bend the curve, double-click a middle point to remove it.</p>
     </div>
   );
 }
@@ -788,8 +783,6 @@ export function QuickDevelopPanel(props: any) {
             <I d={ic2.sliders} size={13} /> Open in Develop</button>
         ) : null}
       </div>
-      <p className="approx-note"><strong>Approximation:</strong> Quick Develop nudges the same
-        canvas edit stack as Develop — it is not Adobe Camera Raw processing.</p>
     </div>
   );
 }
@@ -825,14 +818,14 @@ export function EnhancePanel(props: any) {
       </select>
       <div className="enhance-row" style={{ marginTop: 10 }}>
         <span className="grow"><strong>Denoise + upscale</strong>
-          <small>Canvas smoothing and resampling, baked into a new copy.</small></span>
+</span>
         <button type="button" className="compact-btn primary" disabled={busy}
           onClick={() => run("enhance")}>
           <I d={ic2.spark} size={13} /> {busy ? "Working…" : "Enhance"}</button>
       </div>
       <div className="enhance-row">
         <span className="grow"><strong>Subject / sky mask</strong>
-          <small>Heuristic colour-and-position guess, then refine by brush.</small></span>
+</span>
         <button type="button" className="compact-btn" disabled={busy}
           onClick={() => run("mask-subject")}>Subject</button>
         <button type="button" className="compact-btn" disabled={busy}
@@ -840,14 +833,11 @@ export function EnhancePanel(props: any) {
       </div>
       <div className="enhance-row">
         <span className="grow"><strong>Content-aware fill</strong>
-          <small>Nearby-pixel approximation for small spots and edges.</small></span>
+</span>
         <button type="button" className="compact-btn" disabled={busy}
           onClick={() => run("content-aware")}>Fill</button>
       </div>
       {props?.status ? <p className="status-line ok"><span className="dot" />{props.status}</p> : null}
-      <p className="approx-note"><strong>Honest limit:</strong> no Adobe AI here. Denoise and
-        upscale are canvas operations, masks are heuristic, and content-aware fill is an
-        approximation — check edges and fine detail before exporting.</p>
     </div>
   );
 }
@@ -891,7 +881,7 @@ export function BatchExportPanel(props: any) {
       <select id="batch-space" className="compact-select" value={colorSpace}
         onChange={(e) => { setColorSpace(e.target.value); change("colorSpace", e.target.value); }}>
         <option value="srgb">sRGB</option>
-        <option value="p3">Display P3 (approximation)</option>
+        <option value="p3">Display P3</option>
       </select>
       {format !== "png" && (
         <Range label="Quality" value={quality} min={40} max={100} fmt={(v) => `${v}%`}
@@ -901,7 +891,7 @@ export function BatchExportPanel(props: any) {
         aria-pressed={watermark}
         onClick={() => { const v = !watermark; setWatermark(v); change("watermark", v); }}>
         <span className="box">{watermark ? <I d={ic.check} size={12} /> : null}</span>
-        Watermark<span className="hint">drawn on export</span>
+        Watermark
       </button>
       {watermark && (
         <input className="compact-input" value={watermarkText} placeholder="Watermark text"
@@ -919,9 +909,6 @@ export function BatchExportPanel(props: any) {
         onClick={() => { props?.onExport?.(settings()); props?.onBatchExport?.(settings()); }}>
         <I d={ic2.download} size={14} /> {busy ? "Exporting…" : `Export ${count} photo${count === 1 ? "" : "s"}`}
       </button>
-      <p className="approx-note"><strong>Note:</strong> Display P3 export is an approximation —
-        the canvas pipeline is sRGB-based, so colours may shift slightly in P3 viewers.
-        Pixel-level edits cap the long edge so phones stay responsive.</p>
     </div>
   );
 }
@@ -977,9 +964,6 @@ export function SharedAlbumPanel(props: any) {
           <button type="button" className="compact-btn" onClick={() => props.onOpen(link)}>Open album</button>
         ) : null}
       </div>
-      <p className="approx-note"><strong>Honest limit:</strong> a shared album only exists when
-        cloud sync is configured via env vars. On this device alone there is no public link,
-        and stopping sharing revokes the link rather than recalling copies already downloaded.</p>
     </div>
   );
 }

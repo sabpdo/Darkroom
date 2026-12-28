@@ -1,4 +1,4 @@
-# Sabrina — Lightroom (private)
+# Lightroom
 
 A separate, private photo library app: Next.js + React + TypeScript, with a
 dark charcoal, Lightroom Classic–style module interior and cream accents
