@@ -1,203 +1,237 @@
-# Lightroom
+# Darkroom
 
-## Accounts
+**Sort, edit, and publish photos from your browser**
 
-Darkroom has its own accounts (email + password, scrypt-hashed with a
-per-user salt; server-side sessions, only the token hash stored). Each
-account has an isolated library (Neon row `library:<userId>`, Blob uploads
-under `lightroom/users/<userId>/`, on-device library keyed per account).
-Only the owner account can publish to the portfolio or see the Portfolio
-admin link; the server returns 403 for other accounts.
+[![Live site](https://img.shields.io/badge/Live-sabrina--lightroom.vercel.app-black?style=for-the-badge&logo=vercel)](https://sabrina-lightroom.vercel.app)
+[![Next.js](https://img.shields.io/badge/Next.js-15-black?style=for-the-badge&logo=next.js)](https://nextjs.org/)
+[![Neon](https://img.shields.io/badge/Neon-Postgres-green?style=for-the-badge&logo=postgresql)](https://neon.tech/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5-blue?style=for-the-badge&logo=typescript)](https://www.typescriptlang.org/)
 
-Migration: the pre-accounts library (row `library`) is claimed from the
-login screen via "Claim owner library", proving ownership with the current
-shared Darkroom password (`LIGHTROOM_PASSWORD`) and choosing an email +
-new password. The library is copied to the owner account and the legacy
-row is kept as a backup. Until claimed, the shared password still logs in
-as the legacy owner; after claiming it stops working. Keep
-`LIGHTROOM_PASSWORD` set until the claim is done.
+![Darkroom](https://sabrina-lightroom.vercel.app/opengraph-image)
 
-A separate, private photo library app: Next.js + React + TypeScript, with a
-dark charcoal, Lightroom Classic–style module interior and cream accents
-(original styling; no Adobe branding, logos, or trade dress). No GitHub
-required to run or deploy it; add the repo later and connect it to the same
-Vercel project.
+---
 
-## Classic UI
+## Table of Contents
 
-The shell follows the Classic module layout:
+- [Overview](#overview)
+- [Features](#features)
+- [Tech Stack](#tech-stack)
+- [Prerequisites](#prerequisites)
+- [Getting Started](#getting-started)
+- [Environment Variables](#environment-variables)
+- [Project Structure](#project-structure)
+- [Development](#development)
+- [Deployment](#deployment)
+- [How It Works](#how-it-works)
+- [Accounts and Storage](#accounts-and-storage)
+- [Honest Limits](#honest-limits)
 
-- **Top module bar** (`.module-bar`, modules right-aligned in
-  `.module-tabs` / `.module-tab`): **Library · Develop · Map · Book ·
-  Slideshow · Print**.
-- **Left rail** (`.classic-left`, `.panel-stack`): Catalog, Folders,
-  Collections, Presets, Snapshots, History — compact panels with small
-  uppercase headers (`.panel-head`).
-- **Center stage** (`.classic-center`): Library grid / Develop canvas /
-  Map plot (`.map-stage`) / Book spread (`.book-stage`, `.book-page`) /
-  Slideshow stage (`.slideshow-stage`) / Print preview (`.print-stage`,
-  paper `.print-sheet`).
-- **Right rail** (`.classic-right`): Library shows Quick Develop
-  (`.quick-develop`), Keywording (`.keyword-chip`) and Metadata
-  (`.metadata-grid`); Develop shows Histogram and the adjustment panels;
-  other modules show their layout/output panels.
-- **Bottom**: filter bar (`.filter-bar`) above the stage and a filmstrip
-  (`.filmstrip`) fixed at the bottom of the shell, with History
-  (`.history-list`) and Snapshots (`.snapshot-list`) in the left rail.
-- **Phones**: rails stack, the right rail becomes a bottom sheet, the
-  module bar wraps with a scrollable module row, and grids/panels are
-  sized to avoid clipping at 360px and 390px widths. Icons are drawn SVG,
-  never emoji.
+---
 
-Reusable panel components live in `app/panels.tsx`: `Range`, `Section`,
-`Histogram`, `ColorWheel`, `ToneCurve`, `PublishQueuePanel`,
-`CollectionCoverPanel`, plus `PanelHead`, `KeywordEditor`,
-`MetadataPanel`, `HistoryPanel`, `SnapshotPanel`, `QuickDevelopPanel`,
-`EnhancePanel`, `BatchExportPanel`, and `SharedAlbumPanel`.
+## Overview
 
-## The 12 audit features
+Darkroom is my private photo workspace in the browser: the place photos go between the camera and my [photography portfolio](https://sabrina-photography.vercel.app). It is organized as three stages — **Cull** to find the keepers, **Edit** to make them yours, and **Deliver** to export, print, and publish — with Map, Book, and Slideshow living inside Deliver.
 
-1. **Classic modules** — Library, Develop, Map, Book, Slideshow, and Print
-   in one top module bar, each with its own left/center/right panels and a
-   shared bottom filmstrip + filter bar.
-2. **Catalog, folders, and collections** — Catalog views (all photos,
-   unassigned pool, picks, rejects), folder-style grouping, and
-   collections: create/rename/delete, drag photos in/out, drag to reorder,
-   tick collections from a photo, multi-select bulk actions, copy/paste
-   photos between collections, duplicate in place.
-3. **Library organisation** — ratings (0–5 stars), Pick/Reject flags,
-   search, flag/rating/keyword filters, manual/newest/name/rating sort,
-   keyword editor with suggestions, and a metadata panel (title, caption,
-   creator, copyright, location editable; camera/EXIF-style fields shown
-   when present in the file).
-4. **Quick Develop** — preset, white balance, exposure/contrast,
-   highlights/shadows, clarity, vibrance, and saturation for the selected
-   photos from the Library right rail, without opening Develop.
-5. **Develop edit stack** — non-destructive, saved per photo: Basic
-   (temp/tint, exposure, contrast, highlights/shadows/whites/blacks,
-   texture/clarity/dehaze, vibrance/saturation), point Tone Curve
-   (RGB + R/G/B), HSL + colour grading wheels (shadows/midtones/highlights),
-   Detail (sharpening, noise reduction), Lens Corrections
-   (distortion/vignette/chromatic fringe), Transform (perspective
-   vertical/horizontal, scale, straighten, flip/rotate), Effects (grain,
-   vignette), Calibration (shadow tint, primary hue/saturation), crop
-   (free with draggable handles, original, 1:1, 4:5, 3:2, 16:9;
-   rule-of-thirds / golden-ratio / diagonal overlays; straighten; focal
-   point), before/after drag compare, and a live RGB + luminance histogram
-   with clipping notes.
-6. **Local adjustments** — brush/radial/linear masks with per-mask
-   exposure/contrast/saturation, healing + clone spot removal, red-eye
-   removal, and heuristic subject/sky mask starters you refine by brush.
-7. **Enhance** — canvas denoise, sharpening, and 2×/4× upscale, plus a
-   content-aware-fill approximation for small spots and edges, baked into
-   a new copy; the original is untouched.
-8. **History, snapshots, and presets** — Develop history list with
-   restore, named snapshots, save/apply/delete presets (apply to selected
-   photos, export/import as JSON), and copy/paste settings between photos.
-   Masks, healing, red-eye, and free-crop position stay with their photo.
-9. **Map** — photos with GPS coordinates plotted as pins on a schematic
-   map stage with labels, counts, zoom controls, and a photo strip;
-   photos without GPS are listed honestly instead of being placed.
-10. **Book and Slideshow** — book spreads with page layouts, captions,
-    page numbers, and a page thumbnail strip; a full-stage slideshow with
-    captions, progress, and play/pause/previous/next controls.
-11. **Print and batch export** — print preview on a paper sheet
-    (portrait/landscape/square, single or grid layout, caption/metadata)
-    with browser printing, and batch export of selected photos
-    (JPEG/PNG/WebP, quality, long-edge size, sRGB or Display P3
-    approximation, optional watermark, progress). Single-photo export
-    bakes in the whole edit stack; originals are never modified.
-12. **Publish, shared albums, tether, and sync** — publish queue for
-    portfolio sections with per-item status and cover-crop sync; shared
-    album links when cloud storage is connected; tethered-style import
-    from a watched file picker/camera roll within browser limits; library
-    sync only when the storage env vars below are set.
+Editing is non-destructive and built around circle sliders: drag around a dial to change exposure, color, and everything else, or start from a preset and blend it in with an Amount slider. Originals are never modified, every step lands in history, and the owner account can publish finished photos straight into portfolio chapters with their cover crop synced.
 
-Also included: private password login (signed HttpOnly cookie, 7 days)
-that fails closed in production until a password env var is set, an
-unassigned private pool for new uploads, and cover-crop framing
-(focal point + zoom) per collection and per portfolio section, synced to
-`sabrina_photo_sections.cover_x/cover_y/cover_zoom` on publish when
-connected.
+Live at [sabrina-lightroom.vercel.app](https://sabrina-lightroom.vercel.app). Accounts are private: each person gets an isolated library, and only the owner can publish to the portfolio.
 
-## Honest limits (vs Adobe Lightroom / Camera Raw)
+### Key Capabilities
 
-- **No Adobe AI and no RAW develop.** This is not Adobe Camera Raw: there
-  are no Adobe AI models, no camera/lens profiles, and no Adobe-grade
-  subject/sky detection.
-- **Embedded preview only for RAW.** RAW files are not developed; at best
-  the embedded JPEG preview inside the file is what you see and edit.
-  Everyday editing works on the JPEG/PNG/WebP you uploaded.
-- **Masks are heuristic.** Subject/sky masks are colour-and-position
-  guesses to start from, not AI segmentation — refine them with the brush
-  and check edges.
-- **Denoise/upscale are canvas operations.** Enhance smooths and
-  resamples pixels in the browser; it does not recover real detail the
-  way Adobe's AI denoise/super-resolution does, and large upscales soften.
-- **Content-aware fill is an approximation.** Healing/clone/fill copy and
-  blend nearby pixels; busy backgrounds will show it.
-- **Tether has browser limits.** A web page cannot hold a true USB camera
-  tether: no live view, no camera control, and imports depend on the
-  browser's file/camera pickers and permissions. Treat it as watched
-  import, not tethered capture.
-- **Sync only if env is set.** Cloud sync, shared albums, and publishing
-  exist only when the env vars below are configured. Without them the
-  library is on-device only and clearly labelled; there is no fake sync,
-  no public link, and device-mode photos do not move to the cloud
-  automatically later.
-- **Display P3 is approximate.** The canvas pipeline is sRGB-based, so
-  P3 export is an approximation and colours may shift slightly in P3
-  viewers; sRGB is the accurate path.
-- Lens correction, perspective transform, clarity/texture, dehaze,
-  sharpening, noise reduction, calibration, and red-eye are manual canvas
-  approximations — useful for everyday fixes, not a substitute for
-  Adobe's RAW pipeline on difficult files.
-- Pixel-level edits cap export at 3000px on the long edge so phones stay
-  responsive; basic edits export up to 4000px. The Map stage is a
-  schematic plot of GPS coordinates, not a street-map tile service.
+- **Cull**: grid, single, compare, and survey views with ratings, pick/reject flags, and keyboard flow
+- **Edit**: a full non-destructive edit stack driven by circle sliders, presets, and looks
+- **Deliver**: batch export, print layouts, book spreads, and slideshows
+- **Publish**: send finished photos to the photography portfolio, cover crop included
+- **Private libraries**: per-account storage, with an honest on-device mode when cloud storage is not connected
 
-## Storage — honest states
+---
 
-- With `DATABASE_URL` + a connected private Blob store (`BLOB_STORE_ID`
-  via OIDC, or a static `BLOB_READ_WRITE_TOKEN`): library
-  state syncs to Neon table `sabrina_lightroom_state` (same Neon database as
-  the portfolio; portfolio tables untouched until publish), and originals are
-  stored in a **private** Blob store, served only through the locked
-  `/api/photo` route. Uploads refuse a public store on purpose.
-- Without them: photos and edits persist in this browser only (IndexedDB),
-  clearly labelled "On this device only" in the header. No fake cloud sync.
-  Note: device-mode photos do not move to the cloud automatically later;
-  re-add them after connecting storage if you want them synced.
+## Features
 
-## Setup (Vercel, no GitHub needed)
+### Cull
 
-1. Create/open the Vercel project `sabrina-lightroom` (framework: Next.js).
-2. Project → Settings → Environment Variables (Production), add:
-   - `LIGHTROOM_PASSWORD` — your private login password (choose a strong one;
-     `ADMIN_PASSWORD` is accepted as a fallback name). **Required.**
-   - `DATABASE_URL` — same Neon value as sabrina-photography (enables cloud
-     library + publish). `POSTGRES_URL` also accepted.
-   - A **private** Blob store connected to this project (Storage → Blob →
-     create a private store → connect). Connecting sets `BLOB_STORE_ID`
-     (OIDC) automatically; a static `BLOB_READ_WRITE_TOKEN` also works.
-     Required for cloud originals; do not reuse the portfolio's public
-     store here.
-   - `PORTFOLIO_BLOB_READ_WRITE_TOKEN` — optional, for Publish: token from the
-     public Blob store used by sabrina-photography, so published copies get a
-     public URL. Without it, Publish stays disconnected (the private store
-     is never used for public copies).
-3. Redeploy. Open the site, log in, add photos.
-4. Later, when the GitHub repo exists: push this folder, then Vercel project →
-   Settings → Git → connect the repo for auto-deploys. Env vars stay as-is.
+- **Four views**: grid, single, compare (side by side), and survey (many at once), switchable by keyboard
+- **Ratings and flags**: 0–5 stars, Pick/Reject flags, and advance-after-rating flow for fast passes
+- **Catalog and collections**: all photos, unassigned pool, picks, and rejects; collections you can create, rename, drag photos into, reorder, and copy or paste photos between
+- **Organization**: search, flag/rating/keyword filters, manual/newest/name/rating sort, keyword editor with suggestions, and a metadata panel (title, caption, creator, copyright, location editable; camera fields shown when present in the file)
+- **Quick Develop**: preset, white balance, exposure, contrast, highlights/shadows, clarity, vibrance, and saturation for selected photos without opening Edit
+- **Multi-select**: bulk actions, duplicate in place, and virtual copies that cannot undo past their copied settings
 
-Uploads through the server are capped near Vercel's ~4.5 MB request limit;
-larger photos are shrunk client-side to max 3000px JPEG before cloud upload.
+### Edit
 
-## Local
+- **Circle sliders**: the adjustment UI is a set of dials — drag around the circle, with fine control near the center
+- **Presets and looks**: start from a preset and blend it with the Amount slider; save, apply, and delete your own presets, export and import them as JSON, and copy/paste settings between photos
+- **Basic panel**: temperature/tint, exposure, contrast, highlights/shadows/whites/blacks, texture/clarity/dehaze, vibrance/saturation
+- **Tone curve**: point curve for RGB and individual R/G/B channels
+- **Color**: HSL bands and color grading wheels for shadows, midtones, and highlights, plus calibration (shadow tint, primary hue/saturation)
+- **Detail and lens**: sharpening, noise reduction, distortion, vignette, and chromatic fringe correction
+- **Transform and crop**: perspective, scale, straighten, flip/rotate; free crop with draggable handles, aspect presets (original, 1:1, 4:5, 3:2, 16:9), rule-of-thirds/golden-ratio/diagonal overlays, and a focal point
+- **Effects**: grain and vignette
+- **Local adjustments**: brush, radial, and linear masks with per-mask exposure/contrast/saturation; healing and clone spot removal; red-eye removal
+- **Enhance**: canvas denoise, sharpening, and 2x/4x upscale baked into a new copy — the original stays untouched
+- **Before/after**: hold or drag to compare with the original at any time
+- **Histogram**: live RGB and luminance histogram with clipping notes
+- **History and snapshots**: every step is recorded and restorable; named snapshots freeze a look to return to. Masks, healing, red-eye, and free-crop position stay with their photo when settings are copied
+
+### Deliver
+
+- **Batch export**: selected photos as JPEG/PNG/WebP with quality, long-edge size, color space choice, optional watermark, and progress; single-photo export bakes in the whole edit stack
+- **Export presets**: save export settings per account and reuse them
+- **Print**: preview on a paper sheet (portrait/landscape/square, single or grid, caption and metadata) with browser printing
+- **Book**: spreads with page layouts, captions, page numbers, and a page thumbnail strip
+- **Slideshow**: full-stage playback with captions, progress, and play/pause/previous/next
+- **Map**: photos with GPS coordinates plotted as pins on a schematic stage with labels, counts, zoom, and a photo strip; photos without GPS are listed honestly instead of being placed
+- **Publish queue**: send photos to portfolio sections with per-item status and cover-crop sync
+- **Shared albums**: shareable album links when cloud storage is connected
+- **Watched import**: import from a file picker or camera roll within browser limits
+
+The shell adapts to phones: rails stack, the right rail becomes a bottom sheet, and grids and panels are sized to avoid clipping at small widths. Icons are drawn SVG throughout.
+
+---
+
+## Tech Stack
+
+### Frontend
+
+- **Framework**: Next.js 15 (App Router)
+- **Language**: TypeScript
+- **UI**: React 19, hand-written CSS, original dark charcoal styling with cream accents
+- **Image pipeline**: browser canvas rendering for preview and export, shared between both so what you see is what exports
+
+### Backend and Services
+
+- **Database**: Neon Postgres for account libraries and publish state
+- **Storage**: Vercel Blob — a private store for originals, served only through a locked API route; a separate public store receives published portfolio copies
+- **Authentication**: email and password accounts, scrypt-hashed with per-user salts, server-side sessions with only the token hash stored
+- **Hosting**: Vercel
+
+---
+
+## Prerequisites
+
+- **Node.js**: v18 or higher
+- **npm**: package manager
+- **Neon account and Vercel Blob stores**: for cloud libraries and publishing (optional locally — without them the library is on-device only and labeled as such)
+
+---
+
+## Getting Started
+
+### 1. Clone the Repository
+
+```bash
+git clone https://github.com/sabpdo/photo-editor.git
+cd photo-editor
+```
+
+### 2. Install Dependencies
 
 ```bash
 npm install
-npm run dev        # local preview login (no password set locally)
-LIGHTROOM_PASSWORD=... npm run build && npm start
-npm run typecheck
 ```
+
+### 3. Set Up Environment Variables
+
+Create a `.env.local` file (see below). Locally, with no password set, a preview login is available; in production the login fails closed until the password variables are set.
+
+### 4. Run the Development Server
+
+```bash
+npm run dev
+```
+
+The app will be available at `http://localhost:3000`.
+
+---
+
+## Environment Variables
+
+Names only — real values live in Vercel, never in this repo.
+
+| Variable | Description | Required |
+|----------|-------------|----------|
+| `LIGHTROOM_PASSWORD` | Legacy owner password, used to claim the pre-accounts library (`ADMIN_PASSWORD` accepted as a fallback name) | Until owner claim is done |
+| `DATABASE_URL` | Neon Postgres connection string for cloud libraries and publish (`POSTGRES_URL` also accepted) | For cloud sync |
+| `BLOB_STORE_ID` | Private Blob store connected to the project (set automatically via OIDC when connected) | For cloud originals |
+| `BLOB_READ_WRITE_TOKEN` | Static token alternative for the private Blob store | Alternative to `BLOB_STORE_ID` |
+| `PORTFOLIO_BLOB_READ_WRITE_TOKEN` | Token for the public Blob store used by the photography portfolio, so published copies get a public URL | For Publish |
+| `PORTFOLIO_DATABASE_URL` | Portfolio database connection, if separate | Optional |
+
+Uploads through the server are capped near Vercel's roughly 4.5 MB request limit; larger photos are shrunk client-side to a maximum 3000px JPEG before cloud upload. Uploads refuse a public store on purpose — originals only ever go to the private store.
+
+---
+
+## Project Structure
+
+```
+photo-editor/
+├── app/
+│   ├── page.tsx      # The workspace: Cull, Edit, Deliver, Map, Book, Slideshow
+│   ├── panels.tsx    # Reusable panels: sliders, histogram, curve, wheels, history
+│   ├── api/          # Auth, library sync, photo serving, publish routes
+│   ├── icons/        # Drawn SVG icons
+│   ├── manifest.ts   # PWA manifest
+│   ├── opengraph-image.tsx
+│   └── globals.css   # Site styles
+└── lib/
+    ├── types.ts      # Library, photo, edits, preset, and mask types
+    ├── render.ts     # Canvas render pipeline shared by preview and export
+    └── audit.ts      # Library integrity checks
+```
+
+---
+
+## Development
+
+```bash
+npm run dev        # development server (local preview login)
+npm run build      # production build
+npm start          # production server
+npm run typecheck  # TypeScript check
+```
+
+---
+
+## Deployment
+
+Deployed on Vercel (project `sabrina-lightroom`) from this repo (`sabpdo/photo-editor`). Pushes to `main` auto-deploy. Set the environment variables above in Vercel (Production) and redeploy after changing them; connecting a private Blob store to the project sets `BLOB_STORE_ID` automatically.
+
+---
+
+## How It Works
+
+### Three Stages, One Library
+
+Cull, Edit, and Deliver are views over the same library, with a shared filmstrip and filter bar. Ratings and flags set while culling carry into export selection; edits made in Edit are what Deliver exports and what Publish sends to the portfolio. Map, Book, and Slideshow live inside Deliver rather than competing for top-level space.
+
+### Non-Destructive by Construction
+
+An edit is data, not pixels: each photo stores its adjustment stack, and preview and export run the same canvas render pipeline over the untouched original. History records each named step (preset applied, mask added, crop changed) so any point can be restored, and snapshots freeze a full look. Copying settings between photos deliberately leaves masks, healing, red-eye, and free-crop position behind, because those belong to one frame.
+
+### Publish, Not Export-and-Reupload
+
+The owner account publishes directly into photography portfolio chapters. The publish queue tracks each item's status, and the cover crop (focal point and zoom) syncs to the portfolio section, so the chapter cover framing set here is the framing visitors see.
+
+---
+
+## Accounts and Storage
+
+- Each account has an isolated library: its own Neon row, its own Blob upload prefix, and its own on-device library key
+- Only the owner account can publish to the portfolio or see the Portfolio admin link; the server returns 403 for other accounts
+- The pre-accounts library is claimed from the login screen via "Claim owner library", proving ownership with the legacy shared password and choosing an email and new password. The library is copied to the owner account and the legacy row kept as a backup; after claiming, the shared password stops working
+- With `DATABASE_URL` and a connected private Blob store, library state syncs to Neon and originals live in the private store, served only through the locked `/api/photo` route
+- Without them, photos and edits persist in this browser only (IndexedDB), clearly labeled "On this device only" in the header. There is no fake cloud sync, and device-mode photos do not move to the cloud automatically later — re-add them after connecting storage
+
+---
+
+## Honest Limits
+
+- **Canvas approximations**: lens correction, perspective transform, clarity/texture, dehaze, sharpening, noise reduction, calibration, and red-eye are manual canvas operations — useful for everyday fixes, not a substitute for a dedicated RAW pipeline on difficult files
+- **Denoise and upscale** smooth and resample pixels in the browser; they do not recover real detail, and large upscales soften
+- **Healing and fill** copy and blend nearby pixels; busy backgrounds will show it
+- **Masks** are brush/radial/linear tools you place yourself; there is no automatic subject detection in the shipped build
+- **RAW support is in progress**: segmentation masks and in-browser RAW decoding (including CR2) are being added and exist in the codebase, but they are not claimed as shipped until verified end to end on the live site. Everyday editing works on the JPEG/PNG/WebP you uploaded
+- **No true tether**: a web page cannot hold a USB camera tether — no live view, no camera control; watched import depends on the browser's file and camera pickers
+- **Sync only if env is set**: cloud sync, shared albums, and publishing exist only when the storage variables are configured
+- **Display P3 is approximate**: the canvas pipeline is sRGB-based, so sRGB is the accurate export path
+- **Export caps**: pixel-level edits cap export at 3000px on the long edge so phones stay responsive; basic edits export up to 4000px. The Map stage is a schematic plot of GPS coordinates, not a street-map tile service
