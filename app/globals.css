@@ -2046,3 +2046,7 @@ input[type=range]::-moz-range-thumb{border-radius:0}
   .shell input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%}
   .shell .center-head h2{font-size:20px}
 }
+
+.export-queue{top:56px;bottom:auto}
+@media (max-width:900px){.export-queue{top:52px;bottom:auto}}
+.export-fields .field{margin-top:18px}

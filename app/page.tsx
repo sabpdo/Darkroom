@@ -1400,6 +1400,12 @@ export default function Page() {
         : `Exported ${done} of ${plural(set.length, "photo")}${failed ? `, ${failed} failed` : ""}.`);
     })();
   };
+  useEffect(() => {
+    if (!exportQueue?.length) return;
+    if (exportQueue.some((it) => it.status === "queued" || it.status === "working")) return;
+    const t = setTimeout(() => setExportQueue(null), 5000);
+    return () => clearTimeout(t);
+  }, [exportQueue]);
   const exportQueuePanel = exportQueue && (() => {
     const total = exportQueue.length;
     const finished = exportQueue.filter((it) => it.status === "done" || it.status === "failed" || it.status === "cancelled").length;
