@@ -93,6 +93,76 @@ const LogoMark = ({ size = 34 }: { size?: number }) => (
     </g>
   </svg>
 );
+
+/* ---------------- walkthrough ----------------
+   Click-through intro shown on first open; replay from More > Walkthrough,
+   or preview from the login screen. Plain pages, drawn icons only. */
+const TOUR_STEPS: { icon: string; title: string; body: string; points: [string, string][] }[] = [
+  { icon: "aperture", title: "Welcome to Darkroom",
+    body: "Your private place to sort, edit, and share your photos. It works in three stages, and your originals are never changed.",
+    points: [["grid", "Cull — pick the keepers"], ["sliders", "Edit — make them yours"], ["send", "Deliver — export and share"]] },
+  { icon: "grid", title: "Cull: find the keepers",
+    body: "Import a shoot, then move fast. Rate with the number keys, flag picks and rejects, and compare near-duplicates side by side.",
+    points: [["star", "1–5 to rate, P to pick, X to reject"], ["compare", "Compare and Survey views for close calls"], ["folder", "Collections and folders to stay organized"]] },
+  { icon: "sliders", title: "Edit: shape the photo",
+    body: "Start from a preset and blend it with the Amount slider, or work the circle sliders yourself — light, color, curve, crop, and masks.",
+    points: [["sparkle", "Presets you can dial up or down"], ["eye", "Hold to see the original, any time"], ["history", "History and snapshots if you change your mind"]] },
+  { icon: "send", title: "Deliver: send it out",
+    body: "Export finished photos at the size you need, print them, build a book or slideshow, or publish straight to your portfolio.",
+    points: [["download", "Export with size and watermark options"], ["book", "Books, slideshows, and prints"], ["pin", "A map of where your photos were taken"]] },
+  { icon: "lock", title: "Your photos stay yours",
+    body: "Edits sit on top of the original file, so nothing is ever overwritten. Your library is private to your account, and Backup saves a copy of your catalog.",
+    points: [["check", "Non-destructive, always undoable"], ["lock", "Private library, your account only"], ["history", "Replay this tour from the More menu"]] },
+];
+function Walkthrough({ onClose, onTrySample }: { onClose: () => void; onTrySample?: () => void }) {
+  const [step, setStep] = useState(0);
+  const last = step === TOUR_STEPS.length - 1;
+  const cur = TOUR_STEPS[step];
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+      else if (e.key === "ArrowRight") setStep((v) => Math.min(TOUR_STEPS.length - 1, v + 1));
+      else if (e.key === "ArrowLeft") setStep((v) => Math.max(0, v - 1));
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+    <div className="tour-scrim" onClick={onClose}>
+      <div className="tour-card" role="dialog" aria-modal="true" aria-label="Darkroom walkthrough"
+        onClick={(e) => e.stopPropagation()}>
+        <button type="button" className="tour-skip" onClick={onClose}>Skip</button>
+        <div className="tour-art" key={step}>
+          <span className="tour-ring"><I d={icon[cur.icon as keyof typeof icon]} size={44} /></span>
+        </div>
+        <h2>{cur.title}</h2>
+        <p>{cur.body}</p>
+        <ul className="tour-points">
+          {cur.points.map(([ic, text]) => (
+            <li key={text}><I d={icon[ic as keyof typeof icon]} size={16} /><span>{text}</span></li>
+          ))}
+        </ul>
+        <div className="tour-dots" aria-hidden="true">
+          {TOUR_STEPS.map((_, i) => <span key={i} className={i === step ? "on" : ""} />)}
+        </div>
+        <div className="tour-nav">
+          <button type="button" className="btn ghost" disabled={step === 0}
+            onClick={() => setStep(step - 1)}>Back</button>
+          {last && onTrySample ? (
+            <button type="button" className="btn grow" autoFocus
+              onClick={() => { onClose(); onTrySample(); }}>Try with sample photos</button>
+          ) : (
+            <button type="button" className="btn grow" autoFocus
+              onClick={() => (last ? onClose() : setStep(step + 1))}>
+              {last ? "Start" : "Next"}</button>
+          )}
+        </div>
+        <p className="tour-count">{step + 1} of {TOUR_STEPS.length}</p>
+      </div>
+    </div>
+  );
+}
+
 type ThemePref = "dark" | "light" | "system";
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now());
 const edited = (raw: Edits) => { const e = normalizeEdits(raw);
@@ -531,6 +601,15 @@ export default function Page() {
   const [clipboard, setClipboard] = useState<string[]>([]);
   const [toast, setToast] = useState("");
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [tourOpen, setTourOpen] = useState(false);
+  const closeTour = useCallback(() => {
+    setTourOpen(false);
+    try { localStorage.setItem("lr-tour-v1", "done"); } catch {}
+  }, []);
+  useEffect(() => {
+    if (phase !== "open") return;
+    try { if (localStorage.getItem("lr-tour-v1") !== "done") setTourOpen(true); } catch {}
+  }, [phase]);
   const [newName, setNewName] = useState("");
   const [renaming, setRenaming] = useState<string | null>(null);
   const [renameText, setRenameText] = useState("");
@@ -1809,7 +1888,7 @@ export default function Page() {
         <I d={icon.image} /> Try with sample photos</button>
     </div></div>
   );
-  if (phase === "locked") return (
+  if (phase === "locked") return (<>
     <div className="login-wrap"><form className="login-card" onSubmit={login}>
       <div className="login-mark"><LogoMark size={52} /></div><h1>Darkroom</h1>
       <p>{authMode === "signup" ? "Create your own Darkroom account. Your library is yours alone."
@@ -1864,6 +1943,8 @@ export default function Page() {
       <button type="button" className="btn ghost block" onClick={startGuestDemo} style={{ marginTop: 10 }}>
         <I d={icon.image} /> Try with sample photos</button>
       <p className="hint-text" style={{ textAlign: "center", marginTop: 8 }}>Demo only — no account, nothing saved.</p>
+      <button type="button" className="mini-link auth-alt" onClick={() => setTourOpen(true)}>
+        See how Darkroom works</button>
       {(claimAvailable || localPreview) && authMode !== "legacy" && (
         <button type="button" className="mini-link auth-alt"
           onClick={() => { setAuthMode("legacy"); setLoginError(""); }}>
@@ -1875,7 +1956,8 @@ export default function Page() {
           Log in with an account instead</button>
       )}
     </form></div>
-  );
+    {tourOpen && <Walkthrough onClose={closeTour} onTrySample={startGuestDemo} />}
+  </>);
 
   const sideItem = (v: View, label: string, ic: string) => (
     <button key={v} className={`side-item ${view === v && !folderFilter ? "active" : ""} ${dropTarget === v ? "drop-over" : ""}`}
@@ -3145,6 +3227,8 @@ export default function Page() {
                     target="_blank" rel="noreferrer" onClick={() => setMoreOpen(false)}>
                     <I d={icon.image} size={14} /> Portfolio</a>
                 )}
+                <button role="menuitem" onClick={() => { setMoreOpen(false); setTourOpen(true); }}>
+                  <I d={icon.play} size={14} /> Walkthrough</button>
                 <div className="more-label">Account</div>
                 <div className="more-status">
                   {user?.legacy ? "Current Darkroom password (not claimed yet)"
@@ -3437,6 +3521,7 @@ export default function Page() {
       )}
       {exportQueuePanel}
       {toast && <div className="toast" role="status">{toast}</div>}
+      {tourOpen && <Walkthrough onClose={closeTour} />}
     </div>
   );
 }
