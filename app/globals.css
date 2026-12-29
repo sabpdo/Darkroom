@@ -1899,3 +1899,116 @@ input[type=range]::-moz-range-thumb{border-radius:0}
 }
 .develop-canvas:has(.tool-actions) .preview{width:min(100%,calc((100dvh - 430px)*var(--ar,1.5)));max-height:calc(100dvh - 430px)}
 .develop-canvas:has(.tool-crop) .preview{width:min(100%,calc((100dvh - 500px)*var(--ar,1.5)));max-height:calc(100dvh - 500px)}
+
+/* ==== Mobile jank fix Dec 28: one measured layout, no clipped columns ==== */
+@media (max-width:900px){
+  :root{--tabbar-h:calc(52px + env(safe-area-inset-bottom));--dock-h:104px}
+  .shell{height:100dvh;min-height:0;overflow:hidden}
+  .shell .lr-topbar{height:48px;min-height:48px;flex-basis:48px;gap:6px;padding:0 8px!important}
+  .shell .lr-topbar .brand{gap:0}
+  .shell .lr-topbar .brand-mark{width:28px;height:28px}
+  .shell .top-actions{flex:1;min-width:0;gap:2px}
+  .shell .top-search{flex:1;min-width:0}
+  .shell .top-search input{width:100%;height:38px;padding:6px 8px 6px 30px;font-size:16px}
+  .shell .lr-topbar .icon-btn{width:40px;height:40px;flex:none}
+  .shell .stage-switch{height:var(--tabbar-h);padding:4px 8px calc(4px + env(safe-area-inset-bottom))}
+  .shell .stage-switch>button{min-height:44px;padding:6px 4px!important;font-size:13px}
+
+  .shell .main{padding:12px 12px 16px;min-width:0}
+  .shell .main-head{align-items:baseline;gap:8px;margin-bottom:8px}
+  .shell .main-head h2{font-size:21px;line-height:1.15}
+  .shell .main-head .sub{font-size:12px;padding:0}
+  .shell .dropzone{padding:9px 10px;margin-bottom:10px;font-size:12.5px}
+  .shell .grid{gap:10px;min-width:0}
+  .shell .card{min-width:0;padding:6px}
+  .shell .card-meta{padding:7px 1px 0}
+  .shell .card-name{font-size:13px;line-height:1.3}
+  .shell .card-sub{font-size:11.5px}
+  .shell .card-quick button,.shell .select-dot{width:36px;height:36px}
+
+  .shell .center-toolbar{flex-wrap:nowrap;justify-content:flex-start;overflow-x:auto;overflow-y:hidden;
+    scrollbar-width:none;-webkit-overflow-scrolling:touch;min-height:48px;padding:4px 6px;margin-top:8px}
+  .shell .center-toolbar::-webkit-scrollbar,.shell .dock-filters::-webkit-scrollbar{display:none}
+  .shell .center-toolbar>button,.shell .center-toolbar .ct-btn,.shell .ct-group>button{
+    min-width:40px;min-height:40px;padding:6px;justify-content:center}
+  .shell .ct-zoomseg{margin-left:0}
+  .shell .ct-zoom{margin-left:0}
+  .shell .ct-zoom input[type=range]{width:72px}
+  .shell .zoom-seg button{min-height:36px;padding:6px 9px}
+
+  .shell .bottom-dock{margin-bottom:var(--tabbar-h);padding:6px 8px 7px!important}
+  .shell .dock-filters{flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;
+    -webkit-overflow-scrolling:touch;gap:6px!important;min-height:38px}
+  .shell .dock-filters>*{flex:none}
+  .shell .dock-filters .filter-btn{min-height:38px;padding:7px 10px;font-size:12.5px;white-space:nowrap}
+  .shell .dock-count{display:none}
+  .shell .filmstrip{padding:6px 0 0!important;gap:6px;min-height:0}
+  .shell .filmstrip .film-thumb{width:62px;max-height:46px;min-height:46px;flex:none}
+  .shell .film-name{font-size:9px;padding:2px 3px}
+
+  .shell .bulk-bar{left:8px;right:8px;transform:none;bottom:calc(var(--tabbar-h) + var(--dock-h) + 8px);
+    max-width:none;max-height:none;overflow-x:auto;overflow-y:hidden;flex-wrap:nowrap;justify-content:flex-start;
+    scrollbar-width:none;padding:6px;gap:6px}
+  .shell .bulk-bar::-webkit-scrollbar{display:none}
+  .shell .bulk-bar .n{flex:none;padding:0 4px;white-space:nowrap}
+  .shell .bulk-bar button,.shell .bulk-bar select{flex:none;min-height:40px;padding:7px 10px;white-space:nowrap}
+  .shell .toast{left:12px;right:12px;transform:none;max-width:none;
+    bottom:calc(var(--tabbar-h) + var(--dock-h) + 10px);padding:10px 12px;font-size:12.5px;line-height:1.4}
+  .shell.has-bulk .toast{bottom:calc(var(--tabbar-h) + var(--dock-h) + 62px)}
+
+  .shell .lr-grid>.sidebar,.shell .lr-grid>.panel-right{
+    bottom:var(--tabbar-h)!important;max-height:calc(100dvh - 48px - var(--tabbar-h))!important;
+    padding:8px 14px 18px!important}
+  .shell .sheet-close{min-height:44px;margin-bottom:8px}
+
+  /* Edit: photo/toolbar get the top split, adjustments scroll in the bottom split. */
+  .shell .develop{grid-template-columns:minmax(0,1fr)!important;min-height:0}
+  .shell .develop-center{grid-row:1;min-height:0;padding:6px 10px 0;overflow:hidden}
+  .shell .editor-head{min-height:38px;margin:0;gap:6px;overflow:visible}
+  .shell .editor-head .icon-btn{min-height:38px;padding:7px 10px}
+  .shell .develop-canvas{flex:1;min-height:0;overflow:hidden;justify-content:center;padding:2px 0}
+  .shell .develop-canvas .preview{width:min(100%,calc(29dvh * var(--ar,1.5)));max-height:29dvh}
+  .shell .develop-canvas:has(.tool-actions) .preview{width:min(100%,calc(24dvh * var(--ar,1.5)));max-height:24dvh}
+  .shell .develop-canvas:has(.tool-crop) .preview{width:min(100%,calc(22dvh * var(--ar,1.5)));max-height:22dvh}
+  .shell .preview-hint{display:none}
+  .shell .develop-right-wrap{grid-row:2;display:flex;flex-direction:column;min-height:0;height:100%;overflow:hidden}
+  .shell .develop-right{flex:1;min-height:0;height:100%;max-height:none!important;overflow-y:auto;overflow-x:hidden;
+    -webkit-overflow-scrolling:touch;padding:6px 14px 18px;border-top:1px solid var(--divider)}
+  .shell .develop-right::before{display:none}
+  .shell .sheet-drag{order:-2;flex:none;padding:3px 0 7px;margin:0}
+  .shell .develop-right .tool-strip{order:-1;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px;margin:0 0 8px}
+  .shell .tool-btn{min-height:48px;padding:6px 2px}
+  .shell .edit-head{min-height:38px;margin:0 0 4px}
+  .shell .edit-head-actions{gap:2px}
+  .shell .auto-btn{min-height:38px;padding:7px 8px}
+  .shell .histogram-toggle{min-height:38px;padding:8px 2px}
+  .shell .slider-row{grid-template-columns:78px minmax(0,1fr) 38px;gap:8px;margin-bottom:2px}
+  .shell .settings-row{position:sticky;bottom:0;z-index:6;margin:14px -14px -18px;
+    padding:8px 10px calc(8px + env(safe-area-inset-bottom));background:var(--panel)}
+  .shell .settings-row button{min-height:42px}
+
+  .shell .deliver-tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;margin-bottom:12px}
+  .shell .deliver-tabs button{flex:none;min-height:40px;padding:8px 12px}
+  .shell .field input,.shell .field select,.shell .field textarea{min-height:44px;font-size:16px}
+}
+@media (max-width:480px){
+  .shell .lr-topbar .brand h1{display:none}
+}
+@media (max-width:900px){
+  .shell .toast{animation:none}
+  .shell .settings-row{position:static;flex:none;margin:0;padding:8px 10px}
+  .shell .btn.small{min-height:40px}
+}
+@media (max-width:900px){
+  .shell .lr-grid>.sidebar,.shell .lr-grid>.panel-right{position:fixed!important;left:0;right:0;top:auto;
+    height:auto;z-index:56;overflow-y:auto;-webkit-overflow-scrolling:touch}
+  .shell .develop-canvas:has(.tool-actions){overflow-y:auto;justify-content:flex-start}
+  .shell .develop-canvas .preview{flex:none}
+  .shell .develop-canvas .chip-row{flex:none;width:100%;flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;
+    scrollbar-width:none;padding-bottom:2px}
+  .shell .develop-canvas .chip-row::-webkit-scrollbar{display:none}
+  .shell .develop-canvas .chip-row>*{flex:none}
+  .shell .crop-straighten-row,.shell .tool-actions{flex:none;width:100%}
+}
+.develop-right-wrap .develop-right{height:auto;flex:1;min-height:0}
+.develop-right-wrap .settings-row{position:static;flex:none;margin:0}

@@ -2533,8 +2533,11 @@ export default function Page() {
           /* Windowed grid: only rows near the viewport mount, so a
              2,000-photo catalog keeps a small DOM. Row height is fixed by
              the 4/3 thumb + meta block. */
-          const gap = 18, avail = Math.max(280, gridScroll.width - 36);
-          const cols = Math.max(1, Math.floor((avail + gap) / (gridZoom + gap)));
+          const gap = isMobile ? 10 : 18;
+          const measured = Math.min(gridScroll.width, winW || gridScroll.width);
+          const avail = Math.max(280, measured - (isMobile ? 24 : 36));
+          const cols = isMobile ? 2
+            : Math.max(1, Math.floor((avail + gap) / (gridZoom + gap)));
           const colW = (avail - gap * (cols - 1)) / cols;
           const rowH = colW * 0.75 + 78 + gap;
           const rows = Math.ceil(gridVisible.length / cols);
@@ -2543,7 +2546,7 @@ export default function Page() {
           const slice = cullView === "grid" ? gridVisible.slice(startRow * cols, endRow * cols) : [];
           return (
         <div className="grid" data-total={gridVisible.length} data-rendered={slice.length}
-          style={{ gridTemplateColumns: `repeat(${cols},1fr)` }}>
+          style={{ gridTemplateColumns: `repeat(${cols},minmax(0,1fr))`, gap }}>
           {startRow > 0 && <div aria-hidden="true" style={{ gridColumn: "1 / -1", height: startRow * rowH - gap }} />}
           {slice.map((p) => (
             <article key={p.id}
@@ -2564,10 +2567,12 @@ export default function Page() {
               <div className="thumb">
                 <EditedPreview photo={p} alt={p.name} fit="contain"
                   srcOverride={!online && px(p).smartPreview ? px(p).smartPreview : undefined} />
-                {p.flag !== "none" && <span className={`pick-badge ${p.flag}`}><I d={icon.flag} size={11} />{p.flag === "pick" ? "Pick" : "Reject"}</span>}
-                {edited(p.edits) && <span className="edited-badge">EDITED</span>}
+                <span className="card-badges">
+                  {p.flag !== "none" && <span className={`pick-badge ${p.flag}`}><I d={icon.flag} size={11} />{p.flag === "pick" ? "Pick" : "Reject"}</span>}
+                  {Boolean(px(p).virtualCopyOf) && <span className="edited-badge virtual-badge">VIRTUAL COPY</span>}
+                  {edited(p.edits) && <span className="edited-badge">EDITED</span>}
+                </span>
                 {labelOf(p) && <span className="label-dot" style={{ background: LABELS.find(([n]) => n === labelOf(p))?.[1] }} title={`${labelOf(p)} label`} />}
-                {Boolean(px(p).virtualCopyOf) && <span className="edited-badge virtual-badge">VIRTUAL COPY</span>}
                 {stackOf(p) && (stackCounts.get(stackOf(p)) || 0) > 1 && (
                   <button className="stack-badge" title={expandedStacks.has(stackOf(p)) ? "Collapse stack" : "Expand stack"}
                     aria-label={`${stackCounts.get(stackOf(p))} photos in stack`}
@@ -3056,7 +3061,7 @@ export default function Page() {
   };
 
   return (
-    <div className={`shell ${isMobile ? "is-mobile" : ""}`} style={{ height: "100dvh", overflow: "hidden" }}>
+    <div className={`shell ${isMobile ? "is-mobile" : ""} ${selectedIds.length > 0 && module === "library" ? "has-bulk" : ""}`} style={{ height: "100dvh", overflow: "hidden" }}>
       {/* module bar: identity plate left, modules right (Classic arrangement) */}
       {!layout.barsHide && (<header className="topbar lr-topbar">
         <div className="brand"><div className="brand-mark"><LogoMark size={26} /></div>
@@ -3460,7 +3465,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   const cropStartEdits = useRef<Edits | null>(null);
   const [compareOpen, setCompareOpen] = useState(false);
   const [zoomMode, setZoomMode] = useState<"fit" | "50" | "100">("fit");
-  const [sheetH, setSheetH] = useState(52);
+  const [sheetH, setSheetH] = useState(42);
   const [histOpen, setHistOpen] = useState(false);
   const [comparePos, setComparePos] = useState(50);
   const [showOriginal, setShowOriginal] = useState(false);
@@ -3844,7 +3849,8 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
     <div className="develop" role="region" aria-label={`Edit ${photo.name}`}
       style={{ position: "relative", inset: "auto", zIndex: "auto", flex: 1, minHeight: 0, width: "100%",
         gridTemplateColumns: isMobile ? undefined
-          : `${leftEffE}px ${leftInlineE && winW >= 1400 ? 6 : 0}px minmax(min(480px,100%),1fr) ${rightInlineE ? 6 : 0}px ${rightEffE}px` }}>
+          : `${leftEffE}px ${leftInlineE && winW >= 1400 ? 6 : 0}px minmax(min(480px,100%),1fr) ${rightInlineE ? 6 : 0}px ${rightEffE}px`,
+        gridTemplateRows: isMobile ? `minmax(0,1fr) minmax(0,${sheetH}dvh)` : undefined }}>
       {(leftInlineE || leftOverlayE) && (<aside className="develop-left panel-left"
         style={leftOverlayE ? { position: "fixed", left: 0, top: 44, bottom: 0, zIndex: 56,
           width: "min(320px,88vw)", boxShadow: "0 18px 50px rgba(0,0,0,.5)" } : undefined}>
@@ -4163,9 +4169,9 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         style={isMobile ? { maxHeight: `${sheetH}dvh` } : undefined}>
         {isMobile && <div className="sheet-drag" aria-label="Drag to resize adjustments sheet"
           onPointerDown={(ev) => { ev.preventDefault(); const y0 = ev.clientY, h0 = sheetH;
-            const move = (e2: PointerEvent) => setSheetH(Math.min(88, Math.max(24, h0 + (y0 - e2.clientY) / window.innerHeight * 100)));
+            const move = (e2: PointerEvent) => setSheetH(Math.min(58, Math.max(30, h0 + (y0 - e2.clientY) / window.innerHeight * 100)));
             const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up);
-              setSheetH((h) => h < 38 ? 28 : h < 66 ? 52 : 84); };
+              setSheetH((h) => h < 36 ? 32 : h < 50 ? 42 : 56); };
             window.addEventListener("pointermove", move); window.addEventListener("pointerup", up); }}><span /></div>}
         {rightOverlayE && <button className="icon-btn sheet-close" onClick={() => setRightOpen(false)}>
           <I d={icon.x} size={15} /> Close</button>}
@@ -4518,6 +4524,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         </div>
 </Section>
       </SectionGroup>
+      </aside>)}
       {(rightInlineE || rightOverlayE || isMobile) && (
         <div className="settings-row" role="toolbar" aria-label="Settings">
           <button onClick={() => onCopySettings(e)} title="Copy this photo's settings">
@@ -4542,7 +4549,6 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             <I d={icon.undo} size={14} /> Reset</button>
         </div>
       )}
-      </aside>)}
       </div>
       {syncOpen && (
         <div className="shortcuts-scrim" onClick={() => setSyncOpen(false)}>
