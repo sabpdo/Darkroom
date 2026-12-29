@@ -2012,3 +2012,14 @@ input[type=range]::-moz-range-thumb{border-radius:0}
 }
 .develop-right-wrap .develop-right{height:auto;flex:1;min-height:0}
 .develop-right-wrap .settings-row{position:static;flex:none;margin:0}
+
+/* Card badges stack in one column so Pick / Virtual copy / Edited can
+   never overlap each other, whatever the card width. */
+.card .card-badges{position:absolute;top:8px;left:8px;z-index:3;display:flex;
+  flex-direction:column;align-items:flex-start;gap:4px;pointer-events:none}
+.card .card-badges .pick-badge,
+.card .card-badges .edited-badge,
+.card .card-badges .edited-badge.virtual-badge{position:static}
+/* Edited lives in the meta row, clear of the thumbnail badges and the
+   hover quick actions. */
+.card .card-sub .edited-badge.meta-badge{position:static;flex:none}

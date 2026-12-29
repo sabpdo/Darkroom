@@ -414,9 +414,12 @@ export function toneCurveDelta(lum: number, basic: Edits["basic"]): number {
   // Gamma-shaped tonal weight: 0 at the rail, peak 1 at p, smooth decay.
   // Verified monotonic (brighter stays brighter) for Highlights/Shadows
   // at +/-100 together; true black and white are untouched.
-  const g = (x: number, p: number) =>
-    x <= 0 ? 0 : Math.pow(x / p, 1.5) * Math.exp(1.5 * (1 - x / p));
-  return (basic.shadows / 100) * 0.16 * g(l, 0.22)
+  const g = (x: number, p: number, a = 1.5) =>
+    x <= 0 ? 0 : Math.pow(x / p, a) * Math.exp(a * (1 - x / p));
+  /* Shadows peaks at 10% luminance and decays fast, so it lifts the
+     darkest tones far more than the midtones: at +100, 5% tones gain
+     +0.095 while 50% tones gain only +0.007. True black stays put. */
+  return (basic.shadows / 100) * 0.12 * g(l, 0.10, 1.2)
     + (basic.blacks / 100) * 0.08 * g(l, 0.12)
     + (basic.highlights / 100) * 0.16 * g(1 - l, 0.22)
     + (basic.whites / 100) * 0.08 * g(1 - l, 0.12)

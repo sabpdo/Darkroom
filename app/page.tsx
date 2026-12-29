@@ -2570,7 +2570,6 @@ export default function Page() {
                 <span className="card-badges">
                   {p.flag !== "none" && <span className={`pick-badge ${p.flag}`}><I d={icon.flag} size={11} />{p.flag === "pick" ? "Pick" : "Reject"}</span>}
                   {Boolean(px(p).virtualCopyOf) && <span className="edited-badge virtual-badge">VIRTUAL COPY</span>}
-                  {edited(p.edits) && <span className="edited-badge">EDITED</span>}
                 </span>
                 {labelOf(p) && <span className="label-dot" style={{ background: LABELS.find(([n]) => n === labelOf(p))?.[1] }} title={`${labelOf(p)} label`} />}
                 {stackOf(p) && (stackCounts.get(stackOf(p)) || 0) > 1 && (
@@ -2601,6 +2600,7 @@ export default function Page() {
               <div className="card-meta">
                 <div className="card-name">{p.name}{p.sample ? " · sample" : ""}</div>
                 <div className="card-sub">
+                  {edited(p.edits) && <span className="edited-badge meta-badge">EDITED</span>}
                   <span className="stars readonly">{[1, 2, 3, 4, 5].map((n) => (
                     <button key={n} className={p.rating >= n ? "filled" : ""} tabIndex={-1} aria-hidden="true"><I d={icon.star} size={13} fill={p.rating >= n} /></button>))}
                   </span>
