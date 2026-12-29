@@ -103,7 +103,7 @@ export function Range({ label, value, min, max, step = 1, fmt, onChange, default
       <label title="Double-click to reset" onDoubleClick={() => onChange(reset)}>
         {changed && <span className="changed-dot" aria-hidden="true" />}{label}
         {changed && <span className="sr-only"> (changed)</span>}</label>
-      <input type="range" min={min} max={max} step={step} value={value} aria-label={label}
+      <input type="range" min={min} max={max} step={step} value={value} aria-label={label} data-label={label}
         title="Arrow keys nudge · Shift for larger steps · double-click label to reset"
         style={{ ["--fill" as any]: `${((value - min) / (max - min)) * 100}%` }}
         onKeyDown={(ev) => {

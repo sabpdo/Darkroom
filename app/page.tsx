@@ -3558,6 +3558,10 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   const [healSize, setHealSize] = useState(4);
   const [activeHealId, setActiveHealId] = useState<string | null>(null);
   const [presetName, setPresetName] = useState("");
+  const [presetTab, setPresetTab] = useState<"looks" | "yours">("looks");
+  const [activePreset, setActivePreset] = useState<{ id: string; name: string;
+    base: Edits; target: Edits; amount: number } | null>(null);
+  useEffect(() => { setActivePreset(null); }, [photo.id]);
   const [hslBand, setHslBand] = useState<HslBandName>("blue");
   const [soloSections, setSoloSections] = useState<boolean>(() => {
     try { return localStorage.getItem("darkroom-solo-sections") === "1"; } catch { return false; }
@@ -3573,6 +3577,35 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   const cropDrag = useRef<{ corner: string; startX: number; startY: number; rect: { x: number; y: number; w: number; h: number } } | null>(null);
   const e = normalizeEdits(photo.edits);
   const setEdit = (patch: Partial<Edits>) => onPatch({ edits: { ...e, ...patch } });
+  /* Preset/profile Amount: blend numeric settings between the edits from
+     before the look was applied and the look itself (100 = full look). */
+  const blendEdits = (base: any, target: any, t: number): any => {
+    if (typeof base === "number" && typeof target === "number")
+      return Math.round((base + (target - base) * t) * 100) / 100;
+    if (Array.isArray(base) && Array.isArray(target) && base.length === target.length)
+      return base.map((b, i) => blendEdits(b, target[i], t));
+    if (base && target && typeof base === "object" && typeof target === "object") {
+      const out: any = { ...target };
+      for (const k of Object.keys(target)) {
+        if (["masks", "heals", "redeye", "cropRect", "focalX", "focalY", "zoom", "rotate"].includes(k)) continue;
+        if (k in base) out[k] = blendEdits(base[k], target[k], t);
+      }
+      return out;
+    }
+    return target;
+  };
+  const applyLook = (id: string, name: string, target: Edits, extra?: Record<string, unknown>) => {
+    nextHistoryLabel = `Preset \u201c${name}\u201d applied`;
+    setActivePreset({ id, name, base: JSON.parse(JSON.stringify(e)),
+      target: JSON.parse(JSON.stringify(target)), amount: 100 });
+    onPatch({ edits: target, ...(extra || {}) } as Partial<Photo>);
+    say(`\u201c${name}\u201d applied. Drag Amount to dial it back.`);
+  };
+  const setPresetAmount = (amount: number) => {
+    if (!activePreset) return;
+    setActivePreset({ ...activePreset, amount });
+    onPatch({ edits: normalizeEdits(blendEdits(activePreset.base, activePreset.target, amount / 100)) });
+  };
   const activateTool = (next: EditorTool) => {
     if (next === tool) {
       if (tool === "crop" && cropStartEdits.current) onPatch({ edits: cropStartEdits.current });
@@ -3867,17 +3900,60 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           <EditedPreview photo={{ ...photo, edits: e }} alt={photo.name} fit="contain" maxDim={480} />
           <span className="navigator-name">{photo.name}</span>
         </div>
-        <div className="side-label">Presets</div>
-        {presets.length === 0
-          ? <p className="side-note">No presets yet. Save one from the Presets section.</p>
+        <div className="side-label preset-head"><span>Presets</span></div>
+        <div className="preset-tabs" role="tablist" aria-label="Preset lists">
+          {([["looks", "Looks"], ["yours", "Yours"]] as const).map(([t, label]) => (
+            <button key={t} role="tab" aria-selected={presetTab === t}
+              className={presetTab === t ? "on" : ""} onClick={() => setPresetTab(t)}>{label}</button>
+          ))}
+        </div>
+        {presetTab === "looks" ? (<>
+          <details className="preset-group" open>
+            <summary>Style</summary>
+            {CAMERA_PROFILES.map((prof) => (
+              <div key={prof.id}>
+                <button className={`preset-item ${activePreset?.id === prof.id ? "on" : ""}`}
+                  aria-pressed={activePreset?.id === prof.id}
+                  onClick={() => applyLook(prof.id, prof.name, applyCameraProfile(e, prof.id),
+                    { cameraProfileId: prof.id })}>
+                  <span className="grow">{prof.name}</span></button>
+                {activePreset?.id === prof.id && (
+                  <div className="preset-amount">{slider("Amount", activePreset.amount, 0, 100, 1,
+                    (v) => String(v), setPresetAmount, 100)}</div>)}
+              </div>
+            ))}
+          </details>
+          <details className="preset-group">
+            <summary>Calibration</summary>
+            {CALIBRATION_PRESETS.map((prof) => (
+              <div key={prof.id}>
+                <button className={`preset-item ${activePreset?.id === prof.id ? "on" : ""}`}
+                  aria-pressed={activePreset?.id === prof.id}
+                  onClick={() => applyLook(prof.id, prof.name, applyCalibrationPreset(e, prof.id),
+                    { calibrationPresetId: prof.id })}>
+                  <span className="grow">{prof.name}</span></button>
+                {activePreset?.id === prof.id && (
+                  <div className="preset-amount">{slider("Amount", activePreset.amount, 0, 100, 1,
+                    (v) => String(v), setPresetAmount, 100)}</div>)}
+              </div>
+            ))}
+          </details>
+        </>) : presets.length === 0
+          ? <p className="side-note">No presets yet. Save one from the Presets section in Adjust.</p>
           : presets.map((preset) => (
-            <button key={preset.id} className="side-item" onClick={() => { nextHistoryLabel = `Preset \u201c${preset.name}\u201d applied`;
-              onPatch({ edits: applyPreset(e, preset) }); say(`Preset \u201c${preset.name}\u201d applied.`); }}>
-              <I d={icon.bookmark} size={15} /><span className="grow">{preset.name}</span>
-              <span className="mini-btn" role="button" aria-label={`Delete preset ${preset.name}`} title="Delete preset"
-                onClick={(ev) => { ev.stopPropagation(); onDeletePreset(preset.id); say(`Preset \u201c${preset.name}\u201d deleted.`); }}>
-                <I d={icon.trash} size={13} /></span>
-            </button>
+            <div key={preset.id}>
+              <button className={`preset-item ${activePreset?.id === preset.id ? "on" : ""}`}
+                aria-pressed={activePreset?.id === preset.id}
+                onClick={() => applyLook(preset.id, preset.name, applyPreset(e, preset))}>
+                <span className="grow">{preset.name}</span>
+                <span className="mini-btn" role="button" aria-label={`Delete preset ${preset.name}`} title="Delete preset"
+                  onClick={(ev) => { ev.stopPropagation(); onDeletePreset(preset.id); say(`Preset \u201c${preset.name}\u201d deleted.`); }}>
+                  <I d={icon.trash} size={13} /></span>
+              </button>
+              {activePreset?.id === preset.id && (
+                <div className="preset-amount">{slider("Amount", activePreset.amount, 0, 100, 1,
+                  (v) => String(v), setPresetAmount, 100)}</div>)}
+            </div>
           ))}
 
         {leftExtra}
@@ -4183,6 +4259,9 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           <I d={icon.x} size={15} /> Close</button>}
         <div className="edit-head"><span>Edit</span>
           <span className="edit-head-actions">
+            <button className="auto-btn presets-pill" title="Open presets"
+              onClick={() => { setLeftOpen(true); setRightOpen(false); }}>
+              <I d={icon.bookmark} size={13} /> Presets</button>
             <button className={`auto-btn ${showClipping ? "on" : ""}`} aria-pressed={showClipping}
               title="Show clipped shadows (blue) and highlights (red) on the photo"
               onClick={() => setShowClipping(!showClipping)}>Clipping</button>
@@ -4191,6 +4270,9 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
               onClick={() => { const v = !soloSections; setSoloSections(v);
                 try { localStorage.setItem("darkroom-solo-sections", v ? "1" : "0"); } catch { /* private mode */ } }}>Solo</button>
             <button className="auto-btn" onClick={() => { setEdit({ exposure: 8, contrast: 12, basic: { ...e.basic, highlights: -18, shadows: 18, whites: 8, blacks: -8, vibrance: 10 } }); say("Auto tone applied. Fine-tune with the sliders."); }}>Auto</button>
+            <button className={`auto-btn ${e.saturation <= -100 ? "on" : ""}`} aria-pressed={e.saturation <= -100}
+              title="Black and white (Saturation -100)"
+              onClick={() => setEdit({ saturation: e.saturation <= -100 ? 0 : -100 })}>B&amp;W</button>
           </span>
         </div>
         {winW < 1200 && !histOpen
@@ -4210,32 +4292,46 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             </button>
           ))}
         </div>
-        <SectionGroup solo={soloSections} initialOpenId="Light and color">
-        <Section title="Light and color" defaultOpen={true} changed={differs(e.basic, dflt.basic) || e.exposure !== 0 || e.contrast !== 0 || e.saturation !== 0} onReset={() => setEdit({ basic: defaultEdits().basic, exposure: 0, contrast: 0, saturation: 0 })}>
-        <div className="subhead-row"><span>White balance</span>
-          <button className={`aspect-btn ${tool === "wb" ? "on" : ""}`} aria-pressed={tool === "wb"}
-            title="Click a neutral area on the photo to set white balance"
-            onClick={() => setTool(tool === "wb" ? "none" : "wb")}>
-            <I d={icon.dropper} size={13} /> Eyedropper</button>
+        <div className="profile-row">
+          <label htmlFor="camera-profile">Profile</label>
+          <select id="camera-profile" aria-label="Camera profile"
+            value={(photo as any).cameraProfileId || "standard"}
+            onChange={(ev) => {
+              const prof = CAMERA_PROFILES.find((x) => x.id === ev.target.value);
+              if (prof) applyLook(prof.id, prof.name, applyCameraProfile(e, prof.id),
+                { cameraProfileId: prof.id });
+            }}>
+            {CAMERA_PROFILES.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+          </select>
         </div>
-        {slider("Temperature", e.basic.temp, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, temp: v } }))}
-        {slider("Tint", e.basic.tint, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, tint: v } }))}
-        <div className="subhead-row"><span>Tone</span></div>
+        <SectionGroup solo={soloSections} initialOpenId="Light">
+        <Section title="Light" defaultOpen={true} changed={e.exposure !== 0 || e.contrast !== 0 || e.basic.highlights !== 0 || e.basic.shadows !== 0 || e.basic.whites !== 0 || e.basic.blacks !== 0} onReset={() => setEdit({ exposure: 0, contrast: 0, basic: { ...e.basic, highlights: 0, shadows: 0, whites: 0, blacks: 0 } })}>
         {slider("Exposure", e.exposure, -100, 100, 1, stops, (v) => setEdit({ exposure: v }))}
         {slider("Contrast", e.contrast, -100, 100, 1, signed, (v) => setEdit({ contrast: v }))}
         {slider("Highlights", e.basic.highlights, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, highlights: v } }))}
         {slider("Shadows", e.basic.shadows, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, shadows: v } }))}
         {slider("Whites", e.basic.whites, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, whites: v } }))}
         {slider("Blacks", e.basic.blacks, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, blacks: v } }))}
+</Section>
+<Section title="Point Curve" defaultOpen={false} changed={differs(e.curves, dflt.curves)} onReset={() => setEdit({ curves: defaultEdits().curves })}>
+        <ToneCurve curves={e.curves} onChange={(curves) => setEdit({ curves })} />
+</Section>
+<Section title="Color" defaultOpen={true} changed={e.basic.temp !== 0 || e.basic.tint !== 0 || e.basic.texture !== 0 || e.basic.clarity !== 0 || e.basic.dehaze !== 0 || e.basic.vibrance !== 0 || e.saturation !== 0} onReset={() => setEdit({ saturation: 0, basic: { ...e.basic, temp: 0, tint: 0, texture: 0, clarity: 0, dehaze: 0, vibrance: 0 } })}>
+        <div className="wb-row"><span>White Balance</span>
+          <span className="wb-value">{e.basic.temp === 0 && e.basic.tint === 0 ? "As Shot" : "Custom"}</span>
+          <button className={`aspect-btn ${tool === "wb" ? "on" : ""}`} aria-pressed={tool === "wb"}
+            title="Click a neutral area on the photo to set white balance"
+            onClick={() => setTool(tool === "wb" ? "none" : "wb")}>
+            <I d={icon.dropper} size={13} /></button>
+        </div>
+        {slider("Temp", e.basic.temp, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, temp: v } }))}
+        {slider("Tint", e.basic.tint, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, tint: v } }))}
+        {slider("Vibrance", e.basic.vibrance, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, vibrance: v } }))}
+        {slider("Saturation", e.saturation, -100, 100, 1, signed, (v) => setEdit({ saturation: v }))}
         <div className="subhead-row"><span>Presence</span></div>
         {slider("Texture", e.basic.texture, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, texture: v } }))}
         {slider("Clarity", e.basic.clarity, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, clarity: v } }))}
         {slider("Dehaze", e.basic.dehaze, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, dehaze: v } }))}
-        {slider("Vibrance", e.basic.vibrance, -100, 100, 1, signed, (v) => setEdit({ basic: { ...e.basic, vibrance: v } }))}
-        {slider("Saturation", e.saturation, -100, 100, 1, signed, (v) => setEdit({ saturation: v }))}
-</Section>
-<Section title="Curve" defaultOpen={false} changed={differs(e.curves, dflt.curves)} onReset={() => setEdit({ curves: defaultEdits().curves })}>
-        <ToneCurve curves={e.curves} onChange={(curves) => setEdit({ curves })} />
 </Section>
 <Section title="Color mixer" defaultOpen={false} changed={differs(e.grading.hsl, dflt.grading.hsl)}
   onReset={() => setEdit({ grading: { ...e.grading, hsl: defaultEdits().grading.hsl } })}>

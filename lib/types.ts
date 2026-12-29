@@ -435,6 +435,9 @@ export function normalizePreset(raw: any, i: number): Preset | null {
  */
 export type CameraProfile = { id: string; name: string; note: string; settings: Partial<PresetSettings> };
 export const CAMERA_PROFILES: CameraProfile[] = [
+  { id: "standard", name: "Standard", note: "Balanced starting point; tone and color back to neutral.",
+    settings: { exposure: 0, contrast: 0, saturation: 0,
+      basic: { ...defaultBasic() } } },
   { id: "neutral", name: "Neutral", note: "Flat, faithful starting point; minimal color push.",
     settings: { exposure: 0, contrast: -6, saturation: -8,
       basic: { ...defaultBasic(), highlights: -10, shadows: 8, vibrance: 4 } } },
