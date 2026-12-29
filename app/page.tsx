@@ -1916,7 +1916,7 @@ export default function Page() {
             addToCollection(selected.has(dragId) && selected.size > 1 ? selectedIds : [dragId], c.id);
             setDragId(null);
           }}>
-          <I d={icon.layers} size={16} /><span className="grow">{c.name}</span>
+          <I d={icon.layers} size={16} /><span className="grow" title={c.name}>{c.name}</span>
           {((lib as any).sharedAlbums || []).some((a: any) => a.collectionId === c.id) && <I d={icon.share} size={13} />}
           <span className="count">{countFor(c.id)}</span>
           {withManage && <>
@@ -3884,7 +3884,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
                 <div key={c.id} className="row wrap" style={{ marginBottom: 8 }}>
                   <button className={`check-row grow ${on ? "on" : ""}`} style={{ marginBottom: 0 }}
                     onClick={() => onToggleCollection(c.id, !on)} aria-pressed={on}>
-                    <span className="box">{on && <I d={icon.check} size={13} />}</span>{c.name}
+                    <span className="box">{on && <I d={icon.check} size={13} />}</span><span className="collection-name" title={c.name}>{c.name}</span>
                     <span className="hint">{on ? "In this collection" : "Tap to add"}</span>
                   </button>
                   {on && <button className="btn ghost small" onClick={() => onSetCollectionCover(c)}>

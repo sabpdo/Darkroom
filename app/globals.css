@@ -1551,7 +1551,7 @@ input[type=range]::-moz-range-thumb{border-radius:0}
   white-space:normal;overflow:visible;text-overflow:clip;word-break:break-word;
   text-align:left;padding:3px 4px;background:var(--panel)}
 .film-thumb.on{border-color:var(--copper)}
-.side-item .grow,.preset-row .grow,.queue-list strong,.panel-head .grow,.import-name,
+.preset-row .grow,.queue-list strong,.panel-head .grow,.import-name,
 .editor-head h3,.dock-count,.meta-value{white-space:normal;overflow:visible;
   text-overflow:clip;word-break:break-word}
 .meta-value{text-align:right;min-width:0}
@@ -2023,3 +2023,6 @@ input[type=range]::-moz-range-thumb{border-radius:0}
 /* Edited lives in the meta row, clear of the thumbnail badges and the
    hover quick actions. */
 .card .card-sub .edited-badge.meta-badge{position:static;flex:none}
+
+.side-item .grow{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;word-break:normal}
+.check-row .collection-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;word-break:normal;text-align:left}
