@@ -2,11 +2,14 @@
 /* Canvas rendering of the non-destructive edit stack.
  * Order: crop + light/color, healing/clone, local masks, then a pixel pass
  * for lens distortion / chromatic shift / vignette / color grading / HSL.
- * This works on the JPEG/PNG you uploaded — it is not Adobe Camera Raw and
- * does not develop RAW files (RAW imports show their embedded JPEG preview;
- * see lib/audit.ts). Subject/sky/background/people masks, content-aware
- * fill, denoise/sharpen/upscale are labelled approximations built from
- * color/position heuristics and blur blends, not AI models.
+ * RAW imports are decoded with LibRaw WASM at import time (lib/rawdecode.ts)
+ * or, when decode fails, show their embedded JPEG preview (lib/audit.ts);
+ * either way editing works on the stored working copy.
+ * Subject/sky/background/people masks with a `seg` payload use the real
+ * SegFormer segmentation alpha stored on the mask (lib/segment.ts); older
+ * masks without one use the labelled color/position heuristic below.
+ * Content-aware fill, denoise/sharpen/upscale remain labelled
+ * approximations built from blur blends, not AI models.
  * Originals are never modified. */
 import {
   Edits, HSL_BANDS, Mask, MaskComponent, Photo, RenderOptions, aspectValue, filterCss, hasAdvancedEdits,
@@ -162,9 +165,47 @@ function shapeAlpha(type: "brush" | "radial" | "linear", geom: ShapeGeom, feathe
   }
   return c;
 }
-function maskAlpha(mask: Mask, w: number, h: number, base?: HTMLCanvasElement): HTMLCanvasElement {
+/** Crop window as fractions of the full frame, for full-frame seg masks. */
+export type CropFractions = { x: number; y: number; w: number; h: number };
+/** The crop window renderEdited uses, as fractions (ratio = width/height). */
+export function cropFractionsFor(e: Edits, ratio: number): CropFractions {
+  const W = Math.max(0.05, ratio), H = 1;
+  let cw = W, ch = H, cx = 0, cy = 0;
+  if (e.aspect === "free" && e.cropRect) {
+    cw = (e.cropRect.w / 100) * W; ch = (e.cropRect.h / 100) * H;
+    cx = Math.min((e.cropRect.x / 100) * W, W - cw);
+    cy = Math.min((e.cropRect.y / 100) * H, H - ch);
+  } else {
+    const target = aspectValue(e.aspect);
+    if (target) { if (cw / ch > target) cw = ch * target; else ch = cw / target; }
+    cw /= e.zoom; ch /= e.zoom;
+    cx = Math.min(Math.max((e.focalX / 100) * W - cw / 2, 0), W - cw);
+    cy = Math.min(Math.max((e.focalY / 100) * H - ch / 2, 0), H - ch);
+  }
+  return { x: cx / W, y: cy / H, w: cw / W, h: ch / H };
+}
+function maskAlpha(
+  mask: Mask, w: number, h: number, base?: HTMLCanvasElement,
+  segImg?: HTMLImageElement | null, crop?: CropFractions,
+): HTMLCanvasElement {
   let c: HTMLCanvasElement;
-  if (isApproxMaskType(mask.type) && base) c = approxMaskAlpha(mask, base);
+  if (mask.seg && segImg) {
+    // Real segmentation alpha, stored full-frame: draw only the cropped
+    // window so it lines up with the cropped render. Feather blurs the
+    // model's hard edge.
+    c = makeCanvas(w, h);
+    const x = c.getContext("2d")!;
+    const cf = crop || { x: 0, y: 0, w: 1, h: 1 };
+    const blur = (mask.feather / 100) * Math.min(w, h) * 0.02;
+    if (blur > 0.3) x.filter = `blur(${blur.toFixed(1)}px)`;
+    x.imageSmoothingEnabled = true; x.imageSmoothingQuality = "high";
+    x.drawImage(segImg,
+      cf.x * segImg.naturalWidth, cf.y * segImg.naturalHeight,
+      Math.max(1, cf.w * segImg.naturalWidth), Math.max(1, cf.h * segImg.naturalHeight),
+      0, 0, w, h);
+    x.filter = "none";
+  }
+  else if (isApproxMaskType(mask.type) && base) c = approxMaskAlpha(mask, base);
   else if (mask.type === "brush" || mask.type === "radial" || mask.type === "linear")
     c = shapeAlpha(mask.type, mask, mask.feather, w, h);
   else c = makeCanvas(w, h); // approx mask without a base renders empty
@@ -184,30 +225,36 @@ function maskAlpha(mask: Mask, w: number, h: number, base?: HTMLCanvasElement): 
   return c;
 }
 /** Red overlay preview of a mask (alpha = mask strength), for the editor. */
-export async function maskOverlayUrl(mask: Mask, photo: Photo, aspect: number): Promise<string> {
+export async function maskOverlayUrl(
+  mask: Mask, photo: Photo, aspect: number, crop?: CropFractions,
+): Promise<string> {
   const w = 640, h = Math.max(80, Math.round(w / Math.max(0.2, aspect)));
   let base: HTMLCanvasElement | undefined;
-  if (isApproxMaskType(mask.type)) {
+  if (!mask.seg && isApproxMaskType(mask.type)) {
     try {
       const img = await loadImage(photo.src);
       base = makeCanvas(w, h);
       base.getContext("2d")!.drawImage(img, 0, 0, w, h);
     } catch { base = undefined; }
   }
-  const alpha = maskAlpha(mask, w, h, base);
+  const segImg = mask.seg ? await loadImage(mask.seg.png).catch(() => null) : null;
+  const alpha = maskAlpha(mask, w, h, base, segImg, crop);
   const c = makeCanvas(w, h), x = c.getContext("2d")!;
   x.fillStyle = "rgba(208,80,50,0.55)"; x.fillRect(0, 0, w, h);
   x.globalCompositeOperation = "destination-in"; x.drawImage(alpha, 0, 0);
   return c.toDataURL("image/png");
 }
-function applyMask(base: HTMLCanvasElement, mask: Mask) {
+function applyMask(
+  base: HTMLCanvasElement, mask: Mask,
+  segImg?: HTMLImageElement | null, crop?: CropFractions,
+) {
   if (mask.type === "brush" && !mask.points.length) return;
   if (mask.exposure === 0 && mask.contrast === 0 && mask.saturation === 0) return;
   const { width: w, height: h } = base;
   const layer = makeCanvas(w, h), lx = layer.getContext("2d")!;
   lx.filter = filterCss(mask); lx.drawImage(base, 0, 0);
   lx.globalCompositeOperation = "destination-in";
-  lx.drawImage(maskAlpha(mask, w, h, base), 0, 0);
+  lx.drawImage(maskAlpha(mask, w, h, base, segImg, crop), 0, 0);
   base.getContext("2d")!.drawImage(layer, 0, 0);
 }
 
@@ -586,7 +633,16 @@ export async function renderEdited(
   ctx.filter = "none";
   applyRedEye(canvas, e);
   applyHeals(canvas, e);
-  for (const mask of e.masks) applyMask(canvas, mask);
+  // Segmentation alphas are stored full-frame; map them through the
+  // same crop window the base image was drawn with.
+  const cropFrac: CropFractions = {
+    x: cx / img.naturalWidth, y: cy / img.naturalHeight,
+    w: cw / img.naturalWidth, h: ch / img.naturalHeight,
+  };
+  for (const mask of e.masks) {
+    const segImg = mask.seg ? await loadImage(mask.seg.png).catch(() => null) : null;
+    applyMask(canvas, mask, segImg, cropFrac);
+  }
   overlayPass(canvas, e);
   pixelPass(canvas, e);
   canvas = geometryPass(canvas, e);

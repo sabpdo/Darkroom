@@ -67,7 +67,7 @@ Live at [sabrina-lightroom.vercel.app](https://sabrina-lightroom.vercel.app). Ac
 - **Detail and lens**: sharpening, noise reduction, distortion, vignette, and chromatic fringe correction
 - **Transform and crop**: perspective, scale, straighten, flip/rotate; free crop with draggable handles, aspect presets (original, 1:1, 4:5, 3:2, 16:9), rule-of-thirds/golden-ratio/diagonal overlays, and a focal point
 - **Effects**: grain and vignette
-- **Local adjustments**: brush, radial, and linear masks with per-mask exposure/contrast/saturation; healing and clone spot removal; red-eye removal
+- **Local adjustments**: real segmentation masks (subject/sky/background/people, SegFormer ADE20K running in the browser) plus brush, radial, and linear masks, each with per-mask exposure/contrast/saturation; healing and clone spot removal; red-eye removal
 - **Enhance**: canvas denoise, sharpening, and 2x/4x upscale baked into a new copy — the original stays untouched
 - **Before/after**: hold or drag to compare with the original at any time
 - **Histogram**: live RGB and luminance histogram with clipping notes
@@ -229,8 +229,8 @@ The owner account publishes directly into photography portfolio chapters. The pu
 - **Canvas approximations**: lens correction, perspective transform, clarity/texture, dehaze, sharpening, noise reduction, calibration, and red-eye are manual canvas operations — useful for everyday fixes, not a substitute for a dedicated RAW pipeline on difficult files
 - **Denoise and upscale** smooth and resample pixels in the browser; they do not recover real detail, and large upscales soften
 - **Healing and fill** copy and blend nearby pixels; busy backgrounds will show it
-- **Masks** are brush/radial/linear tools you place yourself; there is no automatic subject detection in the shipped build
-- **RAW support is in progress**: segmentation masks and in-browser RAW decoding (including CR2) are being added and exist in the codebase, but they are not claimed as shipped until verified end to end on the live site. Everyday editing works on the JPEG/PNG/WebP you uploaded
+- **Segmentation masks** run a SegFormer ADE20K model in the browser (transformers.js; first use downloads about 27 MB, then it is cached; the photo is never uploaded). Subject means the detected person, or a region you pick from what the model found — there is no generic subject class. Older approximation masks (color/position guesses) still render and are labelled as approximations
+- **RAW decoding** happens in the browser with LibRaw compiled to WebAssembly (CR2/CR3/DNG/NEF/ARW and friends): camera white balance, sRGB, stored as a working-copy JPEG capped at 3000px on the long edge (large sensors decode at half size). The original RAW file is not stored. If decode fails, import falls back to the embedded JPEG preview and labels the photo preview-based
 - **No true tether**: a web page cannot hold a USB camera tether — no live view, no camera control; watched import depends on the browser's file and camera pickers
 - **Sync only if env is set**: cloud sync, shared albums, and publishing exist only when the storage variables are configured
 - **Display P3 is approximate**: the canvas pipeline is sRGB-based, so sRGB is the accurate export path

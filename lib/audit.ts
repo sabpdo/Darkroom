@@ -3,9 +3,10 @@
  * Honesty notes (the UI should repeat these where relevant):
  * - EXIF/GPS parsing reads the JPEG APP1/TIFF metadata that is actually in
  *   the file; it does not invent values.
- * - RAW support is preview-only: DNG/CR3/NEF/ARW (and friends) are scanned
- *   for their largest embedded JPEG, and that preview is what gets edited.
- *   The RAW sensor data is never developed here — this is not Camera Raw.
+ * - RAW files (CR2/CR3/DNG/NEF/ARW and friends) are decoded with LibRaw
+ *   WASM at import (lib/rawdecode.ts). The helpers here are the fallback:
+ *   scan for the largest embedded JPEG preview when decode fails, and
+ *   label the result preview-based.
  * - Color-space conversion is a matrix approximation on sRGB values;
  *   exported JPEGs are not tagged with a real ICC profile.
  * - The PDF builder embeds JPEGs as-is (DCTDecode) in a minimal PDF 1.4
@@ -264,18 +265,23 @@ function jpegEnd(b: Uint8Array, start: number): number {
     const len = (b[off + 2] << 8) | b[off + 3];
     if (len < 2) return -1;
     if (marker === 0xda) {
-      // Start of scan: entropy data until EOI, honouring FF00 stuffing and RSTn.
+      // Start of scan: entropy data honouring FF00 stuffing and RSTn.
+      // Progressive JPEGs have several scans with table segments between
+      // them, so a non-RST marker resumes the segment walk there instead
+      // of failing; only EOI ends the file.
       let i = off + 2 + len;
+      let resumed = false;
       while (i + 1 < b.length) {
         if (b[i] === 0xff) {
           const m = b[i + 1];
           if (m === 0xd9) return i + 2;
           if (m === 0x00 || (m >= 0xd0 && m <= 0xd7)) { i += 2; continue; }
           if (m === 0xff) { i += 1; continue; }
-          return -1;
+          off = i; resumed = true; break;
         }
         i++;
       }
+      if (resumed) continue;
       return -1;
     }
     off += 2 + len;
@@ -338,7 +344,7 @@ export function detectRaw(filename: string, input?: ArrayBuffer | Uint8Array): R
   return {
     format, preview,
     note: preview
-      ? `${format} RAW: editing its embedded JPEG preview — the RAW data itself is not developed here.`
+      ? `${format} RAW: editing its embedded JPEG preview (preview-based, not a RAW decode).`
       : `${format} RAW: no embedded JPEG preview found, so there is nothing to edit here yet.`,
   };
 }

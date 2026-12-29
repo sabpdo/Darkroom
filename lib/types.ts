@@ -3,14 +3,25 @@ export type Aspect = "free" | "original" | "1:1" | "4:5" | "3:2" | "16:9";
 
 /* ---------- local masks ---------- */
 /**
- * "subject" | "sky" | "background" | "people" are APPROXIMATIONS, not AI
- * segmentation: render.ts scores each pixel with color / luminance /
- * position heuristics (sky = blue + bright + near the top, subject =
- * centre-weighted and unlike the frame edges, background = inverse of
- * subject, people = user-placed ellipse zones boosted by skin-tone hues).
- * They are labelled as approximations in the UI on purpose — there is no
- * machine-learning model behind them.
+ * Subject / sky / background / people masks created now carry a real
+ * segmentation result in `seg` (SegFormer ADE20K run in the browser,
+ * see lib/segment.ts): an alpha PNG of the detected region, stored as
+ * an edit parameter so the original is untouched and preview/export
+ * share the same math.
+ *
+ * Older masks of those types (and the explicit no-model fallback) have
+ * no `seg` and remain APPROXIMATIONS: render.ts scores each pixel with
+ * color / luminance / position heuristics (sky = blue + bright + near
+ * the top, subject = centre-weighted and unlike the frame edges,
+ * background = inverse of subject, people = user-placed ellipse zones
+ * boosted by skin-tone hues). The UI labels which is which.
  */
+export type SegMaskData = {
+  label: string; // detected region, e.g. "sky", "person", "mountain"
+  model: string; // model that produced it, for honest labelling
+  /** Alpha PNG data URL, full-frame, white = inside the region. */
+  png: string;
+};
 export type MaskType = "brush" | "radial" | "linear" | "subject" | "sky" | "background" | "people" | "luminance" | "color";
 export const MASK_TYPES: MaskType[] = ["brush", "radial", "linear", "subject", "sky", "background", "people", "luminance", "color"];
 export const APPROX_MASK_TYPES: MaskType[] = ["subject", "sky", "background", "people", "luminance", "color"];
@@ -45,6 +56,8 @@ export type Mask = {
   zones?: MaskZone[];
   /** Add/subtract shapes combined with the base shape. Absent on older saves. */
   components?: MaskComponent[];
+  /** Real segmentation result; absent = heuristic approximation (older saves). */
+  seg?: SegMaskData;
 };
 const MASK_LABELS: Record<MaskType, string> = {
   brush: "Brush", radial: "Radial", linear: "Linear",
@@ -279,6 +292,12 @@ export function normalizeEdits(raw: any): Edits {
         x: num(z?.x, 50, 0, 100), y: num(z?.y, 42, 0, 100),
         rx: num(z?.rx, 18, 2, 90), ry: num(z?.ry, 26, 2, 90),
       })) } : {}),
+      ...(m?.seg && typeof m.seg.png === "string" &&
+          m.seg.png.startsWith("data:image/png") && m.seg.png.length <= 600_000
+        ? { seg: { label: String(m.seg.label || "region").slice(0, 60),
+            model: String(m.seg.model || "segmentation").slice(0, 80),
+            png: m.seg.png } }
+        : {}),
     })) : [],
     heals: Array.isArray(raw.heals) ? raw.heals.slice(0, 200).map((h: any, i: number) => ({
       id: String(h?.id || `heal-${i}`),
@@ -528,9 +547,15 @@ export type FaceTag = { id: string; name: string; x: number; y: number; r: numbe
 export type GpsCoord = { lat: number; lng: number; altitude?: number };
 export type ExifRecord = Record<string, string | number | boolean | null>;
 export type RawInfo = {
-  format: string; // e.g. "DNG", "CR3", "NEF", "ARW" (upper-case, no dot)
-  preview: boolean; // an embedded JPEG preview was found and is what src shows
-  note: string; // honest note: the RAW itself is not developed here
+  format: string; // e.g. "CR2", "DNG", "CR3", "NEF", "ARW" (upper-case, no dot)
+  preview: boolean; // src is the embedded JPEG preview (not a decode)
+  /** True when src is a real LibRaw decode of the sensor data. */
+  decoded?: boolean;
+  /** Working-copy size stored in src, when decoded. */
+  workingWidth?: number; workingHeight?: number;
+  /** Sensor output size, when decoded. */
+  fullWidth?: number; fullHeight?: number;
+  note: string; // honest note: decoded working copy vs embedded preview
 };
 export type Snapshot = { id: string; name: string; createdAt: number; edits: Edits };
 export type HistoryEntry = { id: string; label: string; at: number; edits: Edits };
@@ -667,6 +692,13 @@ export function normalizePhoto(raw: any, i = 0): Photo {
     exif,
     raw: p.raw && typeof p.raw === "object" && typeof p.raw.format === "string"
       ? { format: p.raw.format.slice(0, 12).toUpperCase(), preview: Boolean(p.raw.preview),
+          ...(p.raw.decoded ? { decoded: true } : {}),
+          ...(Number.isFinite(Number(p.raw.workingWidth)) && p.raw.workingWidth
+            ? { workingWidth: Math.round(Number(p.raw.workingWidth)),
+                workingHeight: Math.round(Number(p.raw.workingHeight) || 0) } : {}),
+          ...(Number.isFinite(Number(p.raw.fullWidth)) && p.raw.fullWidth
+            ? { fullWidth: Math.round(Number(p.raw.fullWidth)),
+                fullHeight: Math.round(Number(p.raw.fullHeight) || 0) } : {}),
           note: str(p.raw.note, "", 300) }
       : null,
     virtualCopyOf: typeof p.virtualCopyOf === "string" && p.virtualCopyOf ? p.virtualCopyOf.slice(0, 120) : null,

@@ -8,7 +8,8 @@ import {
   LENS_PROFILES, CAMERA_PROFILES, CALIBRATION_PRESETS,
   applyLensProfile, applyCameraProfile, applyCalibrationPreset,
 } from "@/lib/types";
-import { loadImage, maskOverlayUrl, renderEdited } from "@/lib/render";
+import { cropFractionsFor, loadImage, maskOverlayUrl, renderEdited } from "@/lib/render";
+import { SEG_DOWNLOAD_MB, segmentPhoto, segmenterLoaded, type SegLabelMask } from "@/lib/segment";
 import { CollectionCoverPanel, ColorWheel, EditedPreview, Histogram, PublishQueuePanel, Range, Section, SectionGroup, ToneCurve, type Section as PortfolioSection } from "./panels";
 
 /* Darkroom: Sabrina's private photo workspace. Stages are Cull / Edit /
@@ -1278,7 +1279,7 @@ export default function Page() {
     importCancel.current = false;
     setImportProgress({ done: 0, total: incoming.length });
     setBusy(`Importing ${incoming.length} photo${incoming.length === 1 ? "" : "s"}…`);
-    const added: Photo[] = []; let rawNotes = 0;
+    const added: Photo[] = []; let rawNotes = 0; let rawDecoded = 0; let rawPreviewOnly = 0;
     let base = Math.max(0, ...lib.photos.map((p) => p.sort));
     let memberBase = activeCollection
       ? Math.max(0, ...lib.photos.flatMap((p) => p.memberships.filter((m) => m.collectionId === activeCollection.id).map((m) => m.sort))) : 0;
@@ -1300,15 +1301,38 @@ export default function Page() {
         let src = "", pathname: string | undefined, rawPreview = false;
         let rawInfo: any = undefined;
         if (isRaw(file.name)) {
-          const preview = buffer
-            ? await auditCall(["extractEmbeddedJpegDataUrl"], buffer) : undefined;
-          rawInfo = buffer ? await auditCall(["detectRaw"], file.name, buffer) : undefined;
-          if (typeof preview === "string" && preview) { src = preview; rawPreview = true; }
-          else { src = rawPlaceholder(file.name); rawNotes++; }
-          if (!rawInfo) rawInfo = { format: (file.name.split(".").pop() || "RAW").toUpperCase(),
-            preview: rawPreview,
-            note: rawPreview ? "Embedded preview."
-              : "No embedded JPEG preview found, so there is nothing to edit here yet." };
+          const format = (file.name.split(".").pop() || "RAW").toUpperCase();
+          // Real decode first (LibRaw WASM, lazy-loaded in a worker);
+          // embedded JPEG preview only when decode fails. The stored
+          // src is a working copy either way — the RAW file itself is
+          // not kept, and rawInfo says which path produced it.
+          let decoded: any = null;
+          if (buffer) {
+            try {
+              setBusy(`Decoding ${file.name} with LibRaw…`);
+              const { decodeRawToJpeg } = await import("@/lib/rawdecode");
+              decoded = await decodeRawToJpeg(buffer);
+            } catch { decoded = null; }
+          }
+          if (decoded) {
+            src = decoded.dataUrl; rawDecoded++;
+            rawInfo = { format, preview: false, decoded: true,
+              workingWidth: decoded.width, workingHeight: decoded.height,
+              fullWidth: decoded.fullWidth, fullHeight: decoded.fullHeight,
+              note: `Decoded from ${format} RAW with LibRaw in your browser` +
+                `${decoded.halfSize ? " at half size" : ""}. Working copy ` +
+                `${decoded.width} × ${decoded.height} of ${decoded.fullWidth} × ${decoded.fullHeight}; ` +
+                `the original ${format} file is not stored.` };
+          } else {
+            const preview = buffer
+              ? await auditCall(["extractEmbeddedJpegDataUrl"], buffer) : undefined;
+            if (typeof preview === "string" && preview) { src = preview; rawPreview = true; rawPreviewOnly++; }
+            else { src = rawPlaceholder(file.name); rawNotes++; }
+            rawInfo = { format, preview: rawPreview,
+              note: rawPreview
+                ? `Preview-based: LibRaw could not decode this ${format} here, so you are editing its embedded JPEG preview, not the RAW data.`
+                : `No embedded JPEG preview found and LibRaw could not decode this ${format}, so there is nothing to edit here yet.` };
+          }
         } else if (mode === "cloud") {
           const up = await shrinkForUpload(file);
           const form = new FormData(); form.append("file", up);
@@ -1346,8 +1370,12 @@ export default function Page() {
       setLib((l) => ({ ...l, photos: [...l.photos, ...added] }));
       setActiveId(added[0].id);
       say(rawNotes
-        ? `Imported ${added.length}. ${rawNotes} RAW file${rawNotes === 1 ? "" : "s"} had no preview.`
-        : activeCollection ? `Added to ${activeCollection.name}.` : "Added to your Unassigned pool.");
+        ? `Imported ${added.length}. ${rawNotes} RAW file${rawNotes === 1 ? "" : "s"} could not be decoded or previewed.`
+        : rawDecoded || rawPreviewOnly
+          ? `Imported ${added.length}.` +
+            (rawDecoded ? ` ${rawDecoded} RAW decoded with LibRaw.` : "") +
+            (rawPreviewOnly ? ` ${rawPreviewOnly} RAW preview-based (decode failed).` : "")
+          : activeCollection ? `Added to ${activeCollection.name}.` : "Added to your Unassigned pool.");
     }
     setBusy(""); setImportProgress(null);
   };
@@ -2273,7 +2301,10 @@ export default function Page() {
           {metaRow("Virtual copy of", px(photo).virtualCopyOf
             ? (lib.photos.find((p) => p.id === px(photo).virtualCopyOf)?.name || "another photo") : undefined)}
           {metaRow("Smart preview", px(photo).smartPreview ? "Built (offline-ready)" : "Not built")}
-          {metaRow("RAW", px(photo).raw ? px(photo).raw.format : undefined)}
+          {metaRow("RAW", px(photo).raw
+            ? `${px(photo).raw.format} — ${px(photo).raw.decoded ? "LibRaw decode" : px(photo).raw.preview ? "embedded preview" : "no preview"}`
+            : undefined)}
+          {px(photo).raw?.note && <p className="hint-text" style={{ marginTop: 4 }}>{px(photo).raw.note}</p>}
           {!exif.make && !exif.dateTime && <p className="hint-text" style={{ marginTop: 8 }}>No EXIF in this file.</p>}
           <div className="chip-row" style={{ marginTop: 10 }}>
             <button className="aspect-btn" onClick={() => makeSmartPreviews([photo])}>
@@ -3656,6 +3687,9 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   const [showMaskOverlay, setShowMaskOverlay] = useState(false);
   const [maskOverlay, setMaskOverlay] = useState("");
   const [activeComponentId, setActiveComponentId] = useState<string | null>(null);
+  const [segBusy, setSegBusy] = useState("");
+  const [segChoices, setSegChoices] = useState<{ kind: MaskType; labels: SegLabelMask[] } | null>(null);
+  useEffect(() => { setSegChoices(null); }, [photo.id]);
   const importRef = useRef<HTMLInputElement>(null);
   const previewRef = useRef<HTMLDivElement>(null);
   const [gridMode, setGridMode] = useState<"thirds" | "golden" | "diagonal" | "none">("thirds");
@@ -3782,13 +3816,13 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
     if (!showMaskOverlay || !activeMask) { setMaskOverlay(""); return; }
     let alive = true;
     const t = setTimeout(() => {
-      maskOverlayUrl(activeMask, photo, previewAspect)
+      maskOverlayUrl(activeMask, photo, previewAspect, cropFractionsFor(e, ratio))
         .then((u) => { if (alive) setMaskOverlay(u); })
         .catch(() => { if (alive) setMaskOverlay(""); });
     }, 160);
     return () => { alive = false; clearTimeout(t); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showMaskOverlay, activeMaskKey, photo.src, previewAspect]);
+  }, [showMaskOverlay, activeMaskKey, photo.src, previewAspect, editsKey, ratio]);
 
   const patchMask = (id: string, patch: Partial<Mask>) =>
     setEdit({ masks: e.masks.map((m) => (m.id === id ? { ...m, ...patch } : m)) });
@@ -3803,6 +3837,54 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
     if (type === "brush") activateTool("brush");
     say(type === "brush" ? "Brush mask added. Paint on the photo where the adjustment should apply."
       : `${mask.name} added. Adjust its position and strength below.`);
+  };
+
+  /* Real segmentation mask: SegFormer runs on this device (model
+     downloads once, then cached; photo is never uploaded). The alpha
+     is stored on the mask, so the original and existing edits are
+     untouched and preview/export share the render math. */
+  const addSegMask = (type: MaskType, found: SegLabelMask, model: string, invert = false) => {
+    const mask: Mask = { ...newMask(type, uid(), e.masks.length + 1),
+      name: `${type === "background" ? "Background" : found.label[0].toUpperCase() + found.label.slice(1)} mask ${e.masks.length + 1}`,
+      exposure: type === "background" ? -18 : 22, feather: 35,
+      ...(invert ? { invert: true } : {}),
+      seg: { label: found.label, model, png: found.png } };
+    setEdit({ masks: [...e.masks, mask] });
+    setActiveMaskId(mask.id); setActiveComponentId(null); setShowMaskOverlay(true);
+    setSegChoices(null);
+    say(`${mask.name} added from the detected ${found.label} region (${Math.round(found.coverage * 100)}% of the frame). Adjust exposure, contrast and saturation below.`);
+  };
+  const runSegmentation = async (kind: "subject" | "sky" | "background" | "people") => {
+    if (segBusy) return;
+    setSegChoices(null);
+    setSegBusy(segmenterLoaded() ? "Finding regions…" : `First use downloads the model (about ${SEG_DOWNLOAD_MB} MB, then cached)…`);
+    try {
+      const { labels, model } = await segmentPhoto(photo.src, (s) => setSegBusy(s));
+      const find = (label: string) => labels.find((l) => l.label === label);
+      if (kind === "sky") {
+        const sky = find("sky");
+        if (sky) { addSegMask("sky", sky, model); return; }
+        say("No sky region was detected in this photo. Pick a detected region below, or use the approximation.");
+        setSegChoices({ kind, labels }); return;
+      }
+      if (kind === "people") {
+        const person = find("person");
+        if (person) { addSegMask("people", person, model); return; }
+        say("No person was detected in this photo. Pick a detected region below, or use the approximation.");
+        setSegChoices({ kind, labels }); return;
+      }
+      // Subject: the person when there is one; otherwise the model has
+      // no generic "subject" class, so let Sabrina pick the region.
+      const person = find("person");
+      if (person) { addSegMask(kind, person, model, kind === "background"); return; }
+      say(kind === "background"
+        ? "No person detected to take the background around. Pick the subject region below and the mask will cover everything else."
+        : "No person detected. Pick which detected region is your subject:");
+      setSegChoices({ kind, labels });
+    } catch (err: any) {
+      say(`The segmentation model could not load (it needs a network connection the first time)${err?.message ? `: ${String(err.message).slice(0, 140)}` : ""}. Nothing was changed; the approximation masks below still work offline.`);
+      setSegChoices({ kind, labels: [] });
+    } finally { setSegBusy(""); }
   };
 
   const patchComponent = (compId: string, patch: Partial<MaskComponent>) => {
@@ -4501,13 +4583,34 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
 </Section>
 {rightExtra}
 <Section title="Masking" defaultOpen={false} changed={e.masks.length > 0} onReset={() => setEdit({ masks: [] })}>
-        <p className="hint-text" style={{ marginTop: 0 }}>Smart masks</p>
-        <div className="chip-row" style={{ marginBottom: 12 }}>
-          <button className="aspect-btn" onClick={() => addMask("subject")}><I d={icon.sparkle} size={13} /> Subject</button>
-          <button className="aspect-btn" onClick={() => addMask("sky")}><I d={icon.sparkle} size={13} /> Sky</button>
-          <button className="aspect-btn" onClick={() => addMask("background")}><I d={icon.sparkle} size={13} /> Background</button>
-          <button className="aspect-btn" onClick={() => addMask("people")}><I d={icon.sparkle} size={13} /> People</button>
+        <p className="hint-text" style={{ marginTop: 0 }}>Smart masks — real segmentation on this device; your photo is not uploaded</p>
+        <div className="chip-row" style={{ marginBottom: 8 }}>
+          <button className="aspect-btn" disabled={Boolean(segBusy)} onClick={() => runSegmentation("subject")}><I d={icon.sparkle} size={13} /> Subject</button>
+          <button className="aspect-btn" disabled={Boolean(segBusy)} onClick={() => runSegmentation("sky")}><I d={icon.sparkle} size={13} /> Sky</button>
+          <button className="aspect-btn" disabled={Boolean(segBusy)} onClick={() => runSegmentation("background")}><I d={icon.sparkle} size={13} /> Background</button>
+          <button className="aspect-btn" disabled={Boolean(segBusy)} onClick={() => runSegmentation("people")}><I d={icon.sparkle} size={13} /> People</button>
         </div>
+        {segBusy && <p className="hint-text" role="status">{segBusy}</p>}
+        {!segBusy && !segmenterLoaded() && (
+          <p className="hint-text">First use downloads the segmentation model (about {SEG_DOWNLOAD_MB} MB) and caches it in this browser.</p>)}
+        {segChoices && segChoices.labels.length > 0 && (
+          <div style={{ marginBottom: 12 }}>
+            <p className="hint-text">Detected regions — tap one to mask it{segChoices.kind === "background" ? " (mask covers everything else)" : ""}:</p>
+            <div className="chip-row">
+              {segChoices.labels.slice(0, 8).map((l) => (
+                <button key={l.label} className="aspect-btn"
+                  onClick={() => addSegMask(segChoices.kind, l, "SegFormer ADE20K (in-browser)", segChoices.kind === "background")}>
+                  {l.label} · {Math.round(l.coverage * 100)}%</button>
+              ))}
+            </div>
+          </div>
+        )}
+        {segChoices && (
+          <p className="hint-text" style={{ marginBottom: 12 }}>
+            No model? <button className="mini-link" onClick={() => { addMask(segChoices.kind); setSegChoices(null); }}>
+              Use the {segChoices.kind} approximation instead</button> (color/position guess, not segmentation).
+          </p>
+        )}
         <p className="hint-text">Manual masks</p>
         <div className="chip-row" style={{ marginBottom: 12 }}>
           <button className="aspect-btn" onClick={() => addMask("brush")}><I d={icon.plus} size={13} /> Brush</button>
@@ -4538,7 +4641,10 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             {slider("Mask contrast", activeMask.contrast, -100, 100, 1, signed, (v) => patchMask(activeMask.id, { contrast: v }))}
             {slider("Mask saturation", activeMask.saturation, -100, 100, 1, signed, (v) => patchMask(activeMask.id, { saturation: v }))}
             {slider("Feather", activeMask.feather, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { feather: v }), 50)}
-            {["subject", "sky", "background", "people"].includes(activeMask.type) && (<>
+            {activeMask.seg && (
+              <p className="hint-text">Segmented region: {activeMask.seg.label} · {activeMask.seg.model}. Feather softens its edge.</p>)}
+            {!activeMask.seg && ["subject", "sky", "background", "people"].includes(activeMask.type) && (<>
+              <p className="hint-text">Approximation mask (color/position guess, not segmentation).</p>
               {slider("Threshold", (activeMask as any).threshold ?? 50, 0, 100, 1, (v) => String(v),
                 (v) => patchMask(activeMask.id, { threshold: v } as any), 50)}
             </>)}
@@ -4550,7 +4656,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
               {slider("Target hue", activeMask.angle, 0, 360, 1, (v) => v + "°", (v) => patchMask(activeMask.id, { angle: v }), 240)}
               {slider("Hue range", activeMask.rx, 2, 90, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { rx: v }), 25)}
             </>)}
-            {activeMask.type === "people" && (<>
+            {activeMask.type === "people" && !activeMask.seg && (<>
               {slider("Zone across", activeMask.cx, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cx: v, zones: [{ x: v, y: activeMask.cy, rx: activeMask.rx, ry: activeMask.ry }] } as any))}
               {slider("Zone down", activeMask.cy, 0, 100, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { cy: v, zones: [{ x: activeMask.cx, y: v, rx: activeMask.rx, ry: activeMask.ry }] } as any))}
               {slider("Zone width", activeMask.rx, 2, 90, 1, (v) => v + "%", (v) => patchMask(activeMask.id, { rx: v, zones: [{ x: activeMask.cx, y: activeMask.cy, rx: v, ry: activeMask.ry }] } as any))}
