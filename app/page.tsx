@@ -1955,7 +1955,7 @@ export default function Page() {
         <I d={icon.folder} size={15} /><span className="grow">{watchName ? `Watching: ${watchName}` : "Watch a folder…"}</span></button>
       {watchName && <button className="side-item" onClick={() => { watchHandle.current = null; setWatchName(""); say("Stopped watching that folder."); }}>
         <I d={icon.x} size={15} /><span className="grow">Stop watching</span></button>}
-      <div className="side-label"><span>Catalog</span></div>
+      <div className="side-label"><span>Backup</span></div>
       <button className="side-item" onClick={exportCatalog}>
         <I d={icon.download} size={15} /><span className="grow">Back up catalog (JSON)</span></button>
       <button className="side-item" onClick={() => catalogRef.current?.click()}>
