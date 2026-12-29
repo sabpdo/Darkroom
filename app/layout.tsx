@@ -3,8 +3,30 @@ import "./globals.css";
 import { Inter } from "next/font/google";
 const inter = Inter({ subsets: ["latin"], variable: "--font-inter", display: "swap" });
 export const metadata: Metadata = {
+  metadataBase: new URL("https://sabrina-lightroom.vercel.app"),
   title: "Darkroom",
-  description: "Your private darkroom: cull, edit and deliver photos.",
+  description: "Sort, edit and publish photos from your browser.",
+  icons: {
+    icon: [
+      { url: "/icon.svg", type: "image/svg+xml" },
+      { url: "/favicon-32.png", sizes: "32x32", type: "image/png" },
+    ],
+    apple: [{ url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
+  },
+  openGraph: {
+    title: "Darkroom",
+    description: "Sort, edit and publish photos from your browser.",
+    url: "https://sabrina-lightroom.vercel.app",
+    siteName: "Darkroom",
+    type: "website",
+    images: [{ url: "/opengraph-image", width: 1200, height: 630, alt: "Darkroom" }],
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "Darkroom",
+    description: "Sort, edit and publish photos from your browser.",
+    images: ["/opengraph-image"],
+  },
   robots: { index: false, follow: false },
   appleWebApp: { capable: true, title: "Darkroom", statusBarStyle: "black-translucent" },
 };
