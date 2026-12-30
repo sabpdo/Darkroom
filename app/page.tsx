@@ -608,9 +608,9 @@ export default function Page() {
     try { localStorage.setItem("lr-tour-v1", "done"); } catch {}
   }, []);
   useEffect(() => {
-    if (phase !== "open") return;
+    if (phase !== "open" || guestDemo) return;
     try { if (localStorage.getItem("lr-tour-v1") !== "done") setTourOpen(true); } catch {}
-  }, [phase]);
+  }, [phase, guestDemo]);
   const [newName, setNewName] = useState("");
   const [renaming, setRenaming] = useState<string | null>(null);
   const [renameText, setRenameText] = useState("");
@@ -3188,7 +3188,7 @@ export default function Page() {
   };
 
   return (
-    <div className={`shell module-${module} ${isMobile ? "is-mobile" : ""} ${selectedIds.length > 0 && module === "library" ? "has-bulk" : ""}`} style={{ height: "100dvh", overflow: "hidden" }}>
+    <div className={`shell module-${module} ${isMobile ? "is-mobile" : ""} ${selectedIds.length > 0 && module === "library" ? "has-bulk" : ""} ${leftOpen || rightOpen || moreOpen ? "overlay-open" : ""}`} style={{ height: "100dvh", overflow: "hidden" }}>
       {/* module bar: identity plate left, modules right (Classic arrangement) */}
       {!layout.barsHide && (<header className="topbar lr-topbar">
         <div className="brand"><div className="brand-mark"><LogoMark size={26} /></div>
@@ -3278,7 +3278,7 @@ export default function Page() {
                     <I d={icon.lock} size={14} /> Claim owner library</button>
                 )}
                 <button role="menuitem" onClick={() => { setMoreOpen(false); lock(); }}>
-                  <I d={icon.lock} size={14} /> Log out</button>
+                  <I d={icon.lock} size={14} /> {guestDemo ? "Exit demo" : "Log out"}</button>
               </div>
             )}
           </div>

@@ -2400,3 +2400,42 @@ input[type=range][data-label="Tint"]::-moz-range-track{
   .shell.has-bulk .center-toolbar{bottom:68px}
   .shell.has-bulk .main{padding-bottom:84px}
 }
+
+/* ==== Fresh-eyes fixes Dec 30, 2026 ====
+   Desktop bulk bar wrapped to two rows and covered the Cull toolbar
+   (the one-row fix only covered <=900px). The topbar stacking context
+   (z30) trapped the More menu and the bottom stage tabs under the bulk
+   bar, toast and Panels scrim, so Log out was covered and the tabs were
+   not tappable with Panels open. Toasts blocked clicks for 3.8s.
+   Compare captions clipped the last star on phones. */
+.shell .bulk-bar{flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;
+  scrollbar-width:none;justify-content:flex-start;
+  max-width:min(1120px,calc(100vw - 24px));padding:6px}
+.shell .bulk-bar::-webkit-scrollbar{display:none}
+.shell .bulk-bar .n{flex:none;padding:0 4px;white-space:nowrap}
+.shell .bulk-bar button,.shell .bulk-bar select{flex:none;white-space:nowrap}
+.toast{pointer-events:none}
+@media (min-width:901px){
+  .shell .bulk-bar{bottom:132px}
+  .shell.has-bulk .center-toolbar{bottom:64px}
+  .shell.has-bulk .main{padding-bottom:76px}
+  .shell.has-bulk .toast{bottom:196px}
+}
+@media (max-width:900px){
+  /* Only while a sheet/menu is open: bottom tabs and the More menu sit
+     above the scrim, Panels sheet and bulk bar. Tour/import/shortcuts
+     keep their own higher layer because they are not overlay-open. */
+  .shell.overlay-open .lr-topbar{z-index:95}
+  .sheet-scrim{bottom:var(--tabbar-h,60px)}
+}
+@media (max-width:760px){
+  .compare-pane figcaption,.survey-cell figcaption{flex-wrap:wrap}
+  .compare-name{flex:1 1 110px}
+  .compare-actions{margin-left:auto}
+  .compare-actions button{min-width:38px;padding:5px 2px}
+}
+/* Toast sits under the topbar while the bulk bar is up, instead of
+   covering the Cull toolbar; compare images give back the height the
+   wrapped caption took so both captions stay above the toolbar. */
+.shell.has-bulk .toast{bottom:auto;top:56px}
+@media (max-width:760px){.compare-img img{height:20.5dvh}}
