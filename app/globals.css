@@ -2364,3 +2364,10 @@ input[type=range][data-label="Tint"]::-moz-range-track{
   .shell .develop-canvas:has(.tool-crop) .preview{width:min(100%,calc(19dvh * var(--ar,1.5)));max-height:19dvh}
   .shell .develop-canvas:has(.tool-actions) .preview{width:min(100%,calc(23dvh * var(--ar,1.5)));max-height:23dvh}
 }
+
+/* Sliders inside scrolling sheets: the browser must not claim the
+   touch gesture for panning (touch-action:auto cancels the slider
+   drag as soon as the finger drifts, so circles do not move on
+   phones). The Range component owns the gesture via pointer events
+   and scrolls the sheet itself for clearly vertical drags. */
+.slider-row input[type=range]{touch-action:none;-webkit-tap-highlight-color:transparent}

@@ -98,12 +98,138 @@ export function Range({ label, value, min, max, step = 1, fmt, onChange, default
     };
     window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
   };
+  /* Own the drag instead of relying on the native range gesture.
+     Inside the scrolling adjustments sheet the native control loses
+     touch drags: the browser claims the gesture for panning as soon
+     as the finger drifts vertically and cancels the slider, so on a
+     phone the circle does not move (and tapping the track never
+     jumps the value on iOS, while on Android it jumps even when the
+     intent was to scroll the sheet). So: touch-action:none in CSS
+     plus a non-passive touchstart preventDefault stop the browser
+     and the native control from taking the gesture, and pointer
+     events here decide by direction -- horizontal moves the value,
+     clearly vertical scrolls the sheet by hand (with momentum).
+     Mouse keeps native-feeling behaviour: click the track to jump,
+     grab the circle to drag relative, Shift for fine. */
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+    const stop = (e: TouchEvent) => e.preventDefault();
+    input.addEventListener("touchstart", stop, { passive: false });
+    return () => input.removeEventListener("touchstart", stop);
+  }, []);
+  const dragRef = useRef<null | {
+    id: number; startX: number; startY: number; lastX: number; lastY: number;
+    startValue: number; current: number; touch: boolean;
+    mode: "pending" | "slider" | "scroll";
+    scroller: HTMLElement | null; velY: number; lastT: number;
+  }>(null);
+  const valueAtX = (input: HTMLInputElement, clientX: number) => {
+    const r = input.getBoundingClientRect();
+    const inset = 8; /* half the circle, so the ends stay reachable */
+    const frac = (clientX - r.left - inset) / Math.max(1, r.width - inset * 2);
+    return clampStep(min + Math.min(1, Math.max(0, frac)) * (max - min));
+  };
+  const findScroller = (el: HTMLElement) => {
+    for (let n = el.parentElement; n; n = n.parentElement) {
+      const oy = getComputedStyle(n).overflowY;
+      if ((oy === "auto" || oy === "scroll") && n.scrollHeight > n.clientHeight) return n;
+    }
+    return null;
+  };
+  const dragStart = (ev: React.PointerEvent<HTMLInputElement>) => {
+    if (ev.pointerType === "mouse" && ev.button !== 0) return;
+    ev.preventDefault();
+    const input = ev.currentTarget;
+    try { input.setPointerCapture(ev.pointerId); } catch { /* already released */ }
+    input.focus({ preventScroll: true });
+    const r = input.getBoundingClientRect();
+    const thumbX = r.left + 8 + ((value - min) / (max - min)) * (r.width - 16);
+    const nearThumb = Math.abs(ev.clientX - thumbX) <= 26;
+    const touch = ev.pointerType !== "mouse";
+    dragRef.current = {
+      id: ev.pointerId, startX: ev.clientX, startY: ev.clientY,
+      lastX: ev.clientX, lastY: ev.clientY,
+      startValue: value, current: value, touch,
+      mode: touch ? "pending" : "slider",
+      scroller: touch ? findScroller(input) : null, velY: 0, lastT: ev.timeStamp,
+    };
+    /* Mouse: jump to the clicked point at once, like the native
+       control. Touch: wait for horizontal intent (see dragMove) so a
+       sheet scroll starting on the track does not change the value. */
+    if (!touch && !nearThumb) { dragRef.current.current = valueAtX(input, ev.clientX); onChange(dragRef.current.current); }
+  };
+  const dragMove = (ev: React.PointerEvent<HTMLInputElement>) => {
+    const d = dragRef.current;
+    if (!d || d.id !== ev.pointerId) return;
+    const dx = ev.clientX - d.startX, dy = ev.clientY - d.startY;
+    if (d.mode === "pending") {
+      /* Bias toward the slider -- the finger started on it -- but a
+         clearly vertical drag is a sheet scroll. */
+      if (Math.abs(dy) > 20 && Math.abs(dy) > 2.5 * Math.abs(dx)) {
+        d.mode = "scroll";
+      } else if (Math.abs(dx) > 5 && Math.abs(dx) > 0.5 * Math.abs(dy)) {
+        d.mode = "slider";
+        /* Grabbed away from the circle: jump to the finger first. */
+        const r = ev.currentTarget.getBoundingClientRect();
+        const thumbX = r.left + 8 + ((d.startValue - min) / (max - min)) * (r.width - 16);
+        if (Math.abs(d.startX - thumbX) > 26) { d.current = valueAtX(ev.currentTarget, ev.clientX); onChange(d.current); }
+        else { /* count the movement that proved intent, too */
+          d.current = Math.min(max, Math.max(min,
+            d.startValue + dx * (max - min) / Math.max(1, r.width - 16)));
+          onChange(clampStep(d.current));
+        }
+        d.lastX = ev.clientX; d.lastY = ev.clientY;
+        return;
+      } else return;
+    }
+    if (d.mode === "scroll") {
+      const dt = Math.max(1, ev.timeStamp - d.lastT);
+      d.velY = 0.7 * d.velY + 0.3 * ((ev.clientY - d.lastY) / dt);
+      if (d.scroller) d.scroller.scrollTop -= ev.clientY - d.lastY;
+      d.lastX = ev.clientX; d.lastY = ev.clientY; d.lastT = ev.timeStamp;
+      return;
+    }
+    const r = ev.currentTarget.getBoundingClientRect();
+    const perPx = (max - min) / Math.max(1, r.width - 16);
+    const fine = ev.shiftKey ? 0.1 : 1;
+    /* Keep current unrounded: rounding every move to the step
+       would eat several units over one drag (and all of a
+       Shift-fine drag, whose moves are fractions of a step). */
+    d.current = Math.min(max, Math.max(min,
+      d.current + (ev.clientX - d.lastX) * perPx * fine));
+    d.lastX = ev.clientX; d.lastY = ev.clientY;
+    onChange(clampStep(d.current));
+  };
+  const dragEnd = (ev: React.PointerEvent<HTMLInputElement>) => {
+    const d = dragRef.current;
+    dragRef.current = null;
+    if (!d || d.id !== ev.pointerId) return;
+    if (d.mode === "scroll" && d.scroller && Math.abs(d.velY) > 0.25) {
+      /* Hand the flick back to the sheet with a little momentum. */
+      const el = d.scroller;
+      let v = -d.velY * 16;
+      const glide = () => {
+        el.scrollTop += v; v *= 0.94;
+        if (Math.abs(v) > 0.5) requestAnimationFrame(glide);
+      };
+      requestAnimationFrame(glide);
+      return;
+    }
+    /* A plain tap on the track sets the value (native iOS range
+       does not); a tap on the circle leaves it where it is. */
+    if (d.touch && d.mode === "pending"
+      && Math.hypot(ev.clientX - d.startX, ev.clientY - d.startY) < 10) {
+      onChange(valueAtX(ev.currentTarget, ev.clientX));
+    }
+  };
   return (
     <div className={`slider-row ${changed ? "changed" : ""}`}>
       <label title="Double-click to reset" onDoubleClick={() => onChange(reset)}>
         {changed && <span className="changed-dot" aria-hidden="true" />}{label}
         {changed && <span className="sr-only"> (changed)</span>}</label>
-      <input type="range" min={min} max={max} step={step} value={value} aria-label={label} data-label={label}
+      <input ref={inputRef} type="range" min={min} max={max} step={step} value={value} aria-label={label} data-label={label}
         title="Arrow keys nudge · Shift for larger steps · double-click label to reset"
         style={{ ["--fill" as any]: `${((value - min) / (max - min)) * 100}%` }}
         onKeyDown={(ev) => {
@@ -113,6 +239,9 @@ export function Range({ label, value, min, max, step = 1, fmt, onChange, default
           ev.preventDefault();
           onChange(clampStep(value + dir * step * (ev.shiftKey ? 10 : 1)));
         }}
+        onPointerDown={dragStart} onPointerMove={dragMove}
+        onPointerUp={dragEnd}
+        onPointerCancel={() => { dragRef.current = null; }}
         onChange={(ev) => onChange(Number(ev.target.value))} />
       {editing !== null ? (
         <input className="slider-value-input" autoFocus value={editing} aria-label={`${label} value`}
