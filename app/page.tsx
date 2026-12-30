@@ -3180,7 +3180,7 @@ export default function Page() {
   };
 
   return (
-    <div className={`shell ${isMobile ? "is-mobile" : ""} ${selectedIds.length > 0 && module === "library" ? "has-bulk" : ""}`} style={{ height: "100dvh", overflow: "hidden" }}>
+    <div className={`shell module-${module} ${isMobile ? "is-mobile" : ""} ${selectedIds.length > 0 && module === "library" ? "has-bulk" : ""}`} style={{ height: "100dvh", overflow: "hidden" }}>
       {/* module bar: identity plate left, modules right (Classic arrangement) */}
       {!layout.barsHide && (<header className="topbar lr-topbar">
         <div className="brand"><div className="brand-mark"><LogoMark size={26} /></div>
@@ -3457,7 +3457,7 @@ export default function Page() {
           <span className="n">{selectedIds.length} selected</span>
           <button onClick={() => { setClipboard(selectedIds); say(`${selectedIds.length} copied. Open a collection and paste to place copies there.`); }}>
             <I d={icon.copy} size={14} /> Copy</button>
-          <button onClick={() => duplicateInto(selectedIds, activeCollection?.id || null, true)}>
+          <button className="bulk-secondary" onClick={() => duplicateInto(selectedIds, activeCollection?.id || null, true)}>
             <I d={icon.layers} size={14} /> Virtual copies</button>
           <select defaultValue="" aria-label="Add selected to collection" onChange={(e) => { if (e.target.value) { addToCollection(selectedIds, e.target.value); e.target.value = ""; } }}>
             <option value="">Add to collection…</option>
@@ -3465,10 +3465,10 @@ export default function Page() {
           </select>
           {activeCollection && <button onClick={() => { removeFromCollection(selectedIds, activeCollection.id); say(`Taken out of ${activeCollection.name}.`); }}>Take out</button>}
           {selectedIds.length > 1 && <button onClick={stackSelected}><I d={icon.layers} size={14} /> Stack</button>}
-          <button onClick={unstackSelected}>Unstack</button>
+          <button className="bulk-secondary" onClick={unstackSelected}>Unstack</button>
           <button onClick={() => patchMany(selectedIds, { flag: "pick" })}><I d={icon.flag} size={14} /> Pick</button>
           <button onClick={() => patchMany(selectedIds, { flag: "reject" })}>Reject</button>
-          <button onClick={() => makeSmartPreviews(lib.photos.filter((p) => selectedIds.includes(p.id)))}>
+          <button className="bulk-secondary" onClick={() => makeSmartPreviews(lib.photos.filter((p) => selectedIds.includes(p.id)))}>
             <I d={icon.sparkle} size={14} /> Smart previews</button>
           <button onClick={() => confirmDelete === "bulk" ? deletePhotos(selectedIds) : setConfirmDelete("bulk")}>
             <I d={icon.trash} size={14} /> {confirmDelete === "bulk" ? "Tap again to delete" : "Delete"}</button>

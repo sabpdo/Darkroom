@@ -2189,3 +2189,178 @@ input[type=range][data-label="Tint"]::-moz-range-track{
 @keyframes tour-rise{from{opacity:0;transform:translateY(8px)}}
 @media (prefers-reduced-motion:reduce){.tour-scrim,.tour-art{animation:none}.tour-dots span{transition:none}}
 @media (max-width:480px){.tour-card{padding:28px 20px 18px}.tour-ring{width:88px;height:88px}}
+
+/* =====================================================================
+   Phone simplification (Dec 29, 2026), <=640px only. Desktop and
+   tablet layouts above are untouched.
+   One job per screen: Cull = grid + one filter line (no filmstrip,
+   the grid is the photos), Edit = photo + adjustments sheet + one
+   filmstrip line (no filter line), Deliver = the export form (no
+   dock at all). Bottom tabs split the full width three ways.
+   Every visible tap target is at least 44px tall.
+   ===================================================================== */
+@media (max-width:640px){
+  :root{--tabbar-h:calc(60px + env(safe-area-inset-bottom));--dock-h:60px}
+  .shell{max-width:100vw}
+  .shell img,.shell canvas{max-width:100%}
+
+  /* top bar: logo, search, import, more. Export lives in Deliver. */
+  .shell .lr-topbar{height:52px;min-height:52px;flex-basis:52px;padding:0 8px!important;gap:6px}
+  .shell .top-search input{height:44px;font-size:16px}
+  .shell .lr-topbar .icon-btn{width:44px;height:44px;min-width:44px}
+  .shell .top-actions .top-icon[aria-label="Export"]{display:none}
+  .more-menu{width:min(284px,calc(100vw - 16px));max-height:calc(100dvh - 130px);overflow-y:auto}
+  .more-menu button,.more-menu a{min-height:44px;padding:10px}
+
+  /* bottom tabs: three equal, full width, thumb height */
+  .shell .module-picker.stage-switch{grid-template-columns:repeat(3,1fr);
+    padding:4px 8px calc(4px + env(safe-area-inset-bottom))}
+  .shell .stage-switch>button{min-height:52px;font-size:14px;font-weight:650;padding:6px 4px!important}
+
+  /* one dock row per module, never two stacked rows */
+  .shell .bottom-dock{margin-bottom:var(--tabbar-h);padding:8px 10px!important}
+  .shell.module-library .filmstrip{display:none}
+  .shell.module-develop .dock-filters{display:none}
+  .shell.module-print .bottom-dock,.shell.module-book .bottom-dock,
+  .shell.module-slideshow .bottom-dock{display:none}
+  .shell .dock-filters{gap:6px!important;min-height:44px}
+  .shell .dock-filters .filter-btn{min-height:44px;padding:8px 14px;font-size:13px}
+  .shell .filmstrip{padding:0!important;gap:6px}
+  .shell .filmstrip .film-thumb{width:66px;min-height:52px;max-height:52px}
+  .filter-pop select{min-height:48px;font-size:16px}
+  .filter-pop .filter-btn{min-height:44px}
+
+  /* Cull: two bigger columns, no hover quick-actions over the photo
+     (pick/reject/star live in the toolbar below the grid) */
+  .shell .main{padding:12px 12px 14px}
+  .shell .main-head h2{font-size:20px}
+  .shell .grid{grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:10px}
+  .shell .card{padding:6px}
+  .shell .card-name{font-size:13px}
+  .shell .card-quick{display:none}
+  .shell .select-dot{width:44px;height:44px;top:2px;right:2px;border:none;
+    background:radial-gradient(circle,rgba(20,20,20,.45) 0 11px,rgba(255,255,255,.95) 12px 13.5px,transparent 14.5px)}
+  .shell .select-dot.on{background:radial-gradient(circle,var(--accent,#D08B5B) 0 13px,rgba(255,255,255,.95) 13.5px 14.5px,transparent 15.5px)}
+
+  /* toolbars: 44px targets, one scrolling line where a row is long */
+  .shell .center-toolbar{min-height:52px;padding:4px 6px;gap:2px}
+  .shell .center-toolbar>button,.shell .center-toolbar .ct-btn,.shell .ct-group>button{
+    min-width:44px;min-height:44px;padding:6px}
+  .shell .zoom-seg button{min-height:44px;padding:6px 14px;font-size:13px}
+  .compare-actions button{min-width:44px;min-height:44px}
+
+  /* bulk actions wrap into view instead of clipping off the edge */
+  .shell .bulk-bar{left:8px;right:8px;flex-wrap:wrap;overflow:visible;
+    bottom:calc(var(--tabbar-h) + var(--dock-h) + 8px);padding:8px;gap:6px}
+  .shell .bulk-bar .n{flex:1 0 100%;padding:2px 4px 0}
+  .shell .bulk-bar button,.shell .bulk-bar select{flex:1 1 auto;min-height:44px;
+    padding:8px 10px;justify-content:center;font-size:13px}
+  .shell .toast{bottom:calc(var(--tabbar-h) + var(--dock-h) + 10px)}
+  .shell.has-bulk .toast{bottom:auto;top:60px}
+
+  /* Edit: photo first and bigger; culling metadata (stars, labels)
+     stays in Cull, so this toolbar is compare / flag / zoom only */
+  .shell .editor-head{min-height:44px}
+  .shell .editor-head .icon-btn{min-height:44px;padding:8px 14px}
+  .shell .editor-head .icon-btn:not([aria-label]){display:none}
+  .shell .develop-canvas .preview{width:min(100%,calc(32dvh * var(--ar,1.5)));max-height:32dvh}
+  .shell .develop-canvas:has(.tool-actions) .preview{width:min(100%,calc(26dvh * var(--ar,1.5)));max-height:26dvh}
+  .shell .develop-canvas:has(.tool-crop) .preview{width:min(100%,calc(24dvh * var(--ar,1.5)));max-height:24dvh}
+  .shell .develop-center .ct-group[aria-label="Rating"],
+  .shell .develop-center .ct-group[aria-label="Color label"]{display:none}
+  .shell .develop-center .center-toolbar{justify-content:center;overflow:visible}
+  .shell .histogram-toggle,.shell .develop-right>.histogram,
+  .shell .develop-right>.mini-link{display:none}
+  .shell .edit-head{min-height:44px}
+  .shell .edit-head-actions .auto-btn{min-height:44px;padding:8px 12px;font-size:13px}
+  .shell .edit-head-actions .auto-btn:nth-child(3),
+  .shell .edit-head-actions .auto-btn:nth-child(5){display:none}
+  .shell .develop-right .tool-strip{gap:6px;margin:2px 0 6px}
+  .shell .tool-btn{min-height:56px;font-size:11px}
+  .shell .tool-btn span{font-size:11px}
+  .profile-row select{min-height:48px}
+  .shell .dev-section-toggle{min-height:48px;padding:14px 2px;font-size:14px}
+  .shell input[type=range]{height:44px}
+  .shell .settings-row{padding:8px 10px}
+  .shell .settings-row button{min-height:48px;font-size:13px}
+  .shell .aspect-btn,.shell .flag-btn,.shell .compact-btn,.shell .btn.small{min-height:44px}
+  .shell .check-row{min-height:48px}
+  .shell .side-item{min-height:48px}
+  .shell .sheet-close{min-height:44px}
+
+  /* Deliver: four equal tabs, export button stays in reach */
+  .shell .deliver-tabs{display:grid;grid-template-columns:repeat(4,1fr);overflow:visible}
+  .shell .deliver-tabs button{min-height:48px;padding:8px 4px;font-size:13.5px}
+  .export-fields>.btn.block{position:sticky;top:8px;z-index:6;min-height:52px;font-size:15px}
+  .shell .field input,.shell .field select,.shell .field textarea{min-height:48px}
+  .export-fields .row .btn{min-height:48px}
+
+  /* dialogs and sheets fit the phone, targets stay 44px */
+  .import-dialog{max-height:calc(100dvh - 24px)}
+  .import-head .filter-btn,.import-head .mini-btn{min-height:44px;min-width:44px}
+  .import-foot .btn{min-height:48px}
+  .shortcuts-card,.sync-card{width:min(520px,calc(100vw - 24px));max-height:calc(100dvh - 48px);overflow-y:auto}
+  .sync-group{min-height:48px}
+  .export-queue{left:8px;right:8px;width:auto;top:60px}
+  .tour-skip{min-height:44px;min-width:44px}
+  .tour-nav .btn{min-height:52px}
+
+  /* login: three account tabs on one line, sample button in reach */
+  .login-wrap{padding:14px 12px calc(14px + env(safe-area-inset-bottom))}
+  .login-card{padding:24px 20px 20px}
+  .login-card h1{font-size:28px}
+  .login-mark{width:44px;height:44px}
+  .login-theme{margin-bottom:10px}
+  .theme-toggle button{width:44px;height:44px}
+  .auth-tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:2px;margin:10px 0 14px}
+  .auth-tabs button{min-height:44px;padding:8px 4px;font-size:12.5px;line-height:1.25}
+  .login-card .btn{min-height:52px}
+  .login-card .mini-link{min-height:44px;padding:12px 8px}
+}
+@media (max-width:640px){
+  .login-theme .theme-toggle button,.shell .theme-toggle button{width:44px;height:44px}
+  .shell .aspect-btn{min-width:44px;justify-content:center}
+  .shell .bulk-bar .bulk-secondary{display:none}
+  .shell .dock-filters .filter-btn{padding:8px 9px;font-size:12.5px}
+  .shell .dock-filters .filter-btn[title^="Filmstrip"],
+  .shell .dock-filters .filter-btn[title^="Delete ("]{display:none}
+  .shell .filmstrip,.shell .center-toolbar{scrollbar-width:none}
+  .shell .filmstrip::-webkit-scrollbar{display:none}
+  /* Panels floats over the photo instead of taking its own row */
+  .shell .develop-center{position:relative}
+  .shell .editor-head{position:absolute;top:8px;left:10px;z-index:5;min-height:0;margin:0}
+  .shell .editor-head .icon-btn{background:var(--panel,#242424);border:1px solid var(--divider,#444)}
+  .shell .develop-canvas{padding-top:8px}
+  .shell .tool-btn{min-height:52px}
+}
+@media (max-width:640px){
+  /* Panels/Presets sheet: was display:none under the scrim on phones */
+  .shell .develop-left{display:block;position:fixed!important;left:0!important;
+    top:52px!important;bottom:var(--tabbar-h)!important;z-index:56;
+    width:min(340px,92vw)!important;overflow-y:auto;overflow-x:hidden;
+    -webkit-overflow-scrolling:touch;background:var(--panel,#222);
+    padding:12px 14px 20px;box-shadow:18px 0 50px rgba(0,0,0,.5)}
+  .shell .develop-left .sheet-close{min-height:44px;width:100%;justify-content:center;margin-bottom:10px}
+  .shell .develop-left .btn{min-height:44px}
+  .shell .compare-menu{min-width:200px;max-width:calc(100vw - 24px)}
+  .shell .compare-menu button{min-height:44px;padding:10px 12px;font-size:13.5px}
+  .shell .filter-pop{width:min(260px,calc(100vw - 16px))}
+  /* crop aspect row must not be squeezed under the toolbar */
+  .shell .develop-canvas:has(.tool-crop),.shell .develop-canvas:has(.tool-actions){
+    overflow-y:auto;justify-content:flex-start}
+  .shell .develop-canvas .chip-row{flex:none;min-height:48px;align-items:center;margin-top:6px}
+  .shell .tool-actions .btn{min-height:48px;flex:1}
+  /* adjustments sheet: first slider fully in view, not half cut */
+  .shell .develop-right{padding-top:2px}
+  .shell .sheet-drag{padding:2px 0 4px}
+  .shell .edit-head{margin:0}
+  .profile-row{padding:2px}
+  .shell .slider-row{margin-bottom:4px}
+}
+@media (max-width:640px){
+  .shell .develop-left{height:auto!important;max-height:calc(100dvh - 52px - var(--tabbar-h))!important}
+}
+@media (max-width:640px){
+  .shell .develop-canvas:has(.tool-crop) .preview{width:min(100%,calc(19dvh * var(--ar,1.5)));max-height:19dvh}
+  .shell .develop-canvas:has(.tool-actions) .preview{width:min(100%,calc(23dvh * var(--ar,1.5)));max-height:23dvh}
+}
