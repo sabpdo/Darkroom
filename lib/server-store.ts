@@ -20,9 +20,13 @@ export function sql() {
   if (!ready) {
     const s = neon(dbUrl());
     ready = (async () => {
-      await s`CREATE TABLE IF NOT EXISTS sabrina_lightroom_state(id text primary key, data jsonb, updated_at timestamptz DEFAULT now())`;
-      await s`CREATE TABLE IF NOT EXISTS darkroom_users(id text primary key, email text unique not null, password_hash text not null, is_owner boolean not null default false, created_at bigint not null default 0)`;
-      await s`CREATE TABLE IF NOT EXISTS darkroom_sessions(token_hash text primary key, user_id text not null, expires_at bigint not null)`;
+      /* Independent tables: create in parallel so a cold instance
+         pays one Neon round trip, not three sequential ones. */
+      await Promise.all([
+        s`CREATE TABLE IF NOT EXISTS sabrina_lightroom_state(id text primary key, data jsonb, updated_at timestamptz DEFAULT now())`,
+        s`CREATE TABLE IF NOT EXISTS darkroom_users(id text primary key, email text unique not null, password_hash text not null, is_owner boolean not null default false, created_at bigint not null default 0)`,
+        s`CREATE TABLE IF NOT EXISTS darkroom_sessions(token_hash text primary key, user_id text not null, expires_at bigint not null)`,
+      ]);
       return s;
     })().catch((e) => { ready = null; throw e; });
   }

@@ -44,7 +44,7 @@ export function EditedPreview({ photo, alt = "", className, style, fit = "contai
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [photo.id, src, editsKey, isEdited, maxDim]);
   return (
-    <img src={url || src} alt={alt} loading="lazy" draggable={false} className={className}
+    <img src={url || src} alt={alt} loading="lazy" decoding="async" fetchPriority="low" draggable={false} className={className}
       style={{ objectFit: fit, ...(url ? {} : { filter: filterCss(edits) }), ...style }} />
   );
 }

@@ -9,7 +9,6 @@ import {
   applyLensProfile, applyCameraProfile, applyCalibrationPreset,
 } from "@/lib/types";
 import { cropFractionsFor, loadImage, maskOverlayUrl, renderEdited } from "@/lib/render";
-import { analyzePixels, autoGradeEdits } from "@/lib/autograde";
 import { SEG_DOWNLOAD_MB, segmentPhoto, segmenterLoaded, type SegLabelMask } from "@/lib/segment";
 import { CollectionCoverPanel, ColorWheel, EditedPreview, Histogram, PublishQueuePanel, Range, Section, SectionGroup, ToneCurve, type Section as PortfolioSection } from "./panels";
 
@@ -804,9 +803,11 @@ export default function Page() {
       window.removeEventListener("online", onNet); window.removeEventListener("offline", onNet); };
   }, []);
 
-  const openLibrary = useCallback(async (account: AccountUser | null) => {
+  const openLibrary = useCallback(async (account: AccountUser | null,
+      prefetched?: Promise<any>) => {
     try {
-      const r = await fetch("/api/library"); const d = await r.json();
+      const d = prefetched ? await prefetched
+        : await (await fetch("/api/library")).json();
       if (d.configured && d.library) {
         setMode("cloud");
         const serverLib = normalizeLibrary(d.library);
@@ -844,14 +845,20 @@ export default function Page() {
   }, [refreshPublishInfo]);
 
   useEffect(() => {
+    /* Session, library and publish status in parallel instead of a
+       waterfall: the library endpoint is auth-gated server-side, so
+       speculatively fetching it only helps a signed-in load and a
+       locked load simply discards the 401. */
+    const libraryP = fetch("/api/library").then((r) => r.json()).catch(() => ({}));
+    refreshPublishInfo();
     fetch("/api/session").then((r) => r.json()).then((d) => {
       setLocalPreview(Boolean(d.localPreview));
       setClaimAvailable(Boolean(d.claimAvailable));
       if (d.setupNeeded) setPhase("setup");
-      else if (d.authed && d.user) { setUser(d.user); openLibrary(d.user); }
+      else if (d.authed && d.user) { setUser(d.user); openLibrary(d.user, libraryP); }
       else setPhase("locked");
     }).catch(() => setPhase("locked"));
-  }, [openLibrary]);
+  }, [openLibrary, refreshPublishInfo]);
 
   useEffect(() => {
     if (!loadedRef.current || phase !== "open" || guestDemo) return;
@@ -3726,7 +3733,8 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
     if (autoBusy || !photo.src) return;
     setAutoBusy(true);
     try {
-      const img = await loadImage(photo.src);
+      const [{ analyzePixels, autoGradeEdits }, img] = await Promise.all([
+        import("@/lib/autograde"), loadImage(photo.src)]);
       const w = 256, h = Math.max(1, Math.round(256 * img.naturalHeight / Math.max(1, img.naturalWidth)));
       const c = document.createElement("canvas"); c.width = w; c.height = h;
       const ctx = c.getContext("2d", { willReadFrequently: true })!;
@@ -4234,7 +4242,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           onPointerDown={(ev) => { ev.currentTarget.setPointerCapture(ev.pointerId); if (!startPan(ev)) onPreviewPointer(ev, true); }}
           onPointerMove={(ev) => { if (ev.buttons && !movePan(ev)) onPreviewPointer(ev, false); }}
           onPointerUp={endPan}>
-          <img key={photo.id} className="photo-fade" src={photo.src} alt={photo.name} draggable={false}
+          <img key={photo.id} className="photo-fade" src={photo.src} alt={photo.name} draggable={false} decoding="async" fetchPriority="high"
             onLoad={(ev) => setRatio(ev.currentTarget.naturalWidth / ev.currentTarget.naturalHeight)}
             style={tool === "crop"
               ? { transform: `rotate(${e.straighten}deg) scale(${1 + Math.abs(e.straighten) / 90})` }
