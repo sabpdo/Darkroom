@@ -9,6 +9,7 @@ import {
   applyLensProfile, applyCameraProfile, applyCalibrationPreset,
 } from "@/lib/types";
 import { cropFractionsFor, loadImage, maskOverlayUrl, renderEdited } from "@/lib/render";
+import { analyzePixels, autoGradeEdits } from "@/lib/autograde";
 import { SEG_DOWNLOAD_MB, segmentPhoto, segmenterLoaded, type SegLabelMask } from "@/lib/segment";
 import { CollectionCoverPanel, ColorWheel, EditedPreview, Histogram, PublishQueuePanel, Range, Section, SectionGroup, ToneCurve, type Section as PortfolioSection } from "./panels";
 
@@ -3720,6 +3721,21 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
     onPatch({ edits: target, ...(extra || {}) } as Partial<Photo>);
     say(`\u201c${name}\u201d applied. Drag Amount to dial it back.`);
   };
+  const [autoBusy, setAutoBusy] = useState(false);
+  const runAutoGrade = async () => {
+    if (autoBusy || !photo.src) return;
+    setAutoBusy(true);
+    try {
+      const img = await loadImage(photo.src);
+      const w = 256, h = Math.max(1, Math.round(256 * img.naturalHeight / Math.max(1, img.naturalWidth)));
+      const c = document.createElement("canvas"); c.width = w; c.height = h;
+      const ctx = c.getContext("2d", { willReadFrequently: true })!;
+      ctx.drawImage(img, 0, 0, w, h);
+      const stats = analyzePixels(ctx.getImageData(0, 0, w, h).data);
+      applyLook("auto-grade", "Auto grade", autoGradeEdits(e, stats));
+    } catch { say("Auto grade could not read this photo."); }
+    finally { setAutoBusy(false); }
+  };
   const setPresetAmount = (amount: number) => {
     if (!activePreset) return;
     setActivePreset({ ...activePreset, amount });
@@ -4436,7 +4452,8 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
               title="Keep only one adjustment section open at a time"
               onClick={() => { const v = !soloSections; setSoloSections(v);
                 try { localStorage.setItem("darkroom-solo-sections", v ? "1" : "0"); } catch { /* private mode */ } }}>Solo</button>
-            <button className="auto-btn" onClick={() => { setEdit({ exposure: 8, contrast: 12, basic: { ...e.basic, highlights: -18, shadows: 18, whites: 8, blacks: -8, vibrance: 10 } }); say("Auto tone applied. Fine-tune with the sliders."); }}>Auto</button>
+            <button className="auto-btn" disabled={autoBusy} title="Analyse this photo and set exposure, white balance, tone and colour automatically"
+              onClick={runAutoGrade}>{autoBusy ? "Grading…" : "Auto grade"}</button>
             <button className={`auto-btn ${e.saturation <= -100 ? "on" : ""}`} aria-pressed={e.saturation <= -100}
               title="Black and white (Saturation -100)"
               onClick={() => setEdit({ saturation: e.saturation <= -100 ? 0 : -100 })}>B&amp;W</button>
