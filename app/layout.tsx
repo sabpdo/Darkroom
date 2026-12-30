@@ -3,7 +3,7 @@ import "./globals.css";
 import { Inter } from "next/font/google";
 const inter = Inter({ subsets: ["latin"], variable: "--font-inter", display: "swap" });
 export const metadata: Metadata = {
-  metadataBase: new URL("https://sabrina-lightroom.vercel.app"),
+  metadataBase: new URL("https://photo-darkroom.vercel.app"),
   title: "Darkroom",
   description: "Sort, edit and publish photos from your browser.",
   icons: {
@@ -16,7 +16,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: "Darkroom",
     description: "Sort, edit and publish photos from your browser.",
-    url: "https://sabrina-lightroom.vercel.app",
+    url: "https://photo-darkroom.vercel.app",
     siteName: "Darkroom",
     type: "website",
     images: [{ url: "/opengraph-image", width: 1200, height: 630, alt: "Darkroom" }],

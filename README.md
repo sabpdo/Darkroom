@@ -2,12 +2,12 @@
 
 **Sort, edit, and publish photos from your browser**
 
-[![Live site](https://img.shields.io/badge/Live-sabrina--lightroom.vercel.app-black?style=for-the-badge&logo=vercel)](https://sabrina-lightroom.vercel.app)
+[![Live site](https://img.shields.io/badge/Live-photo--darkroom.vercel.app-black?style=for-the-badge&logo=vercel)](https://photo-darkroom.vercel.app)
 [![Next.js](https://img.shields.io/badge/Next.js-15-black?style=for-the-badge&logo=next.js)](https://nextjs.org/)
 [![Neon](https://img.shields.io/badge/Neon-Postgres-green?style=for-the-badge&logo=postgresql)](https://neon.tech/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5-blue?style=for-the-badge&logo=typescript)](https://www.typescriptlang.org/)
 
-![Darkroom](https://sabrina-lightroom.vercel.app/opengraph-image)
+![Darkroom](https://photo-darkroom.vercel.app/opengraph-image)
 
 ---
 
@@ -34,7 +34,7 @@ Darkroom is my private photo workspace in the browser: the place photos go betwe
 
 Editing is non-destructive and built around circle sliders: drag around a dial to change exposure, color, and everything else, or start from a preset and blend it in with an Amount slider. Originals are never modified, every step lands in history, and the owner account can publish finished photos straight into portfolio chapters with their cover crop synced.
 
-Live at [sabrina-lightroom.vercel.app](https://sabrina-lightroom.vercel.app). Accounts are private: each person gets an isolated library, and only the owner can publish to the portfolio.
+Live at [photo-darkroom.vercel.app](https://photo-darkroom.vercel.app). Accounts are private: each person gets an isolated library, and only the owner can publish to the portfolio.
 
 ### Key Capabilities
 
@@ -194,7 +194,7 @@ npm run typecheck  # TypeScript check
 
 ## Deployment
 
-Deployed on Vercel (project `sabrina-lightroom`) from this repo (`sabpdo/photo-editor`). Pushes to `main` auto-deploy. Set the environment variables above in Vercel (Production) and redeploy after changing them; connecting a private Blob store to the project sets `BLOB_STORE_ID` automatically.
+Deployed on Vercel (project `photo-darkroom`) from this repo (`sabpdo/photo-editor`). Pushes to `main` auto-deploy. Set the environment variables above in Vercel (Production) and redeploy after changing them; connecting a private Blob store to the project sets `BLOB_STORE_ID` automatically.
 
 ---
 
