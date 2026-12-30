@@ -2371,3 +2371,32 @@ input[type=range][data-label="Tint"]::-moz-range-track{
    phones). The Range component owns the gesture via pointer events
    and scrolls the sheet itself for clearly vertical drags. */
 .slider-row input[type=range]{touch-action:none;-webkit-tap-highlight-color:transparent}
+
+/* ==== Click-through audit fixes Dec 30, 2026 ====
+   Mobile bulk bar wrapped to two rows and covered the Cull toolbar
+   (view modes / stars / labels unreachable). One scrolling row again,
+   44px targets kept. More menu could run past the bottom dock and
+   hide Log out. Deliver tabs scrolled away with the page. The bottom
+   stage dock must stay tappable above the Panels sheet. */
+@media (max-width:900px){
+  .shell .bulk-bar{flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;
+    scrollbar-width:none;justify-content:flex-start;padding:6px}
+  .shell .bulk-bar::-webkit-scrollbar{display:none}
+  .shell .bulk-bar .n{flex:none;padding:0 4px;white-space:nowrap}
+  .shell .bulk-bar button,.shell .bulk-bar select{flex:none;min-height:44px}
+  .shell .stage-switch{z-index:60}
+  .more-menu{max-height:calc(100dvh - 130px);overflow-y:auto;
+    -webkit-overflow-scrolling:touch}
+}
+.deliver-tabs{position:sticky;top:0;z-index:15;background:var(--panel,#242424);
+  padding:6px 0}
+@media (max-width:760px){
+  .cull-compare{gap:8px;padding:2px 0 10px}
+  .compare-img img{height:23dvh}
+  .compare-pane{padding:6px}
+  .compare-pane figcaption{padding-top:5px}
+}
+@media (max-width:900px){
+  .shell.has-bulk .center-toolbar{bottom:68px}
+  .shell.has-bulk .main{padding-bottom:84px}
+}

@@ -2804,16 +2804,16 @@ export default function Page() {
       )}
       <div className="center-toolbar" role="toolbar" aria-label="Cull tools">
         <span className="ct-group" role="group" aria-label="View mode">
-          <button className={cullView === "grid" ? "on" : ""} aria-pressed={cullView === "grid"} title="Grid view (G)" onClick={() => setCullView("grid")}><I d={icon.grid} size={15} /></button>
-          <button className={cullView === "single" ? "on" : ""} aria-pressed={cullView === "single"} title="Single photo (E)" onClick={() => setCullView("single")}><I d={icon.image} size={15} /></button>
-          <button className={cullView === "compare" ? "on" : ""} aria-pressed={cullView === "compare"} title="Compare two photos (C)" onClick={() => setCullView("compare")}><I d={icon.compare} size={15} /></button>
-          <button className={cullView === "survey" ? "on" : ""} aria-pressed={cullView === "survey"} title="Survey (N)" onClick={() => { setSurveyHidden(new Set()); setCullView("survey"); }}><I d={icon.layers} size={15} /></button>
+          <button className={cullView === "grid" ? "on" : ""} aria-pressed={cullView === "grid"} aria-label="Grid view" title="Grid view (G)" onClick={() => setCullView("grid")}><I d={icon.grid} size={15} /></button>
+          <button className={cullView === "single" ? "on" : ""} aria-pressed={cullView === "single"} aria-label="Single photo" title="Single photo (E)" onClick={() => setCullView("single")}><I d={icon.image} size={15} /></button>
+          <button className={cullView === "compare" ? "on" : ""} aria-pressed={cullView === "compare"} aria-label="Compare two photos" title="Compare two photos (C)" onClick={() => setCullView("compare")}><I d={icon.compare} size={15} /></button>
+          <button className={cullView === "survey" ? "on" : ""} aria-pressed={cullView === "survey"} aria-label="Survey" title="Survey (N)" onClick={() => { setSurveyHidden(new Set()); setCullView("survey"); }}><I d={icon.layers} size={15} /></button>
         </span>
         <span className="ct-sep" />
         <span className="ct-group" role="group" aria-label="Flag">
-          <button className={activePhoto?.flag === "pick" ? "on" : ""} disabled={!activePhoto} title="Pick (P)"
+          <button className={activePhoto?.flag === "pick" ? "on" : ""} disabled={!activePhoto} aria-label="Pick" title="Pick (P)"
             onClick={() => activePhoto && cullPatch(selectedIds.length ? selectedIds : [activePhoto.id], { flag: activePhoto.flag === "pick" ? "none" : "pick" })}><I d={icon.flag} size={15} /></button>
-          <button className={activePhoto?.flag === "reject" ? "on" : ""} disabled={!activePhoto} title="Reject (X)"
+          <button className={activePhoto?.flag === "reject" ? "on" : ""} disabled={!activePhoto} aria-label="Reject" title="Reject (X)"
             onClick={() => activePhoto && cullPatch(selectedIds.length ? selectedIds : [activePhoto.id], { flag: activePhoto.flag === "reject" ? "none" : "reject" })}><I d={icon.x} size={15} /></button>
         </span>
         <span className="ct-group" role="group" aria-label="Rating">
@@ -2835,11 +2835,11 @@ export default function Page() {
         </span>
         <span className="ct-sep" />
         <button className={cullOriginal ? "on" : ""} disabled={!activePhoto} aria-pressed={cullOriginal}
-          title="Before / after — show original in single view"
+          aria-label="Before / after" title="Before / after — show original in single view"
           onClick={() => { setCullView("single"); setCullOriginal(!cullOriginal); }}>
           <I d={icon.compare} size={15} /><span className="ct-label">Before/after</span></button>
         <button className={autoAdvance ? "on" : ""} aria-pressed={autoAdvance}
-          title="Auto-advance after rating or flagging"
+          aria-label="Auto-advance" title="Auto-advance after rating or flagging"
           onClick={() => { const v = !autoAdvance; setAutoAdvance(v);
             try { localStorage.setItem("lr-auto-advance", v ? "1" : "0"); } catch {} }}>
           <span className="ct-label">Auto-advance</span></button>
