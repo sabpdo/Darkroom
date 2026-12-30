@@ -120,8 +120,8 @@ The shell adapts to phones: rails stack, the right rail becomes a bottom sheet, 
 ### 1. Clone the Repository
 
 ```bash
-git clone https://github.com/sabpdo/photo-editor.git
-cd photo-editor
+git clone https://github.com/sabpdo/Darkroom.git
+cd Darkroom
 ```
 
 ### 2. Install Dependencies
@@ -164,7 +164,7 @@ Uploads through the server are capped near Vercel's roughly 4.5 MB request limit
 ## Project Structure
 
 ```
-photo-editor/
+Darkroom/
 ├── app/
 │   ├── page.tsx      # The workspace: Cull, Edit, Deliver, Map, Book, Slideshow
 │   ├── panels.tsx    # Reusable panels: sliders, histogram, curve, wheels, history
@@ -194,7 +194,7 @@ npm run typecheck  # TypeScript check
 
 ## Deployment
 
-Deployed on Vercel (project `photo-darkroom`) from this repo (`sabpdo/photo-editor`). Pushes to `main` auto-deploy. Set the environment variables above in Vercel (Production) and redeploy after changing them; connecting a private Blob store to the project sets `BLOB_STORE_ID` automatically.
+Deployed on Vercel (project `photo-darkroom`) from this repo (`sabpdo/Darkroom`). Pushes to `main` auto-deploy. Set the environment variables above in Vercel (Production) and redeploy after changing them; connecting a private Blob store to the project sets `BLOB_STORE_ID` automatically.
 
 ---
 
