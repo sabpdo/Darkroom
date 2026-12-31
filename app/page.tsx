@@ -2863,7 +2863,7 @@ export default function Page() {
     const located = visible.filter((p) => gpsOf(p));
     const unlocated = visible.filter((p) => !gpsOf(p));
     return (
-      <main className="main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 24 }}>
+      <main className="main" style={{ overflow: "auto", minWidth: 0 }}>
         <div className="main-head"><h2>Map</h2>
           <span className="sub">{located.length} located · {unlocated.length} without GPS (of {visible.length} shown)</span></div>
         <p className="hint-text" style={{ margin: "0 0 10px" }}>
@@ -2961,7 +2961,7 @@ export default function Page() {
   };
 
   const bookCenter = (
-    <main className="main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 24 }}>
+    <main className="main" style={{ overflow: "auto", minWidth: 0 }}>
       <div className="main-head"><h2>Book</h2>
         <span className="sub">{bookTitle} · {plural(workingSet.length, "photo")} · {PAPER[bookPaper].label}</span></div>
       {deliverTabs}
@@ -2984,7 +2984,7 @@ export default function Page() {
     const idx = set.length ? ((showIndex % set.length) + set.length) % set.length : 0;
     const photo = set[idx];
     return (
-      <main className="main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 24 }}>
+      <main className="main" style={{ overflow: "auto", minWidth: 0 }}>
         <div className="main-head"><h2>Slideshow</h2>
           <span className="sub">{set.length ? plural(set.length, "photo") : "No photos"} · {showInterval}s interval</span></div>
         {deliverTabs}
@@ -3028,7 +3028,7 @@ export default function Page() {
   };
 
   const printCenter = (
-    <main className="main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 24 }}>
+    <main className="main" style={{ overflow: "auto", minWidth: 0 }}>
       <div className="main-head"><h2>{deliverTab === "export" ? "Export" : "Print"}</h2>
         <span className="sub">{deliverTab === "export"
           ? plural(workingSet.length, "photo")
@@ -3454,7 +3454,7 @@ export default function Page() {
               {ph.flag === "reject" && <span className="film-flag reject" />}
               {edited(ph.edits) && <span className="film-flag" style={{ left: "auto", right: 4, background: "var(--accent)" }} />}
               {labelOf(ph) && <span className="film-flag" style={{ left: "auto", right: 16, background: LABELS.find(([n]) => n === labelOf(ph))?.[1] }} />}
-              <span className="film-name">{ph.name}{ph.rating ? ` · ${"★".repeat(ph.rating)}` : ""}</span>
+              <span className="film-name">{ph.name}{ph.rating ? <> · <span className="film-stars" aria-label={`${ph.rating} of 5 stars`}>{Array.from({ length: ph.rating }, (_, i) => <I key={i} d={icon.star} size={9} fill />)}</span></> : ""}</span>
             </button>
           ))}
         </div>}

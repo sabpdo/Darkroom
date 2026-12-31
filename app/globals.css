@@ -2439,3 +2439,24 @@ input[type=range][data-label="Tint"]::-moz-range-track{
    wrapped caption took so both captions stay above the toolbar. */
 .shell.has-bulk .toast{bottom:auto;top:56px}
 @media (max-width:760px){.compare-img img{height:20.5dvh}}
+
+/* ===== audit fixes Dec 30, 2026 (mobile + laptop) ===== */
+/* Filmstrip rating: drawn SVG stars, not a text glyph. */
+.film-stars{display:inline-flex;gap:0;vertical-align:-1px;color:var(--accent)}
+.film-stars svg{display:block}
+/* Landing account tabs and text links were 24-29px tall on laptop;
+   give them a real target height like the rest of the app. */
+.auth-tabs button{min-height:40px}
+.mini-link{min-height:40px;display:inline-flex;align-items:center;justify-content:center}
+/* Deliver (and every stage) on phones: keep the last line clear of
+   the Cull/Edit/Deliver dock at max scroll. */
+@media(max-width:900px){
+  .shell .main{padding-bottom:calc(var(--tabbar-h,60px) + 28px)}
+  .shell.has-bulk .main{padding-bottom:calc(var(--tabbar-h,60px) + 84px)}
+}
+.shell .main{padding-bottom:24px}
+@media(max-width:900px){.shell .main{padding-bottom:calc(var(--tabbar-h,60px) + 28px)}}
+/* Sticky Deliver tabs: cover the strip of scrolled content that peeked
+   above the tabs (in the scroll container's top padding), so labels
+   like COLOR SPACE are not half-clipped over the tab bar. */
+.deliver-tabs{box-shadow:0 -22px 0 var(--panel,#242424)}
