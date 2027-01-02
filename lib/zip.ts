@@ -21,12 +21,31 @@ export function crc32(bytes: Uint8Array): number {
 }
 
 export type ZipEntry = { name: string; data: Uint8Array };
+/** ZIP32 limits enforced explicitly: no ZIP64, so oversized batches
+ *  fail with a clear message instead of producing a corrupt archive.
+ *  Callers chunk large exports into multiple ZIPs below these caps. */
+export const ZIP_LIMITS = {
+  maxEntries: 10_000,
+  maxEntryBytes: 0x7fffffff,
+  maxTotalBytes: 500_000_000,
+  maxNameBytes: 512,
+} as const;
 
 /** Make entry names unique and path-safe (no directories, no traversal). */
 export function uniqueZipNames(names: string[]): string[] {
   const seen = new Map<string, number>();
   return names.map((raw) => {
-    const clean = raw.replace(/[\\/]+/g, "-").replace(/^\.+/, "").trim() || "photo";
+    let clean = raw.replace(/[\\/]+/g, "-").replace(/^\.+/, "").trim() || "photo";
+    // Cap name length in bytes, preserving the extension.
+    const enc = new TextEncoder();
+    if (enc.encode(clean).length > ZIP_LIMITS.maxNameBytes) {
+      const dot = clean.lastIndexOf(".");
+      const ext = dot > 0 ? clean.slice(dot) : "";
+      let base = dot > 0 ? clean.slice(0, dot) : clean;
+      while (base && enc.encode(base + ext).length > ZIP_LIMITS.maxNameBytes)
+        base = base.slice(0, -1);
+      clean = (base || "photo") + ext;
+    }
     const count = (seen.get(clean.toLowerCase()) || 0) + 1;
     seen.set(clean.toLowerCase(), count);
     if (count === 1) return clean;
@@ -37,10 +56,19 @@ export function uniqueZipNames(names: string[]): string[] {
 }
 
 export function buildZip(entries: ZipEntry[], now = new Date()): Blob {
+  if (!entries.length) throw new Error("Nothing to put in the ZIP.");
+  if (entries.length > ZIP_LIMITS.maxEntries)
+    throw new Error(`Too many files for one ZIP (max ${ZIP_LIMITS.maxEntries}). Export in smaller batches.`);
+  const totalBytes = entries.reduce((n, e) => n + e.data.length, 0);
+  if (totalBytes > ZIP_LIMITS.maxTotalBytes)
+    throw new Error("That export is too large for one ZIP. Export in smaller batches.");
+  for (const entry of entries)
+    if (entry.data.length > ZIP_LIMITS.maxEntryBytes)
+      throw new Error("One exported file is too large for a ZIP archive.");
   const encoder = new TextEncoder();
   const names = uniqueZipNames(entries.map((e) => e.name));
   // DOS date/time (2-second resolution, clamped to the ZIP epoch).
-  const year = Math.max(1980, now.getFullYear());
+  const year = Math.min(2107, Math.max(1980, now.getFullYear()));
   const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5)
     | Math.floor(now.getSeconds() / 2);
   const dosDate = ((year - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();

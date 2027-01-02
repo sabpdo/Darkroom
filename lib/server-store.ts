@@ -48,9 +48,15 @@ type HeaderBag = { get(name: string): string | null };
  *  only the first hop is used. The value is only ever hashed into a
  *  rate-limit key, never stored or logged in the clear. */
 export function clientIp(req: { headers: HeaderBag }): string {
-  const forwarded = req.headers.get("x-forwarded-for") || "";
-  const first = forwarded.split(",")[0]?.trim();
-  return (first || req.headers.get("x-real-ip") || "unknown").slice(0, 64);
+  // Prefer platform-set headers. A client can prepend entries to
+  // x-forwarded-for, so when only that header exists use the LAST hop
+  // (appended by the nearest proxy), never the spoofable first entry.
+  const platform = (req.headers.get("x-vercel-forwarded-for") || "")
+    .split(",")[0]?.trim();
+  const real = (req.headers.get("x-real-ip") || "").trim();
+  const hops = (req.headers.get("x-forwarded-for") || "")
+    .split(",").map((h) => h.trim()).filter(Boolean);
+  return (platform || real || hops[hops.length - 1] || "unknown").slice(0, 64);
 }
 
 /** CSRF defence for cookie-authenticated mutations, on top of the
@@ -59,8 +65,12 @@ export function clientIp(req: { headers: HeaderBag }): string {
  *  clients, which cannot be CSRF'd through a victim's browser) pass;
  *  a cross-site Sec-Fetch-Site or a mismatched Origin/Referer fails. */
 export function isSameOriginRequest(req: { headers: HeaderBag; url?: string }): boolean {
-  const host = (req.headers.get("x-forwarded-host") || req.headers.get("host") || "")
-    .split(",")[0].trim().toLowerCase();
+  // Trust the request URL host (set by the platform routing layer), not
+  // client-suppliable x-forwarded-host. Host header is only a fallback
+  // for synthetic requests in tests that carry no URL.
+  let host = "";
+  try { host = req.url ? new URL(req.url).host.toLowerCase() : ""; } catch { host = ""; }
+  if (!host) host = (req.headers.get("host") || "").split(",")[0].trim().toLowerCase();
   const origin = req.headers.get("origin");
   if (origin) {
     try {
@@ -71,7 +81,7 @@ export function isSameOriginRequest(req: { headers: HeaderBag; url?: string }): 
     } catch { return false; }
   }
   const fetchSite = (req.headers.get("sec-fetch-site") || "").toLowerCase();
-  if (fetchSite) return fetchSite === "same-origin" || fetchSite === "same-site" || fetchSite === "none";
+  if (fetchSite) return fetchSite === "same-origin" || fetchSite === "none"; // same-site = sibling subdomain: not trusted for cookie mutations
   const referer = req.headers.get("referer");
   if (referer && host) {
     try { return new URL(referer).host.toLowerCase() === host; } catch { return false; }
@@ -87,9 +97,32 @@ export async function readJsonBody(
 ): Promise<{ value: any } | { error: "too-large" | "invalid" }> {
   const declared = Number(req.headers.get("content-length") || 0);
   if (Number.isFinite(declared) && declared > maxBytes) return { error: "too-large" };
+  // Stream with a running byte count: a chunked/undeclared body is cut
+  // off at the cap instead of being buffered whole by req.text().
   let text: string;
-  try { text = await req.text(); } catch { return { error: "invalid" }; }
-  if (new TextEncoder().encode(text).length > maxBytes) return { error: "too-large" };
+  try {
+    if (!req.body) text = "";
+    else {
+      const reader = req.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { error: "too-large" };
+        }
+        chunks.push(value);
+      }
+      const merged = new Uint8Array(total);
+      let at = 0;
+      for (const chunk of chunks) { merged.set(chunk, at); at += chunk.byteLength; }
+      text = new TextDecoder().decode(merged);
+    }
+  } catch { return { error: "invalid" }; }
   if (!text.trim()) return { value: {} };
   try { return { value: JSON.parse(text) }; } catch { return { error: "invalid" }; }
 }
@@ -237,7 +270,11 @@ function sniffJpeg(b: Uint8Array): SniffedImage | null {
     if (b[offset] !== 0xff) return null;
     let marker = b[offset + 1];
     while (marker === 0xff && offset + 2 < b.length) { offset += 1; marker = b[offset + 1]; }
-    if (marker === 0xd9 || marker === 0xda) break; // EOI / SOS before SOF: no frame header
+    if (marker === 0xd9) break; // EOI before SOF: no frame header
+    if (marker === 0xda) {
+      // SOS before any SOF is malformed for our purposes.
+      break;
+    }
     if (marker >= 0xd0 && marker <= 0xd7) { offset += 2; continue; }
     const length = u16be(b, offset + 2);
     if (length < 2 || offset + 2 + length > b.length) return null;
@@ -247,8 +284,40 @@ function sniffJpeg(b: Uint8Array): SniffedImage | null {
       const height = u16be(b, offset + 5);
       const width = u16be(b, offset + 7);
       if (!width || !height) return null;
-      return { contentType: "image/jpeg", extension: "jpg", width, height,
-        pixels: width * height, frames: 1 };
+      // Continue walking segments to SOS, then scan entropy data for the
+      // terminating EOI. Trailing bytes after EOI (polyglot payloads)
+      // are rejected; FF00 is escaped entropy, FFD0-D7 are restarts.
+      let scan = offset + 2 + length;
+      while (scan + 4 <= b.length) {
+        if (b[scan] !== 0xff) return null;
+        let m = b[scan + 1];
+        while (m === 0xff && scan + 2 < b.length) { scan += 1; m = b[scan + 1]; }
+        if (m === 0xd9) return scan + 2 === b.length
+          ? { contentType: "image/jpeg", extension: "jpg", width, height,
+              pixels: width * height, frames: 1 } : null;
+        if (m >= 0xd0 && m <= 0xd7) { scan += 2; continue; }
+        const segLen = u16be(b, scan + 2);
+        if (segLen < 2 || scan + 2 + segLen > b.length) return null;
+        if (m === 0xda) {
+          let i = scan + 2 + segLen;
+          while (i + 1 < b.length) {
+            if (b[i] !== 0xff) { i += 1; continue; }
+            const next = b[i + 1];
+            if (next === 0x00) { i += 2; continue; }
+            if (next >= 0xd0 && next <= 0xd7) { i += 2; continue; }
+            if (next === 0xff) { i += 1; continue; }
+            if (next === 0xd9) return i + 2 === b.length
+              ? { contentType: "image/jpeg", extension: "jpg", width, height,
+                  pixels: width * height, frames: 1 } : null;
+            // Another segment (progressive multi-scan): resume segment walk.
+            scan = i; break;
+          }
+          if (i + 1 >= b.length) return null;
+          continue;
+        }
+        scan += 2 + segLen;
+      }
+      return null;
     }
     offset += 2 + length;
   }
@@ -270,7 +339,10 @@ function sniffPng(b: Uint8Array): SniffedImage | null {
     const type = ascii(b, offset + 4, 4);
     if (offset + 12 + length > b.length) return null;
     if (type === "acTL" && length >= 4) frames = Math.max(1, u32be(b, offset + 8));
-    if (type === "IEND") { sawIend = true; break; }
+    if (type === "IEND") {
+      if (length !== 0 || offset + 12 !== b.length) return null; // trailing data
+      sawIend = true; break;
+    }
     offset += 12 + length;
   }
   if (!sawIend) return null;
@@ -279,19 +351,61 @@ function sniffPng(b: Uint8Array): SniffedImage | null {
 }
 
 function sniffGif(b: Uint8Array): SniffedImage | null {
-  if (b.length < 13 || !["GIF87a", "GIF89a"].includes(ascii(b, 0, 6))) return null;
+  if (b.length < 14 || !["GIF87a", "GIF89a"].includes(ascii(b, 0, 6))) return null;
   const width = u16le(b, 6);
   const height = u16le(b, 8);
   if (!width || !height) return null;
+  const packed = b[10];
+  let offset = 13;
+  if (packed & 0x80) offset += 3 * (2 << (packed & 0x07));
+  const skipSubBlocks = (start: number): number => {
+    let i = start;
+    while (i < b.length) {
+      const size = b[i]; i += 1;
+      if (size === 0) return i;
+      i += size;
+      if (i > b.length) return -1;
+    }
+    return -1;
+  };
   let frames = 0;
-  for (let i = 13; i < b.length; i += 1) if (b[i] === 0x2c) frames += 1;
-  return { contentType: "image/gif", extension: "gif", width, height,
-    pixels: width * height, frames: Math.max(1, frames) };
+  while (offset < b.length) {
+    const introducer = b[offset];
+    if (introducer === 0x3b) { // trailer must end the file
+      if (offset !== b.length - 1 || frames === 0) return null;
+      return { contentType: "image/gif", extension: "gif", width, height,
+        pixels: width * height, frames };
+    }
+    if (introducer === 0x21) { // extension: label + sub-blocks
+      if (offset + 2 > b.length) return null;
+      offset = skipSubBlocks(offset + 2);
+      if (offset < 0) return null;
+      continue;
+    }
+    if (introducer === 0x2c) { // image descriptor
+      if (offset + 10 > b.length) return null;
+      const localPacked = b[offset + 9];
+      let i = offset + 10;
+      if (localPacked & 0x80) i += 3 * (2 << (localPacked & 0x07));
+      if (i >= b.length) return null;
+      i += 1; // LZW minimum code size
+      offset = skipSubBlocks(i);
+      if (offset < 0) return null;
+      frames += 1;
+      if (frames > MAX_IMAGE_FRAMES) return { contentType: "image/gif",
+        extension: "gif", width, height, pixels: width * height, frames };
+      continue;
+    }
+    return null;
+  }
+  return null;
 }
 
 function sniffWebp(b: Uint8Array): SniffedImage | null {
   if (b.length < 21 || ascii(b, 0, 4) !== "RIFF" || ascii(b, 8, 4) !== "WEBP") return null;
-  let width = 0, height = 0, frames = 1;
+  const riffSize = u32le(b, 4) + 8;
+  if (riffSize > b.length || b.length - riffSize > 1) return null; // trailing data
+  let width = 0, height = 0, frames = 1, anmf = 0;
   let offset = 12;
   while (offset + 8 <= b.length) {
     const type = ascii(b, offset, 4);
@@ -309,15 +423,8 @@ function sniffWebp(b: Uint8Array): SniffedImage | null {
         b[data + 3] === 0x9d && b[data + 4] === 0x01 && b[data + 5] === 0x2a) {
       width = u16le(b, data + 6) & 0x3fff;
       height = u16le(b, data + 8) & 0x3fff;
-    } else if (type === "ANIM") {
-      frames = 2; // exact count needs ANMF walk; >1 is enough to bound below
-      let inner = data;
-      let count = 0;
-      while (inner + 8 <= data + length) {
-        if (ascii(b, inner, 4) === "ANMF") count += 1;
-        inner += 8 + u32le(b, inner + 4) + (u32le(b, inner + 4) % 2);
-      }
-      if (count) frames = count;
+    } else if (type === "ANMF") {
+      anmf += 1; frames = Math.max(1, anmf);
     }
     offset = data + length + (length % 2);
   }
@@ -328,20 +435,43 @@ function sniffWebp(b: Uint8Array): SniffedImage | null {
 
 function sniffIsoBmff(b: Uint8Array): SniffedImage | null {
   if (b.length < 16 || ascii(b, 4, 4) !== "ftyp") return null;
-  const brands = ascii(b, 8, Math.min(64, b.length - 8));
+  const ftypSize = u32be(b, 0);
+  if (ftypSize < 16 || ftypSize > b.length) return null;
+  const brands = ascii(b, 8, Math.min(ftypSize - 8, 256));
   const isAvif = /avif|avis/.test(brands);
   const isHeic = /heic|heix|hevc|hevx|mif1|mif2|msf1/.test(brands);
   if (!isAvif && !isHeic) return null;
-  // Dimensions live in an `ispe` box (version/flags, then width, height).
+  // Walk real box headers (never scan payload bytes for "ispe", which a
+  // crafted file could plant). Container boxes recurse; `meta` carries
+  // 4 bytes of version/flags before its children.
+  const containers = new Set(["meta", "iprp", "ipco", "moov", "trak", "mdia", "minf", "stbl"]);
   let width = 0, height = 0;
-  for (let i = 0; i + 12 <= b.length; i += 1) {
-    if (ascii(b, i, 4) === "ispe") {
-      width = u32be(b, i + 8);
-      height = u32be(b, i + 12);
-      if (width && height) break;
+  const walk = (start: number, end: number, depth: number): boolean => {
+    let offset = start;
+    while (offset + 8 <= end) {
+      let size = u32be(b, offset);
+      const type = ascii(b, offset + 4, 4);
+      let header = 8;
+      if (size === 1) { // 64-bit largesize
+        if (offset + 16 > end) return false;
+        const hi = u32be(b, offset + 8), lo = u32be(b, offset + 12);
+        if (hi !== 0) return false;
+        size = lo; header = 16;
+      } else if (size === 0) size = end - offset;
+      if (size < header || offset + size > end) return false;
+      if (type === "ispe" && size >= header + 12) {
+        const w = u32be(b, offset + header + 4);
+        const h = u32be(b, offset + header + 8);
+        if (w && h && w * h > width * height) { width = w; height = h; }
+      } else if (containers.has(type) && depth < 8) {
+        const childStart = offset + header + (type === "meta" ? 4 : 0);
+        if (!walk(childStart, offset + size, depth + 1)) return false;
+      }
+      offset += size;
     }
-  }
-  if (!width || !height) return null;
+    return offset === end || end - offset < 8;
+  };
+  if (!walk(0, b.length, 0) || !width || !height) return null;
   return isAvif
     ? { contentType: "image/avif", extension: "avif", width, height, pixels: width * height, frames: 1 }
     : { contentType: "image/heic", extension: "heic", width, height, pixels: width * height, frames: 1 };
@@ -412,8 +542,20 @@ function stripJpegMetadata(b: Uint8Array): Buffer {
   while (offset + 4 <= b.length) {
     if (b[offset] !== 0xff) break;
     const marker = b[offset + 1];
-    if (marker === 0xda) { // SOS: scan data follows verbatim to EOF
-      return Buffer.concat([Buffer.from(out), Buffer.from(b.slice(offset))]);
+    if (marker === 0xda) { // SOS: copy scan, truncating at terminating EOI
+      const length = u16be(b, offset + 2);
+      if (length < 2 || offset + 2 + length > b.length) break;
+      let i = offset + 2 + length;
+      while (i + 1 < b.length) {
+        if (b[i] !== 0xff) { i += 1; continue; }
+        const next = b[i + 1];
+        if (next === 0x00 || (next >= 0xd0 && next <= 0xd7)) { i += 2; continue; }
+        if (next === 0xff) { i += 1; continue; }
+        break;
+      }
+      const end = i + 1 < b.length && b[i] === 0xff && b[i + 1] === 0xd9
+        ? i + 2 : b.length;
+      return Buffer.concat([Buffer.from(out), Buffer.from(b.slice(offset, end))]);
     }
     if (marker >= 0xd0 && marker <= 0xd9) { offset += 2; continue; }
     const length = u16be(b, offset + 2);
@@ -421,8 +563,8 @@ function stripJpegMetadata(b: Uint8Array): Buffer {
     // Drop APP1 (EXIF/XMP), APP12, APP13 (Photoshop IRB), APP15 and COM.
     // Keep APP0 (JFIF), APP2 (ICC profile) and APP14 (Adobe) so colour
     // rendering is unchanged.
-    const drop = marker === 0xe1 || marker === 0xec || marker === 0xed ||
-      marker === 0xef || marker === 0xfe;
+    const drop = marker === 0xfe ||
+      (marker >= 0xe0 && marker <= 0xef && marker !== 0xe0 && marker !== 0xe2 && marker !== 0xee);
     if (!drop) out.push(...b.slice(offset, offset + 2 + length));
     offset += 2 + length;
   }
@@ -430,14 +572,16 @@ function stripJpegMetadata(b: Uint8Array): Buffer {
 }
 
 function stripPngMetadata(b: Uint8Array): Buffer {
-  const drop = new Set(["eXIf", "tEXt", "iTXt", "zTXt", "tIME"]);
+  const drop = new Set(["eXIf", "tEXt", "iTXt", "zTXt", "tIME", "sPLT", "hIST", "pHYs", "sBIT", "bKGD", "oFFs", "pCAL", "sCAL", "gIFg", "gIFt", "gIFx", "fRAc"]);
   const parts: Buffer[] = [Buffer.from(b.slice(0, 8))];
   let offset = 8;
   while (offset + 12 <= b.length) {
     const length = u32be(b, offset);
     const type = ascii(b, offset + 4, 4);
     if (offset + 12 + length > b.length) break;
-    if (!drop.has(type)) parts.push(Buffer.from(b.slice(offset, offset + 12 + length)));
+    const isPrivateChunk = type[1] >= "a" && type[1] <= "z";
+    if (!drop.has(type) && !isPrivateChunk)
+      parts.push(Buffer.from(b.slice(offset, offset + 12 + length)));
     offset += 12 + length;
     if (type === "IEND") break;
   }
@@ -454,7 +598,7 @@ function stripWebpMetadata(b: Uint8Array): Buffer {
     if (end > b.length) break;
     if (type !== "EXIF" && type !== "XMP ") {
       const chunk = Buffer.from(b.slice(offset, end));
-      if (type === "VP8X" && chunk.length > 8) chunk[8] &= ~0x0c; // clear EXIF/XMP flags
+      if (type === "VP8X" && chunk.length > 8) chunk[8] &= ~0x0c; // clear EXIF/XMP flags (ICC flag kept: profile chunk stays)
       parts.push(chunk);
     }
     offset = end;
