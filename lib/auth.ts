@@ -3,7 +3,8 @@ import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 import {
   accountStoreAvailable, clearRateLimit, consumeRateLimit, ownerExists,
-  peekRateLimit, userForSessionToken, type User,
+  peekRateLimit, releaseRateLimit, userForSessionToken, type RateLimitResult,
+  type User,
 } from "./accounts";
 import {
   clientIp, emailAllowed, isProduction, isSameOriginRequest, logServerError,
@@ -88,9 +89,12 @@ function appBaseUrl(req: Request): string {
   const configured = (process.env.DARKROOM_APP_URL || "").trim().replace(/\/$/, "");
   if (/^https:\/\//.test(configured) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(configured))
     return configured;
-  const origin = req.headers.get("origin") || "";
-  if (/^https:\/\//.test(origin) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin))
-    return origin;
+  // Never trust Origin for emailed token links: an attacker could
+  // trigger a reset email whose link points at their domain and harvest
+  // the token when clicked. Configured URL or the canonical deploy only
+  // (localhost outside production for dev).
+  void req;
+  if (!isProduction()) return "http://localhost:3000";
   return "https://photo-darkroom.vercel.app";
 }
 /** Send a verify/reset link via Resend. Returns false (never throws)
@@ -234,9 +238,23 @@ export async function rateLimit(
 ) {
   return consumeRateLimit(bucket, `${clientIp(req)}\0${identifier}`, limit, windowMs);
 }
-/** Failure-counting variant for login/claim: peek before, record on
- *  failure, clear on success — so correct passwords are never punished
- *  for earlier typos once they get in. */
+/** Atomic auth-attempt reservation for login/claim/password-change:
+ *  the attempt is consumed BEFORE password verification, so concurrent
+ *  guesses cannot all slip past a peek. On success release exactly that
+ *  reservation; on failure it stays counted. Prior failures are never
+ *  erased by a success. */
+export async function reserveAuthAttempt(
+  req: Request, bucket: string, identifier: string, limit: number,
+): Promise<RateLimitResult> {
+  return consumeRateLimit(bucket, `${clientIp(req)}\0${identifier}`, limit, 15 * 60 * 1000);
+}
+export async function releaseAuthAttempt(
+  req: Request, bucket: string, identifier: string, reservation: RateLimitResult,
+): Promise<void> {
+  await releaseRateLimit(bucket, `${clientIp(req)}\0${identifier}`, reservation.windowStart);
+}
+/** Legacy peek/record/clear helpers kept for compatibility; routes use
+ *  reserve/release above. */
 export async function authFailureLimit(
   req: Request, bucket: string, identifier: string, limit: number,
 ) {

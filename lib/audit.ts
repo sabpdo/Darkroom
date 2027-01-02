@@ -7,15 +7,18 @@
  *   WASM at import (lib/rawdecode.ts). The helpers here are the fallback:
  *   scan for the largest embedded JPEG preview when decode fails, and
  *   label the result preview-based.
- * - Color-space conversion is a matrix approximation on sRGB values;
- *   exported JPEGs are not tagged with a real ICC profile.
+ * - Color-space conversion helpers below are matrix approximations;
+ *   the render pipeline itself exports sRGB with an embedded ICC
+ *   profile and warns instead of mislabelling P3/Adobe output.
  * - The PDF builder embeds JPEGs as-is (DCTDecode) in a minimal PDF 1.4
  *   file assembled client-side; no print color management is performed.
  */
 import {
-  BackupMeta, ColorSpace, Library, Photo, RawInfo,
+  BackupMeta, ColorSpace, EXIF_DENY_KEY, Library, Photo, RawInfo,
   LIBRARY_VERSION, normalizeLibrary, normalizeLibraryWithReport,
 } from "./types";
+import { RAW_EXTENSIONS, isRawFilename } from "./raw-formats";
+export { RAW_EXTENSIONS, isRawFilename };
 
 export type { ColorSpace } from "./types";
 
@@ -46,7 +49,7 @@ const IFD0_TAGS: Record<number, string> = {
   0x010f: "make", 0x0110: "model", 0x0112: "orientation", 0x011a: "xResolution",
   0x011b: "yResolution", 0x0128: "resolutionUnit", 0x0131: "software",
   0x0132: "dateTime", 0x013b: "artist", 0x0100: "width", 0x0101: "height",
-  0x8298: "copyright", 0x02bc: "xmlPacket",
+  0x8298: "copyright", // 0x02bc xmlPacket deliberately not read
 };
 const EXIF_TAGS: Record<number, string> = {
   0x829a: "exposureTime", 0x829d: "fNumber", 0x8822: "exposureProgram",
@@ -55,7 +58,7 @@ const EXIF_TAGS: Record<number, string> = {
   0x9207: "meteringMode", 0x9209: "flash", 0x920a: "focalLength",
   0xa002: "width", 0xa003: "height", 0xa217: "sensingMethod",
   0xa405: "focalLength35mm", 0xa402: "exposureMode", 0xa403: "whiteBalance",
-  0xa433: "lensMake", 0xa434: "lensModel", 0xa431: "bodySerialNumber",
+  0xa433: "lensMake", 0xa434: "lensModel", // 0xa431 body serial deliberately not read
 };
 const GPS_TAGS: Record<number, string> = {
   0x0001: "gpsLatRef", 0x0002: "gpsLat", 0x0003: "gpsLngRef", 0x0004: "gpsLng",
@@ -219,20 +222,18 @@ export function parseExif(input: ArrayBuffer | Uint8Array): ExifData | null {
   }
 }
 
-/** Flatten ExifData into the Photo.exif record shape (plus gps keys). */
+/** Flatten ExifData into the Photo.exif record shape. Serial numbers,
+ *  XML packets and GPS duplicates are stripped: location lives only in
+ *  the dedicated Photo.gps field. */
 export function exifToRecord(exif: ExifData): Record<string, string | number> {
-  const out: Record<string, string | number> = { ...exif.raw };
-  if (exif.gps) { out.gpsLat = exif.gps.lat; out.gpsLng = exif.gps.lng; }
+  const out: Record<string, string | number> = {};
+  for (const [k, v] of Object.entries(exif.raw))
+    if (!EXIF_DENY_KEY.test(k)) out[k] = v;
   return out;
 }
 
 /* ================= RAW embedded-preview extraction ================= */
 
-export const RAW_EXTENSIONS = [
-  "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw", "x3f", "iiq", "3fr",
-] as const;
-export const isRawFilename = (name: string) =>
-  RAW_EXTENSIONS.includes((name.split(".").pop() || "").toLowerCase() as any);
 
 /** Pixel size from a JPEG's SOF0/SOF2 segment, or null. */
 export function parseJpegSize(input: ArrayBuffer | Uint8Array): { width: number; height: number } | null {
@@ -662,8 +663,16 @@ export type PdfOptions = {
   showCaptions?: boolean; // default true when captions exist
 };
 
-const pdfEscape = (s: string) => s
-  .replace(/[^\x20-\x7e]/g, "?").replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)");
+/** Escape a PDF literal string: backslash/parens escaped, Latin-1
+ *  characters as octal escapes (WinAnsi), anything else as "?". */
+export const pdfEscape = (s: string) => [...s].map((ch) => {
+  const code = ch.codePointAt(0) || 63;
+  if (ch === "\\") return "\\\\";
+  if (ch === "(" || ch === ")") return `\\${ch}`;
+  if (code >= 0x20 && code <= 0x7e) return ch;
+  if (code >= 0xa0 && code <= 0xff) return `\\${code.toString(8).padStart(3, "0")}`;
+  return "?";
+}).join("");
 const dataUrlToBytes = (dataUrl: string): Uint8Array => {
   const comma = dataUrl.indexOf(",");
   if (comma < 0) throw new Error("Expected a JPEG data URL for PDF export.");
@@ -679,8 +688,11 @@ const dataUrlToBytes = (dataUrl: string): Uint8Array => {
  * Assemble a minimal PDF 1.4 with the JPEGs embedded as-is (DCTDecode).
  * Client-side, no dependencies. Throws if an input is not a JPEG data URL.
  */
+export const PDF_LIMITS = { maxPhotos: 500, maxTotalBytes: 200_000_000 } as const;
 export function buildPdf(photos: PdfPhotoInput[], options: PdfOptions = {}): Uint8Array {
   if (!photos.length) throw new Error("Add at least one photo to build a PDF.");
+  if (photos.length > PDF_LIMITS.maxPhotos)
+    throw new Error(`Too many photos for one PDF (max ${PDF_LIMITS.maxPhotos}). Split the book.`);
   const layout = options.layout ?? "single";
   const perPage = layout === "grid-4" ? 4 : layout === "grid-2" ? 2 : 1;
   const page = options.pageSize === "a4" ? { widthPt: 595, heightPt: 842 }
@@ -709,6 +721,8 @@ export function buildPdf(photos: PdfPhotoInput[], options: PdfOptions = {}): Uin
   const groups: PdfPhotoInput[][] = [];
   for (let i = 0; i < photos.length; i += perPage) groups.push(photos.slice(i, i + perPage));
 
+  const imageObjectByDataUrl = new Map<string, number>();
+  let pdfTotalBytes = 0;
   groups.forEach((group, pageIndex) => {
     const cols = perPage === 4 ? 2 : 1;
     const rows = perPage === 1 ? 1 : 2;
@@ -722,18 +736,25 @@ export function buildPdf(photos: PdfPhotoInput[], options: PdfOptions = {}): Uin
     }
     group.forEach((photo, cellIndex) => {
       const jpeg = dataUrlToBytes(photo.jpegDataUrl);
-      if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8) {
+      if (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) {
         throw new Error("PDF export needs JPEG data URLs (renderEdited returns JPEG).");
       }
       const size = parseJpegSize(jpeg);
-      const iw = photo.width || size?.width || 1200;
-      const ih = photo.height || size?.height || 800;
+      if (!size) throw new Error("One PDF photo has no readable JPEG dimensions.");
+      const iw = size.width, ih = size.height;
       const name = `Im${cellIndex}`;
-      const id = addObject(concat([
-        `<< /Type /XObject /Subtype /Image /Width ${iw} /Height ${ih} ` +
-        `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.length} >>\nstream\n`,
-        jpeg, "\nendstream",
-      ]));
+      let id = imageObjectByDataUrl.get(photo.jpegDataUrl);
+      if (id === undefined) {
+        pdfTotalBytes += jpeg.length;
+        if (pdfTotalBytes > PDF_LIMITS.maxTotalBytes)
+          throw new Error("That PDF would be too large. Use fewer or smaller photos.");
+        id = addObject(concat([
+          `<< /Type /XObject /Subtype /Image /Width ${iw} /Height ${ih} ` +
+          `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.length} >>\nstream\n`,
+          jpeg, "\nendstream",
+        ]));
+        imageObjectByDataUrl.set(photo.jpegDataUrl, id);
+      }
       imageRefs.push({ name, id });
       const col = cellIndex % cols, row = Math.floor(cellIndex / cols);
       const captionH = showCaptions && photo.caption ? 20 : 0;

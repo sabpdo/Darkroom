@@ -564,17 +564,33 @@ export function buildSrgbIccProfile(): Uint8Array {
 /** Insert ICC profile as JPEG APP2 segments after SOI. */
 export function insertJpegIcc(jpeg: Uint8Array, profile: Uint8Array): Uint8Array {
   if (jpeg.length < 2 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) return jpeg;
+  // Strip any existing APP2 ICC_PROFILE segments first so re-exporting
+  // never stacks duplicate/conflicting profiles.
+  const kept: Uint8Array[] = [jpeg.subarray(0, 2)];
+  let offset = 2;
+  while (offset + 4 <= jpeg.length && jpeg[offset] === 0xff) {
+    const marker = jpeg[offset + 1];
+    if (marker === 0xda) break; // SOS: scan data verbatim from here
+    if (marker >= 0xd0 && marker <= 0xd9) { kept.push(jpeg.subarray(offset, offset + 2)); offset += 2; continue; }
+    const segLen = (jpeg[offset + 2] << 8) | jpeg[offset + 3];
+    if (segLen < 2 || offset + 2 + segLen > jpeg.length) break;
+    const isIcc = marker === 0xe2 && segLen >= 14 &&
+      String.fromCharCode(...jpeg.subarray(offset + 4, offset + 15)) === "ICC_PROFILE";
+    if (!isIcc) kept.push(jpeg.subarray(offset, offset + 2 + segLen));
+    offset += 2 + segLen;
+  }
+  kept.push(jpeg.subarray(offset));
   const marker = [..."ICC_PROFILE".split("").map((c) => c.charCodeAt(0)), 0];
   const maxChunk = 65533 - marker.length - 2;
   const chunks = Math.ceil(profile.length / maxChunk);
-  const parts: Uint8Array[] = [jpeg.subarray(0, 2)];
+  const parts: Uint8Array[] = [kept[0]];
   for (let i = 0; i < chunks; i++) {
     const slice = profile.subarray(i * maxChunk, (i + 1) * maxChunk);
     const segLen = marker.length + 2 + slice.length + 2;
     parts.push(new Uint8Array([0xff, 0xe2, (segLen >> 8) & 255, segLen & 255,
       ...marker, i + 1, chunks]), slice);
   }
-  parts.push(jpeg.subarray(2));
+  parts.push(...kept.slice(1));
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
   let at = 0;
   for (const p of parts) { out.set(p, at); at += p.length; }
@@ -599,20 +615,34 @@ export function crc32(bytes: Uint8Array): number {
 export function insertPngIcc(png: Uint8Array, compressedProfile: Uint8Array): Uint8Array {
   const sig = [137, 80, 78, 71, 13, 10, 26, 10];
   if (png.length < 33 || sig.some((b, i) => png[i] !== b)) return png;
-  const ihdrLen = (png[8] << 24) | (png[9] << 16) | (png[10] << 8) | png[11];
-  const insertAt = 8 + 12 + ihdrLen;
-  const name = [..."sRGB".split("").map((c) => c.charCodeAt(0)), 0, 0]; // name, NUL, compression=0
+  // Rebuild without existing colour chunks (iCCP/sRGB/gAMA/cHRM) so the
+  // embedded profile is the single colour description, then insert the
+  // new iCCP immediately after IHDR.
+  const drop = new Set(["iCCP", "sRGB", "gAMA", "cHRM"]);
+  const chunks: Uint8Array[] = [];
+  let offset = 8;
+  while (offset + 12 <= png.length) {
+    const len = ((png[offset] << 24) | (png[offset + 1] << 16) |
+      (png[offset + 2] << 8) | png[offset + 3]) >>> 0;
+    const type = String.fromCharCode(...png.subarray(offset + 4, offset + 8));
+    if (offset + 12 + len > png.length) break;
+    if (!drop.has(type)) chunks.push(png.subarray(offset, offset + 12 + len));
+    offset += 12 + len;
+    if (type === "IEND") break;
+  }
+  if (!chunks.length) return png;
+  const name = [..."sRGB".split("").map((c) => c.charCodeAt(0)), 0, 0];
   const data = new Uint8Array([...name, ...compressedProfile]);
   const type = new Uint8Array([0x69, 0x43, 0x43, 0x50]); // iCCP
   const crcInput = new Uint8Array(type.length + data.length);
   crcInput.set(type); crcInput.set(data, type.length);
-  const chunk = new Uint8Array(12 + data.length);
-  chunk.set(u32be(data.length), 0); chunk.set(type, 4);
-  chunk.set(data, 8); chunk.set(u32be(crc32(crcInput)), 8 + data.length);
-  const out = new Uint8Array(png.length + chunk.length);
-  out.set(png.subarray(0, insertAt));
-  out.set(chunk, insertAt);
-  out.set(png.subarray(insertAt), insertAt + chunk.length);
+  const iccp = new Uint8Array(12 + data.length);
+  iccp.set(u32be(data.length), 0); iccp.set(type, 4);
+  iccp.set(data, 8); iccp.set(u32be(crc32(crcInput)), 8 + data.length);
+  const parts = [png.subarray(0, 8), chunks[0], iccp, ...chunks.slice(1)];
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const part of parts) { out.set(part, at); at += part.length; }
   return out;
 }
 

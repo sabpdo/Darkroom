@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import fs from "fs";
 import { del } from "@vercel/blob";
-import { normalizeLibrary, type Library } from "./types";
+import { EXIF_DENY_KEY, normalizeLibrary, type Library } from "./types";
 import { applyDelta, type LibraryDelta } from "./library-delta";
 import {
   blobConfigured, canAccessPhotoPath, dbUrl, isProduction, logServerError,
@@ -580,22 +580,22 @@ export async function changePassword(
  * database is unreachable the limiter falls back to a stricter in-memory
  * counter instead of failing open; in production with no database the
  * auth routes already fail closed before reaching here. */
-const memoryLimits = new Map<string, { count: number; expiresAt: number }>();
+const memoryLimits = new Map<string, { count: number; expiresAt: number; windowStart: number }>();
 function memoryConsume(keyHash: string, limit: number, windowMs: number) {
   const now = Date.now();
   const entry = memoryLimits.get(keyHash);
   if (!entry || entry.expiresAt <= now) {
-    memoryLimits.set(keyHash, { count: 1, expiresAt: now + windowMs });
+    memoryLimits.set(keyHash, { count: 1, expiresAt: now + windowMs, windowStart: now });
     if (memoryLimits.size > 10000) {
       for (const [k, v] of memoryLimits) if (v.expiresAt <= now) memoryLimits.delete(k);
     }
-    return { limited: 1 > limit, count: 1, retryAfterSeconds: Math.ceil(windowMs / 1000) };
+    return { limited: 1 > limit, count: 1, windowStart: now, retryAfterSeconds: Math.ceil(windowMs / 1000) };
   }
   entry.count += 1;
-  return { limited: entry.count > limit, count: entry.count,
+  return { limited: entry.count > limit, count: entry.count, windowStart: entry.windowStart,
     retryAfterSeconds: Math.max(1, Math.ceil((entry.expiresAt - now) / 1000)) };
 }
-export type RateLimitResult = { limited: boolean; count: number; retryAfterSeconds: number };
+export type RateLimitResult = { limited: boolean; count: number; retryAfterSeconds: number; windowStart?: number };
 export async function consumeRateLimit(
   bucket: string, identifier: string, limit: number, windowMs: number,
 ): Promise<RateLimitResult> {
@@ -608,11 +608,11 @@ export async function consumeRateLimit(
     if (!entry || entry.expiresAt <= now) {
       store.rateLimits[keyHash] = { count: 1, windowStart: now, expiresAt: now + windowMs };
       writeLocal(store);
-      return { limited: 1 > limit, count: 1, retryAfterSeconds: Math.ceil(windowMs / 1000) };
+      return { limited: 1 > limit, count: 1, windowStart: now, retryAfterSeconds: Math.ceil(windowMs / 1000) };
     }
     entry.count += 1;
     writeLocal(store);
-    return { limited: entry.count > limit, count: entry.count,
+    return { limited: entry.count > limit, count: entry.count, windowStart: entry.windowStart,
       retryAfterSeconds: Math.max(1, Math.ceil((entry.expiresAt - now) / 1000)) };
   }
   try {
@@ -627,13 +627,14 @@ export async function consumeRateLimit(
                      THEN ${now} ELSE darkroom_rate_limits.window_start END,
         expires_at = CASE WHEN darkroom_rate_limits.expires_at <= ${now}
                      THEN ${now + windowMs} ELSE darkroom_rate_limits.expires_at END
-      RETURNING count, expires_at`;
+      RETURNING count, expires_at, window_start`;
     const count = Number(rows[0]?.count || 1);
     const expiresAt = Number(rows[0]?.expires_at || now + windowMs);
     if (Math.random() < 0.02) {
       s`DELETE FROM darkroom_rate_limits WHERE expires_at <= ${now}`.catch(() => {});
     }
     return { limited: count > limit, count,
+      windowStart: Number(rows[0]?.window_start || now),
       retryAfterSeconds: Math.max(1, Math.ceil((expiresAt - now) / 1000)) };
   } catch (error) {
     logServerError("rate-limit", error);
@@ -678,6 +679,44 @@ export async function clearRateLimit(bucket: string, identifier: string): Promis
     const s = await db();
     await s`DELETE FROM darkroom_rate_limits WHERE key_hash=${keyHash}`;
   } catch (error) { logServerError("rate-limit-clear", error); }
+}
+
+/** Release ONE previously reserved attempt (auth success path). Only
+ *  decrements when the window is still the one the reservation was made
+ *  in, so a success can never erase failures recorded by concurrent
+ *  attempts or in a later window. */
+export async function releaseRateLimit(
+  bucket: string, identifier: string, windowStart?: number,
+): Promise<void> {
+  const keyHash = sha256Hex(`${bucket}\0${identifier}`);
+  const now = Date.now();
+  const mem = memoryLimits.get(keyHash);
+  if (mem && mem.expiresAt > now && (windowStart === undefined || mem.windowStart === windowStart))
+    mem.count = Math.max(0, mem.count - 1);
+  if (useLocal()) {
+    if (!localStorePath()) return;
+    try {
+      const store = readLocal();
+      const entry = store.rateLimits[keyHash];
+      if (entry && entry.expiresAt > now &&
+          (windowStart === undefined || entry.windowStart === windowStart)) {
+        entry.count = Math.max(0, entry.count - 1);
+        writeLocal(store);
+      }
+    } catch (error) { logServerError("rate-limit-release", error); }
+    return;
+  }
+  try {
+    const s = await db();
+    if (windowStart === undefined) {
+      await s`UPDATE darkroom_rate_limits SET count=GREATEST(0,count-1)
+              WHERE key_hash=${keyHash} AND expires_at>${now}`;
+    } else {
+      await s`UPDATE darkroom_rate_limits SET count=GREATEST(0,count-1)
+              WHERE key_hash=${keyHash} AND expires_at>${now}
+                AND window_start=${windowStart}`;
+    }
+  } catch (error) { logServerError("rate-limit-release", error); }
 }
 
 /* ---------- per-user libraries: schema strip + version + merge ---------- */
@@ -745,7 +784,10 @@ export function cleanLibraryForStore(
       if (clean.exif && typeof clean.exif === "object") {
         const exif: Record<string, unknown> = {};
         for (const [key, value] of Object.entries(clean.exif as Record<string, unknown>)) {
-          if (/^[A-Za-z0-9][A-Za-z0-9 _.\-]{0,59}$/.test(key)) exif[key] = value;
+          if (/^[A-Za-z0-9][A-Za-z0-9 _.\-]{0,59}$/.test(key) &&
+              !EXIF_DENY_KEY.test(key) &&
+              (value === null || ["string", "number", "boolean"].includes(typeof value)))
+            exif[key] = typeof value === "string" ? value.slice(0, 300) : value;
         }
         clean.exif = exif;
       }
@@ -972,7 +1014,55 @@ export async function recordUpload(
             VALUES(${pathname},${userId},${sizeBytes},${Date.now()})
             ON CONFLICT (pathname) DO UPDATE SET user_id=EXCLUDED.user_id,
               size_bytes=EXCLUDED.size_bytes, created_at=EXCLUDED.created_at, claimed_at=NULL`;
-  } catch (error) { logServerError("record-upload", error); }
+  } catch (error) { logServerError("record-upload", error); throw error; }
+}
+/** Atomically reserve quota + tracking for an upload BEFORE bytes move.
+ *  Serialised per user (advisory lock) so concurrent uploads cannot race
+ *  past the quota, and the pathname row doubles as the cleanup record if
+ *  the client vanishes. Returns false when quota would be exceeded or
+ *  the pathname is already taken (no silent overwrite of an original). */
+export async function reserveUpload(
+  userId: string, pathname: string, sizeBytes: number, quota: number,
+): Promise<boolean> {
+  if (useLocal()) {
+    if (!localStorePath()) return true; // dev without store: nothing to reserve in
+    const store = readLocal();
+    if (store.uploads[pathname]) return false;
+    const used = Object.values(store.uploads)
+      .filter((u) => u.userId === userId)
+      .reduce((sum, u) => sum + (u.sizeBytes || 0), 0);
+    if (quota && used + sizeBytes > quota) return false;
+    store.uploads[pathname] = { userId, sizeBytes, createdAt: Date.now(), claimedAt: null };
+    writeLocal(store);
+    return true;
+  }
+  const s = await db();
+  const results = await s.transaction([
+    s`SELECT pg_advisory_xact_lock(hashtext(${'darkroom-upload:' + userId}))`,
+    s`INSERT INTO darkroom_uploads(pathname,user_id,size_bytes,created_at)
+      SELECT ${pathname}, ${userId}, ${sizeBytes}, ${Date.now()}
+      WHERE ${quota} = 0 OR
+        (SELECT coalesce(sum(size_bytes),0) FROM darkroom_uploads
+         WHERE user_id=${userId}) + ${sizeBytes} <= ${quota}
+      ON CONFLICT (pathname) DO NOTHING
+      RETURNING pathname`,
+  ]);
+  return (results[1] as any[]).length > 0;
+}
+/** Drop a reservation whose upload never landed. */
+export async function releaseUploadReservation(pathname: string): Promise<void> {
+  try {
+    if (useLocal()) {
+      if (!localStorePath()) return;
+      const store = readLocal();
+      if (store.uploads[pathname] && !store.uploads[pathname].claimedAt) {
+        delete store.uploads[pathname]; writeLocal(store);
+      }
+      return;
+    }
+    const s = await db();
+    await s`DELETE FROM darkroom_uploads WHERE pathname=${pathname} AND claimed_at IS NULL`;
+  } catch (error) { logServerError("release-upload-reservation", error); }
 }
 export async function userStorageBytes(userId: string): Promise<number> {
   try {
@@ -985,7 +1075,7 @@ export async function userStorageBytes(userId: string): Promise<number> {
     const rows = await s`SELECT coalesce(sum(size_bytes),0)::bigint AS total
                          FROM darkroom_uploads WHERE user_id=${userId}`;
     return Number(rows[0]?.total || 0);
-  } catch { return 0; }
+  } catch (error) { logServerError("user-storage-bytes", error); throw error; }
 }
 export async function markUploadsClaimed(userId: string, pathnames: string[]): Promise<void> {
   if (!pathnames.length) return;
@@ -1034,7 +1124,7 @@ async function deleteOrphanRecord(store: string, target: string): Promise<void> 
 /** Delete private blobs (originals + thumbnail derivatives). Failures are
  *  queued as orphans for a later retry instead of being forgotten. */
 export async function deletePrivateBlobs(pathnames: string[]): Promise<number> {
-  const targets = [...new Set(pathnames)].filter(Boolean).slice(0, 100);
+  const targets = [...new Set(pathnames)].filter(Boolean); // all targets, bounded concurrency below — never silently drop the tail
   if (!targets.length || !blobConfigured()) return 0;
   let deleted = 0;
   await mapBounded(targets, 4, async (pathname) => {
@@ -1194,5 +1284,5 @@ export async function publishLogPut(key: string, ids: string[]): Promise<void> {
             ON CONFLICT (idempotency_key) DO UPDATE
               SET portfolio_ids=EXCLUDED.portfolio_ids
               WHERE darkroom_publish_log.portfolio_ids='[]'::jsonb`;
-  } catch (error) { logServerError("publish-log", error); }
+  } catch (error) { logServerError("publish-log", error); throw error; }
 }
