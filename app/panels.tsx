@@ -1,5 +1,5 @@
 "use client";
-import { createContext, useContext, useEffect, useId, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Collection, CoverCrop, Photo, QueueItem } from "@/lib/types";
 import { filterCss, hasAdvancedEdits, normalizeEdits } from "@/lib/types";
 import { histogramData, renderEdited } from "@/lib/render";
@@ -11,16 +11,63 @@ export { previewCacheKey, thumbSrc };
    the same renderer export/publish/PDF use -- so edits look identical
    everywhere. Unedited photos skip the canvas pass. Renders are cached by
    photo + edit stack and capped at 3 concurrent canvas jobs. */
-const previewCache = new Map<string, Promise<string | null>>();
+/* Byte-capped LRU: data URLs for 720px previews are hundreds of KB, so
+ * an entry-count cap alone could retain >100MB. */
+const PREVIEW_CACHE_MAX_BYTES = 24_000_000;
+type PreviewEntry = { job: Promise<string | null>; bytes: number;
+  refs: number; settled: boolean; controller: AbortController };
+const previewCache = new Map<string, PreviewEntry>();
+let previewCacheBytes = 0;
+function previewCacheSet(key: string, job: Promise<string | null>,
+  controller: AbortController) {
+  const entry: PreviewEntry = { job, bytes: 0, refs: 0, settled: false, controller };
+  previewCache.set(key, entry);
+  job.then((url) => {
+    entry.settled = true;
+    entry.bytes = url ? url.length : 0;
+    previewCacheBytes += entry.bytes;
+    while ((previewCache.size > 120 || previewCacheBytes > PREVIEW_CACHE_MAX_BYTES)
+        && previewCache.size > 1) {
+      const oldest = previewCache.keys().next().value as string;
+      if (oldest === key) break;
+      previewCacheBytes -= previewCache.get(oldest)?.bytes || 0;
+      previewCache.delete(oldest);
+    }
+  }).catch(() => {});
+}
+function previewCacheDelete(key: string) {
+  const entry = previewCache.get(key);
+  if (entry) { previewCacheBytes -= entry.bytes; previewCache.delete(key); }
+}
 
 let previewJobs = 0;
-const previewWaiters: (() => void)[] = [];
-async function renderPreview(photo: Photo, maxDim: number): Promise<string | null> {
-  while (previewJobs >= 3) await new Promise<void>((r) => previewWaiters.push(r));
+type PreviewWaiter = { resolve: () => void; cancelled: boolean };
+const previewWaiters: PreviewWaiter[] = [];
+async function renderPreview(
+  photo: Photo, maxDim: number, signal: AbortSignal,
+): Promise<string | null> {
+  // Queued jobs for unmounted thumbnails are dropped, not rendered:
+  // the waiter is cancelled and skipped when its turn comes.
+  while (previewJobs >= 3) {
+    if (signal.aborted) return null;
+    const waiter: PreviewWaiter = { resolve: () => {}, cancelled: false };
+    await new Promise<void>((r) => {
+      waiter.resolve = r;
+      previewWaiters.push(waiter);
+      signal.addEventListener("abort", () => { waiter.cancelled = true; r(); },
+        { once: true });
+    });
+    if (waiter.cancelled || signal.aborted) return null;
+  }
   previewJobs++;
-  try { return (await renderEdited(photo, maxDim)).dataUrl; }
+  try { return (await renderEdited(photo, maxDim, { signal })).dataUrl; }
   catch { return null; }
-  finally { previewJobs--; previewWaiters.shift()?.(); }
+  finally {
+    previewJobs--;
+    let next = previewWaiters.shift();
+    while (next?.cancelled) next = previewWaiters.shift();
+    next?.resolve();
+  }
 }
 export function EditedPreview({ photo, alt = "", className, style, fit = "contain", maxDim = 720, srcOverride }: {
   photo: Photo; alt?: string; className?: string; style?: React.CSSProperties;
@@ -28,8 +75,10 @@ export function EditedPreview({ photo, alt = "", className, style, fit = "contai
 }) {
   const rawSrc = srcOverride || photo.src;
   const src = thumbSrc(rawSrc, maxDim);
-  const edits = normalizeEdits(photo.edits);
-  const editsKey = JSON.stringify(edits);
+  // Memoised by edits identity: grid re-renders do not re-normalise and
+  // re-stringify every photo's edit stack on every frame.
+  const edits = useMemo(() => normalizeEdits(photo.edits), [photo.edits]);
+  const editsKey = useMemo(() => JSON.stringify(edits), [edits]);
   const isEdited = edits.exposure !== 0 || edits.contrast !== 0 || edits.saturation !== 0
     || edits.zoom !== 1 || edits.aspect !== "original" || hasAdvancedEdits(edits);
   const key = previewCacheKey(photo, rawSrc, maxDim, editsKey);
@@ -38,32 +87,43 @@ export function EditedPreview({ photo, alt = "", className, style, fit = "contai
   useEffect(() => {
     if (!isEdited || !src) return;
     let alive = true;
-    let job = previewCache.get(key);
-    if (job) {
+    let entry = previewCache.get(key);
+    if (entry) {
       /* LRU: refresh recency instead of clearing the whole cache. */
-      previewCache.delete(key); previewCache.set(key, job);
+      previewCache.delete(key); previewCache.set(key, entry);
     } else {
-      job = renderPreview({ ...photo, src, edits: JSON.parse(editsKey) }, maxDim);
-      previewCache.set(key, job);
-      while (previewCache.size > 120) {
-        const oldest = previewCache.keys().next().value;
-        if (oldest === undefined) break;
-        previewCache.delete(oldest);
-      }
+      const controller = new AbortController();
+      const job = renderPreview({ ...photo, src, edits: JSON.parse(editsKey) },
+        maxDim, controller.signal);
+      previewCacheSet(key, job, controller);
+      entry = previewCache.get(key);
     }
-    job.then((u) => {
-      if (!u) previewCache.delete(key); /* failures retry on next mount/key */
+    /* Refcounted: one thumbnail unmounting must not abort a shared
+     * job other mounts still need, nor poison the cache with the
+     * aborted null. Abort+evict only when the last user leaves. */
+    entry!.refs++;
+    const mine = entry!;
+    mine.job.then((u) => {
+      if (!u && previewCache.get(key) === mine) previewCacheDelete(key);
       if (alive) setRendered({ key, url: u || "", failed: !u });
     });
-    return () => { alive = false; };
+    return () => {
+      alive = false;
+      mine.refs--;
+      if (mine.refs <= 0 && !mine.settled) {
+        mine.controller.abort();
+        if (previewCache.get(key) === mine) previewCacheDelete(key);
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, isEdited]);
   /* Only the render for the current key may show; anything else is the
      CSS-filtered original placeholder, never a stale edit. */
   const url = rendered.key === key ? rendered.url : "";
   const failed = rendered.key === key && rendered.failed;
+  const srcSetWidths = [320, 640, 1024].filter((w) => w <= Math.max(320, maxDim * 2));
   const srcSet = !url && rawSrc.startsWith("/api/photo?") && maxDim <= 1024
-    ? [320, 640, 1024].map((w) => `${rawSrc}&w=${w} ${w}w`).join(", ")
+    ? srcSetWidths.map((w) => `${rawSrc}&w=${w} ${w}w`).join(", ")
     : undefined;
   return (
     <img src={url || src} srcSet={srcSet}

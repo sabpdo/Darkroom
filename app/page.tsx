@@ -1054,6 +1054,7 @@ export default function Page() {
   /* Background export queue: runs without blocking navigation. */
   const [exportQueue, setExportQueue] = useState<ExportQueueItem[] | null>(null);
   const exportCancelRef = useRef(false);
+  const exportAbortRef = useRef<AbortController | null>(null);
   const exportRunningRef = useRef(false);
   const [bookPerPage, setBookPerPage] = useState(2);
   const [bookPaper, setBookPaper] = useState("square");
@@ -2488,6 +2489,8 @@ export default function Page() {
         + (unsupported.length ? ` Skipped ${unsupported.length} file${unsupported.length === 1 ? "" : "s"} this browser cannot decode (${unsupported.slice(0, 3).join(", ")}${unsupported.length > 3 ? ", …" : ""}). Convert HEIC/TIFF to JPEG and import again.` : "")
         + (rawUploadFailed ? ` ${rawUploadFailed} RAW working cop${rawUploadFailed === 1 ? "y" : "ies"} could not be uploaded and stay on this device only.` : "")
         + (firstRawWarning ? ` RAW note: ${firstRawWarning}` : ""));
+    } else if (duplicatesSkipped) {
+      say(`Nothing imported. ${duplicatesSkipped} duplicate${duplicatesSkipped === 1 ? "" : "s"} already in your catalog (matched by content).`);
     } else if (unsupported.length) {
       say(`Nothing imported. This browser cannot decode ${unsupported.slice(0, 3).join(", ")}${unsupported.length > 3 ? ` and ${unsupported.length - 3} more` : ""}. Convert HEIC/TIFF to JPEG and import again.`);
     } else if (wasCancelled) {
@@ -2545,10 +2548,11 @@ export default function Page() {
   /* ---------- export ---------- */
   const colorSpaceId = (color = expColor) => color === "Display P3" ? "display-p3" as const
     : color.startsWith("Adobe") ? "adobe-rgb" as const : "srgb" as const;
-  const renderForExport = async (photo: Photo, st: ExportSettings) => {
-    // renderEdited bakes watermark / color-space matrix / 2x upscale / size /
-    // output sharpening / format itself; a 4x request renders 2x there and
-    // interpolates once more here. Long edge caps the final size either way.
+  const renderForExport = async (photo: Photo, st: ExportSettings,
+    signal?: AbortSignal) => {
+    // renderEdited bakes watermark / color-space matrix / upscale (incl.
+    // native 4x, final-size-first) / size / output sharpening / format /
+    // ICC itself; long edge caps the final delivered size.
     const format = st.format === "webp" && !webpOk ? "jpeg" : st.format;
     /* Retained RAW original: fetch it back through the locked photo
      * route and re-decode at native size, so export is not limited
@@ -2560,12 +2564,13 @@ export default function Page() {
     if (retainedPath && photo.raw && !photo.raw.placeholder) {
       try {
         setBusy(`Re-decoding original ${photo.raw.format} at native size…`);
-        const res = await fetch(`/api/photo?path=${encodeURIComponent(retainedPath)}`);
+        const res = await fetch(`/api/photo?path=${encodeURIComponent(retainedPath)}`,
+          { signal });
         if (!res.ok) throw new Error("fetch");
         const buffer = await res.arrayBuffer();
         const rawMod: any = await import("@/lib/rawdecode");
         const decoded = await rawMod.decodeRawNative(buffer, {
-          longEdge: st.longEdge > 0 && st.upscale < 4 ? st.longEdge : 0,
+          longEdge: st.longEdge > 0 ? st.longEdge : 0,
         });
         source = { ...photo, src: decoded.dataUrl };
         maxDim = Math.max(decoded.width, decoded.height);
@@ -2578,27 +2583,15 @@ export default function Page() {
     }
     const rendered = await renderEdited(source, maxDim, {
       watermarkText: st.watermark || undefined, colorSpace: colorSpaceId(st.color),
-      upscale: st.upscale >= 2 ? 2 : 1, format, quality: st.quality / 100,
-      longEdge: st.upscale >= 4 ? 0 : st.longEdge,
+      upscale: st.upscale >= 4 ? 4 : st.upscale >= 2 ? 2 : 1,
+      format, quality: st.quality / 100, longEdge: st.longEdge, signal,
       outputSharpen: st.sharpenTarget, outputSharpenAmount: st.sharpenAmount,
       nativeOriginal,
     });
-    const { blob, dataUrl } = rendered;
-    const warnings = [...extraWarnings, ...rendered.warnings];
-    if (st.upscale < 4) return { blob, warnings };
-    const img = await loadImage(dataUrl);
-    let w = img.naturalWidth * 2, h = img.naturalHeight * 2;
-    if (st.longEdge > 0 && Math.max(w, h) > st.longEdge) {
-      const k = st.longEdge / Math.max(w, h); w = Math.round(w * k); h = Math.round(h * k);
-    }
-    const c = document.createElement("canvas");
-    c.width = w; c.height = h;
-    const x = c.getContext("2d")!;
-    x.imageSmoothingEnabled = true; x.imageSmoothingQuality = "high";
-    x.drawImage(img, 0, 0, c.width, c.height);
-    const mime = format === "png" ? "image/png" : format === "webp" ? "image/webp" : "image/jpeg";
-    const upscaled = await new Promise<Blob>((res) => c.toBlob((b) => res(b || new Blob()), mime, st.quality / 100));
-    return { blob: upscaled, warnings };
+    const { blob } = rendered;
+    if (!blob || blob.size === 0)
+      throw new Error("Export produced an empty file.");
+    return { blob, warnings: [...extraWarnings, ...rendered.warnings] };
   };
   const exportWarningText = (warnings: string[]) => {
     const unique = [...new Set(warnings.filter(Boolean))];
@@ -2625,6 +2618,8 @@ export default function Page() {
     const items: ExportQueueItem[] = set.map((photo) => ({
       id: uid(), photoId: photo.id, name: photo.name, status: "queued" as const }));
     exportCancelRef.current = false;
+    const exportAbort = new AbortController();
+    exportAbortRef.current = exportAbort;
     exportRunningRef.current = true;
     setExportQueue(items);
     const mark = (id: string, status: ExportQueueItem["status"]) =>
@@ -2635,16 +2630,26 @@ export default function Page() {
       const ext = st.format === "png" ? "png" : st.format === "webp" && webpOk ? "webp" : "jpg";
       /* More than one photo exports as a single ZIP download instead
        * of N browser downloads (which browsers throttle/block). */
-      const zipEntries: { name: string; data: Uint8Array }[] = [];
+      let zipEntries: { name: string; data: Uint8Array }[] = [];
+      let zipBytes = 0, zipParts = 0;
       const useZip = set.length > 1;
+      const zipBase = `${(collectionName || "darkroom-export").replace(/[^\w-]+/g, "-")}-${new Date().toISOString().slice(0, 10)}`;
+      const flushZip = () => {
+        if (!zipEntries.length) return;
+        zipParts++;
+        downloadBlob(buildZip(zipEntries),
+          zipParts === 1 && set.length <= 200 ? `${zipBase}.zip`
+            : `${zipBase}-part${zipParts}.zip`);
+        zipEntries = []; zipBytes = 0;
+      };
       for (let i = 0; i < set.length; i++) {
         const photo = set[i], item = items[i];
         if (exportCancelRef.current) { mark(item.id, "cancelled"); cancelled++; continue; }
         mark(item.id, "working");
         try {
-          const { blob, warnings } = await renderForExport(photo, st);
+          const { blob, warnings } = await renderForExport(photo, st,
+            exportAbort.signal);
           batchWarnings.push(...warnings);
-          if (exportCancelRef.current && i > 0) { /* current file still downloads */ }
           const viaAudit = await auditCall(["formatExportName"], st.template || "{name}", {
             name: photo.name, date: photo.createdAt, seq: i + 1, rating: photo.rating,
             collection: collectionName, ext,
@@ -2656,23 +2661,29 @@ export default function Page() {
             .replaceAll("{rating}", String(photo.rating));
           const fileName = name.includes(".") ? name : `${name}.${ext}`;
           if (useZip) {
-            zipEntries.push({ name: fileName,
-              data: new Uint8Array(await blob.arrayBuffer()) });
+            const data = new Uint8Array(await blob.arrayBuffer());
+            if (zipEntries.length >= 200 || zipBytes + data.length > 200_000_000)
+              flushZip();
+            zipEntries.push({ name: fileName, data });
+            zipBytes += data.length;
           } else {
             downloadBlob(blob, fileName);
             await sleep(450);
           }
           mark(item.id, "done"); done++;
-        } catch { mark(item.id, "failed"); failed++; }
+        } catch (err: any) {
+          if (err?.name === "AbortError" || exportCancelRef.current) {
+            mark(item.id, "cancelled"); cancelled++;
+          } else { mark(item.id, "failed"); failed++; }
+        }
       }
-      if (useZip && zipEntries.length) {
-        const zipName = `${(collectionName || "darkroom-export").replace(/[^\w-]+/g, "-")}-${new Date().toISOString().slice(0, 10)}.zip`;
-        downloadBlob(buildZip(zipEntries), zipName);
-      }
+      if (useZip) flushZip();
       exportRunningRef.current = false;
-      say((cancelled
-        ? `Export stopped. ${done} exported${useZip && zipEntries.length ? " in one ZIP" : ""}, ${cancelled} cancelled${failed ? `, ${failed} failed` : ""}.`
-        : `Exported ${done} of ${plural(set.length, "photo")}${useZip && zipEntries.length ? " in one ZIP download" : ""}${failed ? `, ${failed} failed` : ""}.`)
+      say((done === 0
+        ? `Nothing exported. ${failed ? `${failed} failed` : "The export was cancelled"}; no download was created.`
+        : cancelled
+        ? `Export stopped. ${done} exported${zipParts ? ` in ${zipParts} ZIP download${zipParts === 1 ? "" : "s"}` : ""}, ${cancelled} cancelled${failed ? `, ${failed} failed` : ""}.`
+        : `Exported ${done} of ${plural(set.length, "photo")}${zipParts ? ` in ${zipParts} ZIP download${zipParts === 1 ? "" : "s"}` : ""}${failed ? `, ${failed} failed` : ""}.`)
         + exportWarningText(batchWarnings));
     })();
   };
@@ -2693,7 +2704,8 @@ export default function Page() {
           <span>{finished} / {total}</span>
           {running
             ? <button className="filter-btn" onClick={() => { exportCancelRef.current = true;
-                say("Export will stop after the current photo."); }}>Cancel remaining</button>
+                exportAbortRef.current?.abort();
+                say("Cancelling export, including the photo rendering now."); }}>Cancel export</button>
             : <button className="filter-btn" onClick={() => setExportQueue(null)}>Clear</button>}
         </div>
         <div className="export-queue-bar" role="progressbar" aria-valuenow={finished}
@@ -4053,7 +4065,7 @@ export default function Page() {
               }}
               onDoubleClick={() => { setActiveId(p.id); goModule("develop"); }}>
               <div className="thumb">
-                <EditedPreview photo={p} alt={p.name} fit="contain"
+                <EditedPreview photo={p} alt={p.name} fit="contain" maxDim={480}
                   srcOverride={!online && px(p).smartPreview ? px(p).smartPreview : undefined} />
                 <span className="card-badges">
                   {p.flag !== "none" && <span className={`pick-badge ${p.flag}`}><I d={icon.flag} size={11} />{p.flag === "pick" ? "Pick" : "Reject"}</span>}
@@ -4948,7 +4960,7 @@ export default function Page() {
               onDoubleClick={() => { setActiveId(ph.id); goModule("develop"); }}
               aria-label={`Photo ${ph.name}${selected.has(ph.id) ? ", selected" : ""}`}
               title={`${ph.name} — double-click to edit`}>
-              <EditedPreview photo={ph} fit="contain" maxDim={360}
+              <EditedPreview photo={ph} fit="contain" maxDim={240}
                 srcOverride={!online && px(ph).smartPreview ? px(ph).smartPreview : undefined} />
               {ph.flag === "pick" && <span className="film-flag pick" />}
               {ph.flag === "reject" && <span className="film-flag reject" />}
@@ -5299,6 +5311,8 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   const [maskOv, setMaskOv] = useState({ key: "", url: "" });
   const [activeComponentId, setActiveComponentId] = useState<string | null>(null);
   const [segBusy, setSegBusy] = useState("");
+  const segAbortRef = useRef<AbortController | null>(null);
+  const healOffsetRef = useRef<{ dx: number; dy: number } | null>(null);
   const [segChoices, setSegChoices] = useState<{ kind: MaskType; labels: SegLabelMask[] } | null>(null);
   useEffect(() => { setSegChoices(null); }, [photo.id]);
   const importRef = useRef<HTMLInputElement>(null);
@@ -5506,8 +5520,11 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
     if (segBusy) return;
     setSegChoices(null);
     setSegBusy(segmenterLoaded() ? "Finding regions…" : `First use downloads the model (about ${SEG_DOWNLOAD_MB} MB, then cached)…`);
+    const controller = new AbortController();
+    segAbortRef.current = controller;
     try {
-      const { labels, model } = await segmentPhoto(photo.src, (s) => setSegBusy(s));
+      const { labels, model } = await segmentPhoto(photo.src, (s) => setSegBusy(s),
+        { signal: controller.signal });
       const find = (label: string) => labels.find((l) => l.label === label);
       if (kind === "sky") {
         const sky = find("sky");
@@ -5530,9 +5547,10 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         : "No person detected. Pick which detected region is your subject:");
       setSegChoices({ kind, labels });
     } catch (err: any) {
+      if (err?.name === "AbortError") { say("Segmentation cancelled. Nothing was changed."); return; }
       say(`The segmentation model could not load (it needs a network connection the first time)${err?.message ? `: ${String(err.message).slice(0, 140)}` : ""}. Nothing was changed; the approximation masks below still work offline.`);
       setSegChoices({ kind, labels: [] });
-    } finally { setSegBusy(""); }
+    } finally { setSegBusy(""); segAbortRef.current = null; }
   };
 
   const patchComponent = (compId: string, patch: Partial<MaskComponent>) => {
@@ -5622,7 +5640,11 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
       return;
     }
     if (tool === "compare") { setComparePos(Math.round(pos.x)); return; }
-    if (tool === "focal") { setEdit({ focalX: Math.round(pos.x), focalY: Math.round(pos.y) }); return; }
+    if (tool === "focal") {
+      // Focal is stored in full-frame %, the tap is cropped-display %.
+      const f = toFullFrame(pos);
+      setEdit({ focalX: Math.round(f.x), focalY: Math.round(f.y) }); return;
+    }
     if (tool === "brush") {
       const f = toFullFrame(pos);
       const pt = { x: f.x, y: f.y, r: storedRadius(brushSize) };
@@ -5652,10 +5674,15 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           x: f.x, y: f.y, sx: src.x, sy: src.y,
           r: storedRadius(healSize), feather: 60,
         };
+        healOffsetRef.current = { dx: src.x - f.x, dy: src.y - f.y };
         setEdit({ heals: [...e.heals, spot] }); setActiveHealId(spot.id);
       } else if (activeHeal) {
+        // Dragging preserves the source's relative offset.
+        const off = healOffsetRef.current
+          || { dx: activeHeal.sx - activeHeal.x, dy: activeHeal.sy - activeHeal.y };
         setEdit({ heals: e.heals.map((h) => h.id === activeHeal.id
-          ? { ...h, x: f.x, y: f.y } : h) });
+          ? { ...h, x: f.x, y: f.y,
+              sx: round1(f.x + off.dx), sy: round1(f.y + off.dy) } : h) });
       }
     }
   };
@@ -5996,6 +6023,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
                   y: cl(p.ty + ev.clientY - p.y) }; });
               return;
             }
+            if (pointersRef.current.size > 1) return; // second finger: no painting
             if (ev.buttons && !movePan(ev)) onPreviewPointer(ev, false);
           }}
           onPointerUp={(ev) => {
@@ -6099,7 +6127,8 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
               ))}
             </div>
           )}
-          {tool === "focal" && <span className="focal-dot" style={{ left: `${e.focalX}%`, top: `${e.focalY}%` }} />}
+          {tool === "focal" && (() => { const d = markerPos({ x: e.focalX, y: e.focalY }); return (
+            <span className="focal-dot" style={{ left: `${d.x}%`, top: `${d.y}%` }} />); })()}
           {["heal", "redeye", "wb", "brush"].includes(tool) && (
             <span className="focal-dot kb-cursor" aria-hidden="true"
               style={{ left: `${kbCursor.x}%`, top: `${kbCursor.y}%` }} />)}
@@ -6467,7 +6496,9 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           <button className="aspect-btn" disabled={Boolean(segBusy)} onClick={() => runSegmentation("background")}><I d={icon.sparkle} size={13} /> Background</button>
           <button className="aspect-btn" disabled={Boolean(segBusy)} onClick={() => runSegmentation("people")}><I d={icon.sparkle} size={13} /> People</button>
         </div>
-        {segBusy && <p className="hint-text" role="status">{segBusy}</p>}
+        {segBusy && <p className="hint-text" role="status">{segBusy}{" "}
+          <button className="btn small" onClick={() => segAbortRef.current?.abort()}>Cancel</button>
+          <span> Cancelling works while queued or loading; a running detection finishes first.</span></p>}
         {!segBusy && !segmenterLoaded() && (
           <p className="hint-text">First use downloads the segmentation model (about {SEG_DOWNLOAD_MB} MB) and caches it in this browser.</p>)}
         {segChoices && segChoices.labels.length > 0 && (

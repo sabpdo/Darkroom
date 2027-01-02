@@ -2554,3 +2554,7 @@ input[type=range][data-label="Tint"]::-moz-range-track{
   .mini-btn{min-width:32px;min-height:32px}
   .filter-btn,.aspect-btn{min-height:36px}
 }
+
+/* Audit fix: 44px touch hit area on crop handles (visual stays 22px). */
+.crop-handle::after{content:"";position:absolute;inset:-11px;border-radius:50%}
+@media (max-width:640px){.crop-handle{width:26px;height:26px}}
