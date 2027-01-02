@@ -27,11 +27,12 @@ export const dynamic = "force-dynamic";
  *
  * Note: client-direct upload needs a read-write token for the private
  * store (BLOB_READ_WRITE_TOKEN); OIDC alone cannot mint a client
- * token, and a token for a different store than BLOB_STORE_ID would
- * split uploads from verify/serve. Both are rejected up front —
- * before any quota is reserved — with a configuration message, and
- * the client keeps the working copy only, saying so. It never
- * silently claims the original was retained. */
+ * token. That is rejected up front — before any quota is reserved —
+ * with a configuration message, and the client keeps the working
+ * copy only, saying so. It never silently claims the original was
+ * retained. (When a token is set it wins on every server path, so a
+ * BLOB_STORE_ID naming another store cannot split upload from
+ * verify/serve; it only disables OIDC thumbnail derivatives.) */
 
 const quotaFor = (isOwner: boolean) => {
   const raw = process.env.DARKROOM_USER_STORAGE_MAX_BYTES;
@@ -57,11 +58,9 @@ export async function POST(req: Request) {
     return NextResponse.json(
       { error: "Private photo storage is not connected yet." }, { status: 501 });
   if (isTokenRequest) {
-    const state = clientOriginalUploadState();
-    if (state !== "ok")
-      return NextResponse.json({ error: state === "mismatch"
-        ? "Original storage is misconfigured: the read-write token and the connected Blob store are different stores."
-        : "Originals over the server upload limit need a read-write token for the private Blob store; the OIDC connection alone cannot mint upload tokens." },
+    if (clientOriginalUploadState() !== "ok")
+      return NextResponse.json({ error:
+        "Originals over the server upload limit need a read-write token for the private Blob store; the OIDC connection alone cannot mint upload tokens." },
         { status: 501 });
   }
   const reserved: string[] = [];

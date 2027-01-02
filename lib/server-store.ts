@@ -25,9 +25,12 @@ export const portfolioDbUrl = () => (process.env.PORTFOLIO_DATABASE_URL || "").t
 // - Client-direct original uploads (handleUpload) can only mint a
 //   client token from BLOB_READ_WRITE_TOKEN; OIDC alone cannot.
 // - Thumbnail derivatives (putImage) need OIDC + BLOB_STORE_ID.
-// If both credentials are set they must name the SAME store, or
-// uploads would land in one store while verify/serve/delete read the
-// other. That split is detected below and fails closed for originals.
+// If both are set but name different stores, the token still wins
+// everywhere in this app (every server op passes it explicitly, and
+// client tokens mint from it), so uploads/verify/serve/delete stay
+// in one store; the OIDC store is then unused except that thumbnail
+// derivatives are disabled (they would write to the other store).
+// Production currently has exactly that split, detected below.
 const envTrim = (name: string) => (process.env[name] || "").trim();
 export const blobToken = () => envTrim("BLOB_READ_WRITE_TOKEN");
 export const blobStoreId = () =>
@@ -53,13 +56,11 @@ export const blobConfigured = () => blobAuthState() !== "none";
  *  set (its store wins), otherwise the SDK resolves OIDC+BLOB_STORE_ID. */
 export const privateBlobOptions = (): { token: string } | Record<string, never> =>
   blobToken() ? { token: blobToken() } : {};
-/** Client-direct original upload needs a token, and it must be the
- *  same store the OIDC connection names when both are present. */
-export const clientOriginalUploadState = (): "ok" | "no-token" | "mismatch" => {
-  const state = blobAuthState();
-  if (state === "token-only" || state === "token+oidc-same-store") return "ok";
-  return state === "token+oidc-mismatch" ? "mismatch" : "no-token";
-};
+/** Client-direct original upload needs a token. A token naming a
+ *  different store than BLOB_STORE_ID is still "ok": token wins on
+ *  every path here (see above), only OIDC thumbnails turn off. */
+export const clientOriginalUploadState = (): "ok" | "no-token" =>
+  blobToken() ? "ok" : "no-token";
 /** putImage derivatives run on OIDC; only safe when OIDC names the
  *  same store server ops use (no token, or a same-store token). */
 export const blobThumbnailsAvailable = () => {

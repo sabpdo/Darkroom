@@ -51,13 +51,13 @@ test("blob auth: token-only and same-store token+OIDC are ok", () => {
   });
 });
 
-test("blob auth: token for a different store than OIDC fails closed", () => {
+test("blob auth: token wins over a different OIDC store, thumbnails off", () => {
   withEnv({
     BLOB_READ_WRITE_TOKEN: "vercel_blob_rw_other999_secretsecret",
     BLOB_STORE_ID: "store_abc123",
   }, () => {
     assert.equal(blobAuthState(), "token+oidc-mismatch");
-    assert.equal(clientOriginalUploadState(), "mismatch");
+    assert.equal(clientOriginalUploadState(), "ok");
     assert.equal(blobThumbnailsAvailable(), false);
   });
 });
