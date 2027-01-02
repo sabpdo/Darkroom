@@ -14,6 +14,7 @@ import { CollectionCoverPanel, ColorWheel, EditedPreview, Histogram, PublishQueu
 import { computeDelta, deltaBytes, deltaIsEmpty, stripForWire } from "@/lib/library-delta";
 import { buildZip } from "@/lib/zip";
 import { RAW_ACCEPT, RAW_EXTENSIONS, isRawFilename } from "@/lib/raw-formats";
+import { safeOriginalFilename } from "@/lib/original-format";
 
 /* Darkroom: Sabrina's private photo workspace. Stages are Cull / Edit /
    Deliver (Map, Book, Slideshow and Print live inside Deliver / the more
@@ -240,7 +241,33 @@ function Walkthrough({ onClose, onTrySample }: { onClose: () => void; onTrySampl
 }
 
 type ThemePref = "dark" | "light" | "system";
-const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now());
+/* UUIDs lead retained-original pathnames and the server only accepts
+ * UUID-shaped names, so the fallback (no crypto.randomUUID, e.g.
+ * older Safari / non-secure contexts) must still mint a real v4 UUID
+ * from getRandomValues instead of a random string the server rejects. */
+const uid = (): string => {
+  if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID();
+  const b = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && crypto.getRandomValues) crypto.getRandomValues(b);
+  else for (let i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
+  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+  const hex = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+};
+/* Phones / low-memory devices: large-RAW import and native export use
+ * lighter decode settings (see lib/rawdecode.ts). Safari exposes no
+ * deviceMemory, so iPhone/iPad UA + touch + small screen count too.
+ * Large RAW on a real iPhone is still unverified — see README. */
+const constrainedDevice = (): boolean => {
+  try {
+    const nav: any = navigator;
+    const mem = Number(nav.deviceMemory || 0);
+    if (mem && mem <= 4) return true;
+    if (/iPhone|iPad|Android/i.test(String(nav.userAgent || ""))) return true;
+    return Number(nav.maxTouchPoints || 0) > 1
+      && Math.min(screen.width, screen.height) < 900;
+  } catch { return false; }
+};
 const edited = (raw: Edits) => { const e = normalizeEdits(raw);
   return e.exposure !== 0 || e.contrast !== 0 || e.saturation !== 0 || e.zoom !== 1 || e.aspect !== "original" || e.focalX !== 50 || e.focalY !== 50 || hasAdvancedEdits(e); };
 type Module = "library" | "develop" | "map" | "book" | "slideshow" | "print";
@@ -2189,27 +2216,60 @@ export default function Page() {
         lastOriginalError = "over the 150 MB retained-original limit";
         return null;
       }
+      const prefix = !user || user.legacy
+        ? "lightroom/originals" : `lightroom/users/${user.id}/originals`;
+      // safeOriginalFilename collapses ".." runs etc. so camera names
+      // like "IMG..CR2" are retained instead of server-rejected.
+      const pathname = `${prefix}/${uid()}-${safeOriginalFilename(file.name)}`;
+      const release = async () => {
+        // Free the quota reservation now, not at the 24h sweep.
+        try {
+          await fetch("/api/upload-original", { method: "DELETE",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ pathname }) });
+        } catch { /* sweep is the backstop */ }
+      };
       try {
         const { upload } = await import("@vercel/blob/client");
-        const prefix = !user || user.legacy
-          ? "lightroom/originals" : `lightroom/users/${user.id}/originals`;
-        const safe = file.name.replace(/[^a-zA-Z0-9._-]+/g, "-").slice(-80) || "original";
-        const blob = await upload(`${prefix}/${uid()}-${safe}`, file, {
+        const blob = await upload(pathname, file, {
           access: "private",
           handleUploadUrl: "/api/upload-original",
           clientPayload: JSON.stringify({ size: file.size }),
-          multipart: file.size > 20_000_000,
+          // Multipart (chunked) above 8 MB: bounded per-chunk memory
+          // and resumable parts on phones instead of one huge PUT.
+          multipart: file.size > 8_000_000,
         });
         /* The bytes bypassed our server, so retention only counts
          * once the server has range-read the head bytes, matched
          * magic bytes to the extension, and recorded the size. */
-        const verify = await fetch("/api/upload-original/verify", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ pathname: blob.pathname, size: file.size }),
-        });
-        if (!verify.ok) { lastOriginalError = "server verification failed"; return null; }
-        return blob.pathname;
-      } catch { lastOriginalError = "upload failed (storage or quota)"; return null; }
+        const verifyOnce = async () => {
+          const r = await fetch("/api/upload-original/verify", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ pathname, size: file.size }),
+          });
+          return r.ok;
+        };
+        if (!(await verifyOnce())) {
+          lastOriginalError = "server verification failed";
+          await release();
+          return null;
+        }
+        return pathname;
+      } catch {
+        // The upload may have landed (and the completion callback may
+        // already have verified+claimed it) despite the client error:
+        // one verify retry before releasing anything.
+        try {
+          const r = await fetch("/api/upload-original/verify", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ pathname, size: file.size }),
+          });
+          if (r.ok) return pathname;
+        } catch { /* fall through to release */ }
+        lastOriginalError = "upload failed (storage or quota)";
+        await release();
+        return null;
+      }
     };
     const deleteUploaded = async (pathname?: string) => {
       if (!pathname) return;
@@ -2263,8 +2323,16 @@ export default function Page() {
         if (cancelled()) return;
         const rel = (file as any).webkitRelativePath as string | undefined;
         const folder = folderName || (rel ? rel.split("/").slice(0, -1).join("/") : undefined);
-        const fileBuffer = await file.arrayBuffer().catch(() => null);
-        const contentHash = fileBuffer ? await sha256Of(fileBuffer) : undefined;
+        const constrained = constrainedDevice();
+        // Whole-file buffer only when something needs it: RAW
+        // decode/EXIF, or the dedupe hash. On a phone, hashing a
+        // >30 MB file (buffer + digest copy) is skipped — dedupe is
+        // best-effort there, memory is not.
+        const skipHash = constrained && file.size > 30_000_000;
+        const fileBuffer = (isRaw(file.name) || !skipHash)
+          ? await file.arrayBuffer().catch(() => null) : null;
+        const contentHash = fileBuffer && !skipHash
+          ? await sha256Of(fileBuffer) : undefined;
         if (contentHash && (knownHashes.has(contentHash) || batchHashes.has(contentHash))) {
           duplicatesSkipped++;
           return;
@@ -2290,12 +2358,21 @@ export default function Page() {
           // RAW is retained client-direct in private storage when
           // possible (see uploadOriginal); when that fails the photo
           // says so explicitly instead of pretending.
+          // Retain the original BEFORE decoding: quota headroom goes
+          // to the irreplaceable file, and a phone tab that dies
+          // during LibRaw decode has still kept the RAW safely.
+          let keptOriginal: string | null = null;
+          let keptError = "";
+          if (mode === "cloud" && !cancelled()) {
+            keptOriginal = await uploadOriginal(file);
+            keptError = lastOriginalError;
+          }
           let decoded: any = null;
           const rawMod: any = await import("@/lib/rawdecode").catch(() => null);
           if (buffer && rawMod && !cancelled()) {
             try {
               setBusy(`Decoding ${file.name} with LibRaw…`);
-              decoded = await rawMod.decodeRawToJpeg(buffer);
+              decoded = await rawMod.decodeRawToJpeg(buffer, { constrained });
             } catch { decoded = null; }
           }
           if (decoded) {
@@ -2341,10 +2418,8 @@ export default function Page() {
                     note: `No embedded JPEG preview found and LibRaw could not decode this ${format}, so this is a placeholder frame, not image data.` };
             }
           }
-          // Retain the original FIRST so quota headroom goes to the
-          // irreplaceable file, not the regenerable working copy.
-          if (mode === "cloud" && !cancelled()) {
-            const kept = await uploadOriginal(file);
+          if (mode === "cloud") {
+            const kept = keptOriginal;
             if (kept) {
               originalPathname = kept; originalsKept++;
               rawInfo = { ...rawInfo, originalRetained: true, originalPathname: kept,
@@ -2355,7 +2430,7 @@ export default function Page() {
               originalsFailed++;
               rawInfo = { ...rawInfo, originalRetained: false,
                 warnings: [...(rawInfo.warnings || []),
-                  `Original RAW file could not be retained (${lastOriginalError || "storage unavailable"}); keep your own backup.`],
+                  `Original RAW file could not be retained (${keptError || "storage unavailable"}); keep your own backup.`],
                 note: `${rawInfo.note} The original ${format} file is not stored.` };
             }
           }
@@ -2569,9 +2644,15 @@ export default function Page() {
         if (!res.ok) throw new Error("fetch");
         const buffer = await res.arrayBuffer();
         const rawMod: any = await import("@/lib/rawdecode");
+        const constrained = constrainedDevice();
         const decoded = await rawMod.decodeRawNative(buffer, {
-          longEdge: st.longEdge > 0 ? st.longEdge : 0,
+          longEdge: st.longEdge > 0 ? st.longEdge : 0, constrained,
         });
+        if (constrained)
+          extraWarnings.push(
+            "On this device the retained RAW was re-decoded at half size " +
+            "(4000px cap) to avoid running out of memory; export on a " +
+            "computer for full native resolution.");
         source = { ...photo, src: decoded.dataUrl };
         maxDim = Math.max(decoded.width, decoded.height);
         nativeOriginal = true;

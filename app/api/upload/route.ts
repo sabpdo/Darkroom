@@ -6,8 +6,9 @@ import {
   releaseUploadReservation, reserveUpload,
 } from "@/lib/accounts";
 import {
-  blobConfigured, canAccessPhotoPath, imageWithinLimits, isSvgBytes,
-  logServerError, mapBounded, readJsonBody, sniffImage, thumbnailPath,
+  blobConfigured, blobThumbnailsAvailable, canAccessPhotoPath,
+  imageWithinLimits, isSvgBytes, logServerError, mapBounded,
+  privateBlobOptions, readJsonBody, sniffImage, thumbnailPath,
   THUMBNAIL_WIDTHS,
 } from "@/lib/server-store";
 export const dynamic = "force-dynamic";
@@ -22,8 +23,7 @@ export const dynamic = "force-dynamic";
  * and extension come from the sniffed format. Thumbnail derivatives are
  * generated when OIDC blob auth is available (best effort). */
 const MAX_UPLOAD_BYTES = 4_400_000;
-const privateToken = () =>
-  process.env.BLOB_READ_WRITE_TOKEN ? { token: process.env.BLOB_READ_WRITE_TOKEN } : {};
+const privateToken = privateBlobOptions;
 const maxPixels = () => {
   const value = Number(process.env.DARKROOM_MAX_IMAGE_PIXELS || 0);
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
@@ -74,7 +74,8 @@ export async function POST(req: Request) {
 
   const quota = storageQuota(user.isOwner);
   const base = file.name.replace(/\.[^.]*$/, "")
-    .replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(-60) || "photo";
+    .replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/\.{2,}/g, ".")
+    .replace(/^[.-]+|[.-]+$/g, "").slice(-60) || "photo";
   const prefix = user.id === LEGACY_USER_ID ? "lightroom" : `lightroom/users/${user.id}`;
   const pathname = `${prefix}/${crypto.randomUUID()}-${base}.${sniffed.extension}`;
   // Reserve quota/tracking atomically before bytes move; fail closed if
@@ -99,7 +100,7 @@ export async function POST(req: Request) {
     // Thumbnail derivatives via Vercel image optimisation (OIDC only;
     // a static token cannot call it). Failure never fails the upload —
     // the photo proxy falls back to the original.
-    if (process.env.BLOB_STORE_ID && !process.env.BLOB_READ_WRITE_TOKEN &&
+    if (blobThumbnailsAvailable() &&
         ["image/jpeg", "image/png", "image/webp", "image/avif"].includes(sniffed.contentType)) {
       await mapBounded(THUMBNAIL_WIDTHS, 2, async (width) => {
         if (sniffed.width <= width) return;

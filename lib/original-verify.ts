@@ -3,7 +3,7 @@ import { deletePrivateBlobs, getUploadReservation, recordUpload, releaseUploadRe
 import {
   originalBytesMatchExtension, originalExtension,
 } from "./original-format";
-import { logServerError } from "./server-store";
+import { logServerError, privateBlobOptions } from "./server-store";
 
 /* Post-upload verification for client-direct retained originals.
  * The bytes bypass this server on the way up, so before an original
@@ -15,8 +15,7 @@ import { logServerError } from "./server-store";
 export const MAX_ORIGINAL_BYTES = 150_000_000;
 const HEAD_BYTES = 65_536;
 
-const privateToken = () =>
-  process.env.BLOB_READ_WRITE_TOKEN ? { token: process.env.BLOB_READ_WRITE_TOKEN } : {};
+const privateToken = privateBlobOptions;
 
 async function readHead(pathname: string): Promise<{
   head: Uint8Array; size: number;
@@ -88,6 +87,8 @@ export async function verifyRetainedOriginal(
     if (!reservation.claimedAt) await deletePrivateBlobs([pathname]).catch(() => {});
     return { ok: false, reason: badSize ? "size" : "format" };
   }
-  await recordUpload(userId, pathname, found.size);
+  // Claimed at verify time: the 24h unclaimed sweep must never
+  // delete a verified original awaiting its library save.
+  await recordUpload(userId, pathname, found.size, { claimed: true });
   return { ok: true, size: found.size };
 }

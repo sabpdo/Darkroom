@@ -49,6 +49,23 @@ export const ORIGINAL_EXTENSIONS = new Set([
 export const originalExtension = (pathname: string): string =>
   (pathname.split(".").pop() || "").toLowerCase();
 
+/** Safe retained-original filename: camera names like "IMG..CR2" or
+ *  "..photo.cr2" must not produce a ".." pathname the server rejects
+ *  (or anything path-like). Collapses dot runs, strips leading
+ *  dots/dashes, keeps the final extension, caps length. */
+export function safeOriginalFilename(name: string): string {
+  const cleaned = String(name || "")
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, ".")
+    .replace(/^[.-]+/, "")
+    .replace(/-+$/, "");
+  const ext = originalExtension(cleaned);
+  const stem = (ext && cleaned.length > ext.length + 1
+    ? cleaned.slice(0, -(ext.length + 1)) : cleaned)
+    .replace(/^[.-]+|[.-]+$/g, "").slice(-72) || "original";
+  return ext && ORIGINAL_EXTENSIONS.has(ext) ? `${stem}.${ext}` : stem;
+}
+
 /**
  * True when the head bytes match the container the extension claims.
  * `head` should be at least the first 64 bytes (more is fine).

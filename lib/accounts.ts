@@ -5,7 +5,7 @@ import { EXIF_DENY_KEY, normalizeLibrary, type Library } from "./types";
 import { applyDelta, type LibraryDelta } from "./library-delta";
 import {
   blobConfigured, canAccessPhotoPath, dbUrl, isProduction, logServerError,
-  mapBounded, sha256Hex, sql,
+  mapBounded, privateBlobOptions, sha256Hex, sql,
 } from "./server-store";
 
 /* Darkroom accounts.
@@ -997,24 +997,32 @@ export async function migrateLegacyLibrary(ownerId: string): Promise<boolean> {
 }
 
 /* ---------- blob tracking, deletion, orphan cleanup ---------- */
-const privateBlobToken = () =>
-  process.env.BLOB_READ_WRITE_TOKEN ? { token: process.env.BLOB_READ_WRITE_TOKEN } : {};
+const privateBlobToken = privateBlobOptions;
+/** Record a landed upload. `claimed` marks it retained immediately:
+ *  a server-verified original must never be swept by the 24h
+ *  unclaimed-upload cleanup just because the library save that
+ *  references it is delayed, fails, or happens in another tab.
+ *  Removal still deletes it via the library-save/delete paths. */
 export async function recordUpload(
   userId: string, pathname: string, sizeBytes: number,
+  options: { claimed?: boolean } = {},
 ): Promise<void> {
+  const claimedAt = options.claimed ? Date.now() : null;
   try {
     if (useLocal()) {
       if (!localStorePath()) return;
       const store = readLocal();
       const prev = store.uploads[pathname];
       store.uploads[pathname] = { userId, sizeBytes,
-        createdAt: prev?.createdAt ?? Date.now(), claimedAt: prev?.claimedAt ?? null };
+        createdAt: prev?.createdAt ?? Date.now(),
+        claimedAt: prev?.claimedAt ?? claimedAt };
       writeLocal(store); return;
     }
     const s = await db();
-    await s`INSERT INTO darkroom_uploads(pathname,user_id,size_bytes,created_at)
-            VALUES(${pathname},${userId},${sizeBytes},${Date.now()})
-            ON CONFLICT (pathname) DO UPDATE SET size_bytes=EXCLUDED.size_bytes
+    await s`INSERT INTO darkroom_uploads(pathname,user_id,size_bytes,created_at,claimed_at)
+            VALUES(${pathname},${userId},${sizeBytes},${Date.now()},${claimedAt})
+            ON CONFLICT (pathname) DO UPDATE SET size_bytes=EXCLUDED.size_bytes,
+              claimed_at=coalesce(darkroom_uploads.claimed_at, EXCLUDED.claimed_at)
               WHERE darkroom_uploads.user_id=EXCLUDED.user_id`;
   } catch (error) { logServerError("record-upload", error); throw error; }
 }

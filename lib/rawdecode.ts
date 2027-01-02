@@ -245,7 +245,8 @@ export function previewRawInfo(
  * the embedded preview.
  */
 export async function decodeRawToJpeg(
-  buffer: ArrayBuffer, options: { signal?: AbortSignal } = {},
+  buffer: ArrayBuffer,
+  options: { signal?: AbortSignal; constrained?: boolean } = {},
 ): Promise<RawDecodeResult> {
   if (buffer.byteLength > MAX_RAW_BYTES)
     throw new Error("RAW file is too large to decode in the browser.");
@@ -255,19 +256,27 @@ export async function decodeRawToJpeg(
     const LibRaw = mod.default || mod;
     // Metadata-only probe to learn the sensor size, then ONE decode at
     // the chosen size (the old flow decoded half-size pixels, threw
-    // them away, and decoded again for smaller sensors).
-    const probe = await decodeOnce(LibRaw, buffer, true, true);
+    // them away, and decoded again for smaller sensors). Constrained
+    // devices (phones) skip the probe entirely — it copies the whole
+    // RAW buffer again — and always decode half-size to a smaller
+    // working copy; the retained original is unaffected.
+    const constrained = Boolean(options.constrained);
+    const probe = constrained ? null : await decodeOnce(LibRaw, buffer, true, true);
     if (options.signal?.aborted) throw abortError();
-    const orientation = rawFlipToExifOrientation(probe.meta?.flip);
-    const sensor = probe.meta?.width
-      ? orientedDimensions(probe.meta.width, probe.meta.height, orientation)
+    const probeOrientation = rawFlipToExifOrientation(probe?.meta?.flip);
+    const sensor = probe?.meta?.width
+      ? orientedDimensions(probe.meta.width, probe.meta.height, probeOrientation)
       : null;
-    const halfSize = sensor
+    const halfSize = constrained || (sensor
       ? Math.max(sensor.width, sensor.height) > WORKING_LONG_EDGE * 2 + 200
-      : true;
+      : true);
     const { meta, img } = await decodeOnce(LibRaw, buffer, halfSize);
-    const fullWidth = sensor?.width || img.width * (halfSize ? 2 : 1);
-    const fullHeight = sensor?.height || img.height * (halfSize ? 2 : 1);
+    const orientation = probe ? probeOrientation
+      : rawFlipToExifOrientation(meta?.flip);
+    const metaSensor = meta?.width
+      ? orientedDimensions(meta.width, meta.height, orientation) : null;
+    const fullWidth = sensor?.width || metaSensor?.width || img.width * (halfSize ? 2 : 1);
+    const fullHeight = sensor?.height || metaSensor?.height || img.height * (halfSize ? 2 : 1);
 
     const { width: w, height: h } = img as { width: number; height: number };
     const rawData = img.data as Uint8Array | Uint16Array;
@@ -277,7 +286,8 @@ export async function decodeRawToJpeg(
     // Normalise to 16-bit samples whatever the wrapper returned.
     const data16 = rawData instanceof Uint16Array ? rawData
       : Uint16Array.from(rawData, (v) => v * 257);
-    const canvas = await workingCopyCanvas(data16, w, h, channels);
+    const canvas = await workingCopyCanvas(data16, w, h, channels,
+      constrained ? 2000 : WORKING_LONG_EDGE);
 
     const warnings: string[] = [];
     let cacheKey: string | undefined;
@@ -330,7 +340,7 @@ export async function decodeRawToJpeg(
  */
 export async function decodeRawNative(
   buffer: ArrayBuffer,
-  options: { longEdge?: number; signal?: AbortSignal } = {},
+  options: { longEdge?: number; signal?: AbortSignal; constrained?: boolean } = {},
 ): Promise<{ dataUrl: string; width: number; height: number;
   fullWidth: number; fullHeight: number }> {
   if (buffer.byteLength > MAX_RAW_BYTES)
@@ -339,7 +349,9 @@ export async function decodeRawNative(
     if (options.signal?.aborted) throw abortError();
     const mod: any = await import("libraw-wasm");
     const LibRaw = mod.default || mod;
-    const { meta, img } = await decodeOnce(LibRaw, buffer, false);
+    // Constrained devices decode half-size: a full 16-bit sensor
+    // buffer plus canvas can OOM a phone tab (unverified on iPhone).
+    const { meta, img } = await decodeOnce(LibRaw, buffer, Boolean(options.constrained));
     const { width: w, height: h } = img as { width: number; height: number };
     const rawData = img.data as Uint8Array | Uint16Array;
     const channels = Math.round(rawData.length / (w * h));
@@ -351,8 +363,9 @@ export async function decodeRawNative(
     const sensor = meta?.width
       ? orientedDimensions(meta.width, meta.height, orientation)
       : { width: w, height: h };
-    const cap = options.longEdge && options.longEdge > 0
-      ? Math.min(options.longEdge, 8000) : 8000;
+    const cap = Math.min(
+      options.longEdge && options.longEdge > 0 ? options.longEdge : 8000,
+      options.constrained ? 4000 : 8000);
     const canvas = await workingCopyCanvas(data16, w, h, channels, cap);
     return {
       dataUrl: canvas.toDataURL("image/jpeg", 0.98),

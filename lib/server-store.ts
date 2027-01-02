@@ -18,9 +18,54 @@ export const dbUrl = () => (process.env.DATABASE_URL || process.env.POSTGRES_URL
 export const portfolioDbUrl = () => (process.env.PORTFOLIO_DATABASE_URL || "").trim();
 // Vercel Blob connections now default to OIDC: connecting a store sets
 // BLOB_STORE_ID (plus a runtime VERCEL_OIDC_TOKEN) instead of a static
-// BLOB_READ_WRITE_TOKEN. Either credential shape counts as connected.
-export const blobConfigured = () =>
-  Boolean(process.env.BLOB_READ_WRITE_TOKEN || process.env.BLOB_STORE_ID);
+// BLOB_READ_WRITE_TOKEN. Either credential shape counts as connected
+// for server-side put/get/del, but they are NOT interchangeable:
+// - Server ops in this app pass the static token explicitly when one
+//   is set, so the token's store wins for those calls.
+// - Client-direct original uploads (handleUpload) can only mint a
+//   client token from BLOB_READ_WRITE_TOKEN; OIDC alone cannot.
+// - Thumbnail derivatives (putImage) need OIDC + BLOB_STORE_ID.
+// If both credentials are set they must name the SAME store, or
+// uploads would land in one store while verify/serve/delete read the
+// other. That split is detected below and fails closed for originals.
+const envTrim = (name: string) => (process.env[name] || "").trim();
+export const blobToken = () => envTrim("BLOB_READ_WRITE_TOKEN");
+export const blobStoreId = () =>
+  envTrim("BLOB_STORE_ID").replace(/^store_/, "");
+/** Store id embedded in a read-write token (vercel_blob_rw_<id>_…),
+ *  mirroring the SDK's own parsing; "" when unparseable. */
+export const blobTokenStoreId = (token = blobToken()) =>
+  (token.split("_")[3] || "").replace(/^store_/, "");
+export type BlobAuthState =
+  | "none" | "oidc-only" | "token-only" | "token+oidc-same-store"
+  | "token+oidc-mismatch";
+export function blobAuthState(): BlobAuthState {
+  const token = blobToken(), storeId = blobStoreId();
+  if (!token && !storeId) return "none";
+  if (!token) return "oidc-only";
+  if (!storeId) return "token-only";
+  const tokenStore = blobTokenStoreId(token);
+  return tokenStore && tokenStore === storeId
+    ? "token+oidc-same-store" : "token+oidc-mismatch";
+}
+export const blobConfigured = () => blobAuthState() !== "none";
+/** Options for server-side private-blob calls: explicit token when
+ *  set (its store wins), otherwise the SDK resolves OIDC+BLOB_STORE_ID. */
+export const privateBlobOptions = (): { token: string } | Record<string, never> =>
+  blobToken() ? { token: blobToken() } : {};
+/** Client-direct original upload needs a token, and it must be the
+ *  same store the OIDC connection names when both are present. */
+export const clientOriginalUploadState = (): "ok" | "no-token" | "mismatch" => {
+  const state = blobAuthState();
+  if (state === "token-only" || state === "token+oidc-same-store") return "ok";
+  return state === "token+oidc-mismatch" ? "mismatch" : "no-token";
+};
+/** putImage derivatives run on OIDC; only safe when OIDC names the
+ *  same store server ops use (no token, or a same-store token). */
+export const blobThumbnailsAvailable = () => {
+  const state = blobAuthState();
+  return state === "oidc-only" || state === "token+oidc-same-store";
+};
 export const cloudConfigured = () => Boolean(dbUrl() && blobConfigured());
 export const isProduction = () => process.env.NODE_ENV === "production";
 
@@ -189,6 +234,16 @@ export const thumbnailPath = (path: string, width: number): string =>
 
 export function makeEtag(seed: string): string {
   return `"${sha256Hex(seed).slice(0, 32)}"`;
+}
+/** ETag for a stored blob: bound to the blob's own etag/size/upload
+ *  time, not just its pathname, so a replaced blob at the same path
+ *  never validates a stale cached copy with a 304. */
+export function makeBlobEtag(
+  path: string, blob: { etag?: string; size?: number | null; uploadedAt?: Date | string },
+): string {
+  const uploaded = blob.uploadedAt instanceof Date
+    ? blob.uploadedAt.toISOString() : String(blob.uploadedAt || "");
+  return makeEtag(`${path}\n${blob.etag || ""}\n${blob.size ?? ""}\n${uploaded}`);
 }
 export function ifNoneMatchMatches(header: string | null, etag: string): boolean {
   if (!header) return false;
