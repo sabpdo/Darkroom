@@ -13,6 +13,7 @@ import { SEG_DOWNLOAD_MB, segmentPhoto, segmenterLoaded, type SegLabelMask } fro
 import { CollectionCoverPanel, ColorWheel, EditedPreview, Histogram, PublishQueuePanel, Range, Section, SectionGroup, ToneCurve, type Section as PortfolioSection } from "./panels";
 import { computeDelta, deltaBytes, deltaIsEmpty, stripForWire } from "@/lib/library-delta";
 import { buildZip } from "@/lib/zip";
+import { RAW_ACCEPT, RAW_EXTENSIONS, isRawFilename } from "@/lib/raw-formats";
 
 /* Darkroom: Sabrina's private photo workspace. Stages are Cull / Edit /
    Deliver (Map, Book, Slideshow and Print live inside Deliver / the more
@@ -367,8 +368,7 @@ const resetStepLabel = (prev: any, next: any): string | null => {
 };
 /* Explicit name for the next recorded step (preset, snapshot, sync...). */
 let nextHistoryLabel: string | null = null;
-const RAW_EXT = [".dng", ".cr3", ".cr2", ".nef", ".arw", ".raf", ".orf", ".rw2"];
-const isRaw = (name: string) => RAW_EXT.some((x) => name.toLowerCase().endsWith(x));
+const isRaw = isRawFilename;
 const px = (p: Photo): any => p as any; // defensive access to newer fields
 const keywordsOf = (p: Photo): string[] => Array.isArray(px(p).keywords) ? px(p).keywords : [];
 const LABELS = [["red", "#C0392B"], ["yellow", "#D4AC0D"], ["green", "#229954"], ["blue", "#2471A3"], ["purple", "#7D3C98"]] as const;
@@ -399,10 +399,13 @@ const gpsOf = (p: Photo): { lat: number; lon: number } | null => {
   return Number.isFinite(lat) && Number.isFinite(lon)
     && Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? { lat, lon } : null;
 };
-const downloadBlob = (blob: Blob, name: string) => {
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob); a.download = name; a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+const downloadBlob = (blob: Blob, name: string): boolean => {
+  try {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    return true;
+  } catch { return false; }
 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -425,12 +428,33 @@ async function auditCall(names: string[], ...args: any[]): Promise<any> {
 }
 
 /* ---------------- on-device storage (IndexedDB) ---------------- */
+let idbPromise: Promise<IDBDatabase> | null = null;
 function idb(): Promise<IDBDatabase> {
-  return new Promise((res, rej) => {
-    const r = indexedDB.open("sabrina-lightroom", 1);
-    r.onupgradeneeded = () => r.result.createObjectStore("kv");
-    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
-  });
+  if (!idbPromise) {
+    idbPromise = new Promise<IDBDatabase>((res, rej) => {
+      const r = indexedDB.open("sabrina-lightroom", 1);
+      r.onupgradeneeded = () => r.result.createObjectStore("kv");
+      r.onblocked = () => rej(new Error("IndexedDB blocked by another tab."));
+      r.onsuccess = () => {
+        const db = r.result;
+        db.onversionchange = () => { db.close(); idbPromise = null; };
+        db.onclose = () => { idbPromise = null; };
+        res(db);
+      };
+      r.onerror = () => { idbPromise = null; rej(r.error); };
+    }).catch((e) => { idbPromise = null; throw e; });
+  }
+  return idbPromise as Promise<IDBDatabase>;
+}
+async function idbDelete(key: string): Promise<void> {
+  try {
+    const db = await idb();
+    await new Promise<void>((res) => {
+      const tx = db.transaction("kv", "readwrite");
+      tx.objectStore("kv").delete(key);
+      tx.oncomplete = () => res(); tx.onerror = () => res(); tx.onabort = () => res();
+    });
+  } catch { /* best effort */ }
 }
 /* On-device library is keyed per account so two accounts on the same
    browser never see each other's photos. The legacy session keeps the
@@ -473,11 +497,17 @@ async function idbGetMeta(key: string): Promise<LocalMeta | null> {
     });
   } catch { return null; }
 }
-async function idbPutMeta(key: string, meta: LocalMeta) {
+async function idbPutMeta(key: string, meta: LocalMeta): Promise<boolean> {
   try {
     const db = await idb();
-    db.transaction("kv", "readwrite").objectStore("kv").put(meta, `${key}:meta`);
-  } catch { /* best effort */ }
+    return await new Promise((res) => {
+      const tx = db.transaction("kv", "readwrite");
+      tx.objectStore("kv").put(meta, `${key}:meta`);
+      tx.oncomplete = () => res(true);
+      tx.onerror = () => res(false);
+      tx.onabort = () => res(false);
+    });
+  } catch { return false; }
 }
 
 /* Working-copy upload preparation. The server route caps near 4.4 MB:
@@ -493,18 +523,30 @@ async function shrinkForUpload(file: File):
   const url = URL.createObjectURL(file);
   try {
     const img = await loadImage(url);
+    // Transparency must survive: alpha images re-encode as PNG, never
+    // JPEG-on-black. JPEG-bound opaque images flatten on white.
+    const probe = document.createElement("canvas");
+    probe.width = Math.min(128, img.naturalWidth); probe.height = Math.min(128, img.naturalHeight);
+    const pctx = probe.getContext("2d", { willReadFrequently: true })!;
+    pctx.drawImage(img, 0, 0, probe.width, probe.height);
+    const pxData = pctx.getImageData(0, 0, probe.width, probe.height).data;
+    let hasAlpha = false;
+    for (let i = 3; i < pxData.length; i += 4) if (pxData[i] < 250) { hasAlpha = true; break; }
+    const mime = hasAlpha ? "image/png" : "image/jpeg";
     const encode = async (scale: number, quality: number) => {
       const c = document.createElement("canvas");
       c.width = Math.max(1, Math.round(img.naturalWidth * scale));
       c.height = Math.max(1, Math.round(img.naturalHeight * scale));
-      c.getContext("2d")!.drawImage(img, 0, 0, c.width, c.height);
-      return new Promise<Blob | null>((res) => c.toBlob(res, "image/jpeg", quality));
+      const ctx = c.getContext("2d")!;
+      if (!hasAlpha) { ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height); }
+      ctx.drawImage(img, 0, 0, c.width, c.height);
+      return new Promise<Blob | null>((res) => c.toBlob(res, mime, quality));
     };
-    const name = file.name.replace(/\.\w+$/, "") + ".jpg";
+    const name = file.name.replace(/\.\w+$/, "") + (hasAlpha ? ".png" : ".jpg");
     for (const quality of [0.92, 0.85, 0.78]) {
       const blob = await encode(1, quality);
       if (blob && blob.size <= 4_350_000)
-        return { file: new File([blob], name, { type: "image/jpeg" }),
+        return { file: new File([blob], name, { type: mime }),
           downscaled: false, reencoded: true };
     }
     for (const longEdge of [4000, 3000, 2400]) {
@@ -512,11 +554,11 @@ async function shrinkForUpload(file: File):
       if (scale >= 1) continue;
       const blob = await encode(scale, 0.88);
       if (blob && blob.size <= 4_350_000)
-        return { file: new File([blob], name, { type: "image/jpeg" }),
+        return { file: new File([blob], name, { type: mime }),
           downscaled: true, reencoded: true };
     }
     const blob = await encode(0.5, 0.85);
-    if (blob) return { file: new File([blob], name, { type: "image/jpeg" }),
+    if (blob) return { file: new File([blob], name, { type: mime }),
       downscaled: true, reencoded: true };
     return { file, downscaled: false, reencoded: false };
   } finally { URL.revokeObjectURL(url); }
@@ -625,7 +667,17 @@ function parseTiff(t: Uint8Array): any {
 
 /* -------- tiny PDF writer (JPEG pages) for Book / Print export -------- */
 type PdfItem = { dataUrl: string; x: number; y: number; w: number; h: number; caption?: string };
+const pdfCaptionEscape = (text: string) => [...text.slice(0, 90)].map((ch) => {
+  const code = ch.codePointAt(0) || 63;
+  if (ch === "\\" || ch === "(" || ch === ")") return `\\${ch}`;
+  if (code >= 0x20 && code <= 0x7e) return ch;
+  if (code >= 0xa0 && code <= 0xff) return `\\${code.toString(8).padStart(3, "0")}`;
+  return "?";
+}).join("");
 async function buildPdf(pages: { w: number; h: number; items: PdfItem[] }[]): Promise<Blob> {
+  if (!pages.length || pages.every((pg) => !pg.items.length))
+    throw new Error("Add at least one photo to build a PDF.");
+  if (pages.length > 500) throw new Error("Too many pages for one PDF (max 500). Split the book.");
   const enc = new TextEncoder();
   const chunks: Uint8Array[] = []; let length = 0;
   const push = (b: Uint8Array | string) => { const u = typeof b === "string" ? enc.encode(b) : b; chunks.push(u); length += u.length; };
@@ -635,23 +687,38 @@ async function buildPdf(pages: { w: number; h: number; items: PdfItem[] }[]): Pr
   const catalogId = 1, pagesId = 2;
   objects.push([], []); // placeholders
   const pageIds: number[] = [];
+  const imageByDataUrl = new Map<string, number>();
+  let pdfBytes = 0;
   for (const page of pages) {
     const xrefs: string[] = []; let content = "";
     for (const item of page.items) {
+      if (!item.dataUrl.startsWith("data:image/jpeg;base64,"))
+        throw new Error("PDF export needs JPEG renders.");
       const img = await loadImage(item.dataUrl);
-      const b64 = item.dataUrl.split(",")[1] || "";
-      const bin = atob(b64); const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      const imgId = addObj([
-        `<< /Type /XObject /Subtype /Image /Width ${img.naturalWidth} /Height ${img.naturalHeight} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${bytes.length} >>\nstream\n`,
-        bytes, "\nendstream",
-      ]);
+      if (!img.naturalWidth || !img.naturalHeight)
+        throw new Error("One PDF photo has no readable dimensions.");
+      let imgId = imageByDataUrl.get(item.dataUrl);
+      if (imgId === undefined) {
+        const b64 = item.dataUrl.split(",")[1] || "";
+        const bin = atob(b64); const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8)
+          throw new Error("PDF export needs JPEG renders.");
+        pdfBytes += bytes.length;
+        if (pdfBytes > 200_000_000)
+          throw new Error("That PDF would be too large. Use fewer or smaller photos.");
+        imgId = addObj([
+          `<< /Type /XObject /Subtype /Image /Width ${img.naturalWidth} /Height ${img.naturalHeight} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${bytes.length} >>\nstream\n`,
+          bytes, "\nendstream",
+        ]);
+        imageByDataUrl.set(item.dataUrl, imgId);
+      }
       const name = `Im${imgId}`;
       xrefs.push(`/${name} ${imgId} 0 R`);
       const y = page.h - item.y - item.h;
       content += `q ${item.w.toFixed(1)} 0 0 ${item.h.toFixed(1)} ${item.x.toFixed(1)} ${y.toFixed(1)} cm /${name} Do Q\n`;
       if (item.caption) {
-        const safe = item.caption.replace(/[\\()]/g, " ").slice(0, 90);
+        const safe = pdfCaptionEscape(item.caption);
         content += `BT /F1 10 Tf 0.25 0.22 0.19 rg ${item.x.toFixed(1)} ${(y - 14).toFixed(1)} Td (${safe}) Tj ET\n`;
       }
     }
@@ -777,6 +844,9 @@ export default function Page() {
   const importCancel = useRef(false);
   const importGenRef = useRef(0);
   const importChainRef = useRef<Promise<void>>(Promise.resolve());
+  const importQueuedRef = useRef(0);
+  const importPreviewRef = useRef<typeof importPreview>(null);
+  importPreviewRef.current = importPreview;
   const [importScroll, setImportScroll] = useState(0);
   const [settingsClipboard, setSettingsClipboard] = useState<Edits | null>(null);
   const [publishInfo, setPublishInfo] = useState<{ configured: boolean; sections: PortfolioSection[]; reason?: string; portfolio?: { total: number; pool: number; hidden: number } } | null>(null);
@@ -1025,6 +1095,11 @@ export default function Page() {
   /* ---------- library versioning + normalize warnings ---------- */
   const libRef = useRef<Library>(emptyLibrary());
   libRef.current = lib;
+  const userRef = useRef<AccountUser | null>(null); userRef.current = user;
+  const modeRef = useRef(mode); modeRef.current = mode;
+  const phaseRef = useRef(phase); phaseRef.current = phase;
+  const guestRef = useRef(guestDemo); guestRef.current = guestDemo;
+  const pendingSaveRef = useRef(false);
   const serverVersionRef = useRef<number | null>(null);
   const serverBaseRef = useRef<Library | null>(null);
   const appliedLibRef = useRef<Library | null>(null);
@@ -1182,6 +1257,52 @@ export default function Page() {
       } while (saveDirtyRef.current);
     } finally { saveLoopRef.current = false; }
   };
+  /* Flush pending edits immediately (page hide, tab switch, logout):
+   * write the on-device copy + dirty meta first, then a keepalive
+   * delta PUT when it fits the browser keepalive budget (~64KB).
+   * Anything larger is recovered from the dirty on-device copy on
+   * next load instead of being lost with the debounce timer. */
+  const flushPendingSave = async (keepalive: boolean) => {
+    if (!loadedRef.current || phaseRef.current !== "open" || guestRef.current) return;
+    const snapshot = libRef.current;
+    const key = idbKeyFor(userRef.current);
+    const ok = await idbPut(snapshot, key);
+    if (modeRef.current === "cloud" && ok)
+      await idbPutMeta(key, { savedAt: Date.now(),
+        baseVersion: serverVersionRef.current, dirty: true });
+    pendingSaveRef.current = false;
+    if (modeRef.current !== "cloud") return;
+    if (keepalive) {
+      try {
+        if (serverVersionRef.current !== null && serverBaseRef.current) {
+          const delta = computeDelta(serverBaseRef.current, snapshot,
+            serverVersionRef.current);
+          if (!deltaIsEmpty(delta) && deltaBytes(delta) < 55_000) {
+            await fetch("/api/library", { method: "PUT", keepalive: true,
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ delta,
+                preserveRemovedBlobs: preserveRemovedRef.current }) });
+          }
+        }
+      } catch { /* dirty on-device copy recovers next load */ }
+      return;
+    }
+    void saveCloudLibrary(snapshot);
+    for (let i = 0; i < 100 && saveLoopRef.current; i++) await sleep(50);
+  };
+  useEffect(() => {
+    const onHide = () => { if (pendingSaveRef.current) void flushPendingSave(true); };
+    const onVis = () => {
+      if (document.visibilityState === "hidden") onHide();
+    };
+    window.addEventListener("pagehide", onHide);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.removeEventListener("pagehide", onHide);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const deleteArmed = (key: string, ids: string[]) =>
     Boolean(confirmDelete && confirmDelete.key === key
       && confirmDelete.expires > Date.now()
@@ -1392,8 +1513,10 @@ export default function Page() {
     // The on-device copy is written in BOTH modes, before any cloud save,
     // so edits survive offline/failed saves and the save state can say
     // exactly where they are.
+    pendingSaveRef.current = true;
     if (mode === "device") {
       const t = setTimeout(async () => {
+        pendingSaveRef.current = false;
         const ok = await idbPut(lib, idbKeyFor(user));
         setSaveState(ok ? "Saved on this device"
           : "Could not save on this device (storage full or blocked)");
@@ -1403,6 +1526,7 @@ export default function Page() {
     if (lib === appliedLibRef.current) return; // just loaded/merged from server
     setSaveState("Saving\u2026");
     const t = setTimeout(async () => {
+      pendingSaveRef.current = false;
       const key = idbKeyFor(user);
       const ok = await idbPut(lib, key);
       if (ok) await idbPutMeta(key, { savedAt: Date.now(),
@@ -1534,6 +1658,9 @@ export default function Page() {
     openLibrary(d.user || null);
   };
   const lock = async () => {
+    // Never drop debounced edits on logout: flush first, then sign out.
+    if (pendingSaveRef.current || saveLoopRef.current)
+      await flushPendingSave(false).catch(() => {});
     await fetch("/api/logout", { method: "POST" }).catch(() => {});
     loadedRef.current = false; setGuestDemo(false); setLib(emptyLibrary()); setUser(null);
     setSelected(new Set()); setActiveId(null); setClipboard([]);
@@ -1999,9 +2126,15 @@ export default function Page() {
    * blob an in-flight file already uploaded. */
   const addFiles = (files: FileList | File[], folderName?: string, direct = false) => {
     const list = [...files];
+    if (importQueuedRef.current + list.length > 500) {
+      say("Import queue is full (500 files). Let the current import finish first.");
+      return importChainRef.current;
+    }
+    importQueuedRef.current += list.length;
     importChainRef.current = importChainRef.current
       .then(() => addFilesInner(list, folderName, direct))
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => { importQueuedRef.current -= list.length; });
     return importChainRef.current;
   };
   const addFilesInner = async (files: File[], folderName?: string, direct = false) => {
@@ -2013,6 +2146,8 @@ export default function Page() {
       const existing = new Set(lib.photos.map((p: any) => `${p.fileName || p.name}`.toLowerCase()));
       const seen = new Set<string>();
       setImportScroll(0);
+      // Replacing a preview revokes its object URLs instead of leaking.
+      importPreviewRef.current?.forEach((x) => x.url && URL.revokeObjectURL(x.url));
       setImportPreview(incoming.map((file) => {
         const key = `${file.name}:${file.size}`.toLowerCase();
         const dup = existing.has(file.name.toLowerCase()) || seen.has(key); seen.add(key);
@@ -2029,6 +2164,11 @@ export default function Page() {
     let rawUploadFailed = 0; let firstRawWarning = "";
     let downscaledCount = 0; let originalsKept = 0; let originalsFailed = 0;
     const unsupported: string[] = [];
+    let duplicatesSkipped = 0;
+    const knownHashes = new Set([...lib.photos, ...(lib.trash || [])]
+      .map((ph: any) => ph.contentHash).filter(Boolean));
+    const batchHashes = new Set<string>();
+    let lastOriginalError = "";
     let base = Math.max(0, ...lib.photos.map((p) => p.sort));
     let memberBase = activeCollection
       ? Math.max(0, ...lib.photos.flatMap((p) => p.memberships.filter((m) => m.collectionId === activeCollection.id).map((m) => m.sort))) : 0;
@@ -2043,7 +2183,11 @@ export default function Page() {
     /* Retain the original file client-direct in private storage.
      * Returns its pathname, or null (caller warns; never silent). */
     const uploadOriginal = async (file: File): Promise<string | null> => {
-      if (mode !== "cloud" || file.size > 150_000_000) return null;
+      if (mode !== "cloud") { lastOriginalError = "not in cloud mode"; return null; }
+      if (file.size > 150_000_000) {
+        lastOriginalError = "over the 150 MB retained-original limit";
+        return null;
+      }
       try {
         const { upload } = await import("@vercel/blob/client");
         const prefix = !user || user.legacy
@@ -2055,8 +2199,16 @@ export default function Page() {
           clientPayload: JSON.stringify({ size: file.size }),
           multipart: file.size > 20_000_000,
         });
+        /* The bytes bypassed our server, so retention only counts
+         * once the server has range-read the head bytes, matched
+         * magic bytes to the extension, and recorded the size. */
+        const verify = await fetch("/api/upload-original/verify", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pathname: blob.pathname, size: file.size }),
+        });
+        if (!verify.ok) { lastOriginalError = "server verification failed"; return null; }
         return blob.pathname;
-      } catch { return null; }
+      } catch { lastOriginalError = "upload failed (storage or quota)"; return null; }
     };
     const deleteUploaded = async (pathname?: string) => {
       if (!pathname) return;
@@ -2079,10 +2231,22 @@ export default function Page() {
         const img = await loadImage(url);
         const c = document.createElement("canvas");
         c.width = img.naturalWidth; c.height = img.naturalHeight;
-        c.getContext("2d")!.drawImage(img, 0, 0);
-        const blob = await new Promise<Blob | null>((res) => c.toBlob(res, "image/jpeg", 0.92));
-        return blob ? new File([blob], file.name.replace(/\.[^.]+$/, "") + ".jpg",
-          { type: "image/jpeg" }) : null;
+        const ctx = c.getContext("2d", { willReadFrequently: true })!;
+        ctx.drawImage(img, 0, 0);
+        const sample = ctx.getImageData(0, 0,
+          Math.min(128, c.width), Math.min(128, c.height)).data;
+        let hasAlpha = false;
+        for (let i = 3; i < sample.length; i += 4)
+          if (sample[i] < 250) { hasAlpha = true; break; }
+        if (!hasAlpha) {
+          ctx.globalCompositeOperation = "destination-over";
+          ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
+        }
+        const mime = hasAlpha ? "image/png" : "image/jpeg";
+        const blob = await new Promise<Blob | null>((res) => c.toBlob(res, mime, 0.92));
+        return blob ? new File([blob],
+          file.name.replace(/\.[^.]+$/, "") + (hasAlpha ? ".png" : ".jpg"),
+          { type: mime }) : null;
       } catch { return null; } finally { URL.revokeObjectURL(url); }
     };
     const decodable = async (file: File): Promise<boolean> => {
@@ -2100,6 +2264,11 @@ export default function Page() {
         const folder = folderName || (rel ? rel.split("/").slice(0, -1).join("/") : undefined);
         const fileBuffer = await file.arrayBuffer().catch(() => null);
         const contentHash = fileBuffer ? await sha256Of(fileBuffer) : undefined;
+        if (contentHash && (knownHashes.has(contentHash) || batchHashes.has(contentHash))) {
+          duplicatesSkipped++;
+          return;
+        }
+        if (contentHash) batchHashes.add(contentHash);
         const buffer = isRaw(file.name) ? fileBuffer : null;
         const auditExif = buffer ? await auditCall(["parseExif"], buffer) : undefined;
         const localExif = auditExif ? null : await readExif(file);
@@ -2171,7 +2340,27 @@ export default function Page() {
                     note: `No embedded JPEG preview found and LibRaw could not decode this ${format}, so this is a placeholder frame, not image data.` };
             }
           }
-          if (mode === "cloud" && !rawInfo?.placeholder && src.startsWith("data:") && !cancelled()) {
+          // Retain the original FIRST so quota headroom goes to the
+          // irreplaceable file, not the regenerable working copy.
+          if (mode === "cloud" && !cancelled()) {
+            const kept = await uploadOriginal(file);
+            if (kept) {
+              originalPathname = kept; originalsKept++;
+              rawInfo = { ...rawInfo, originalRetained: true, originalPathname: kept,
+                warnings: (rawInfo.warnings || []).filter((w: string) =>
+                  !/not stored|working copy/.test(w)),
+                note: `${rawInfo.note} Original ${format} file retained in your private storage; export re-decodes it at native size.` };
+            } else {
+              originalsFailed++;
+              rawInfo = { ...rawInfo, originalRetained: false,
+                warnings: [...(rawInfo.warnings || []),
+                  `Original RAW file could not be retained (${lastOriginalError || "storage unavailable"}); keep your own backup.`],
+                note: `${rawInfo.note} The original ${format} file is not stored.` };
+            }
+          }
+          // Placeholder working copies upload too, so the labelled
+          // placeholder survives a cloud reload instead of blanking.
+          if (mode === "cloud" && src.startsWith("data:") && !cancelled()) {
             try {
               const blob = await (await fetch(src)).blob();
               const prepared = await shrinkForUpload(new File([blob],
@@ -2186,20 +2375,6 @@ export default function Page() {
               rawUploadFailed++;
               rawInfo = { ...rawInfo, warnings: [...(rawInfo.warnings || []),
                 "Working copy could not be uploaded, so it is kept on this device only and may not survive reload."] };
-            }
-          }
-          if (mode === "cloud" && !cancelled()) {
-            const kept = await uploadOriginal(file);
-            if (kept) {
-              originalPathname = kept; originalsKept++;
-              rawInfo = { ...rawInfo, originalRetained: true, originalPathname: kept,
-                note: `${rawInfo.note} Original ${format} file retained in your private storage.` };
-            } else {
-              originalsFailed++;
-              rawInfo = { ...rawInfo, originalRetained: false,
-                warnings: [...(rawInfo.warnings || []),
-                  "Original RAW file could not be retained in Darkroom storage; keep your own backup."],
-                note: `${rawInfo.note} The original ${format} file is not stored.` };
             }
           }
           if (rawInfo?.warnings?.length && !firstRawWarning)
@@ -2222,18 +2397,18 @@ export default function Page() {
             if (cancelled()) return;
             const prepared = await shrinkForUpload(working);
             if (prepared.downscaled) downscaledCount++;
-            const form = new FormData(); form.append("file", prepared.file);
-            const r = await fetch("/api/upload", { method: "POST", body: form });
-            const d = await r.json().catch(() => ({}));
-            if (!r.ok) throw new Error(d.error || "Upload failed.");
-            src = d.src; pathname = d.pathname; uploadedPathname = d.pathname;
-            /* Keep the untouched original whenever the working copy is
-             * not byte-identical to it (converted, re-encoded, shrunk). */
+            /* Original first (quota headroom), whenever the working
+             * copy is not byte-identical to it. */
             if ((prepared.reencoded || working !== file) && !cancelled()) {
               const kept = await uploadOriginal(file);
               if (kept) { originalPathname = kept; originalsKept++; }
               else originalsFailed++;
             }
+            const form = new FormData(); form.append("file", prepared.file);
+            const r = await fetch("/api/upload", { method: "POST", body: form });
+            const d = await r.json().catch(() => ({}));
+            if (!r.ok) throw new Error(d.error || "Upload failed.");
+            src = d.src; pathname = d.pathname; uploadedPathname = d.pathname;
           } else {
             src = await new Promise<string>((res, rej) => {
               const fr = new FileReader(); fr.onload = () => res(String(fr.result)); fr.onerror = rej; fr.readAsDataURL(working);
@@ -2262,16 +2437,37 @@ export default function Page() {
         } as Photo);
       } catch (err: any) {
         await deleteUploaded(uploadedPathname);
+        await deleteUploaded(originalPathname);
         if (!cancelled()) say(err?.message || "One photo could not be added.");
+      } finally {
+        importDone++; setImportProgress({ done: importDone, total: incoming.length });
       }
-      importDone++; setImportProgress({ done: importDone, total: incoming.length });
     };
+    // Byte-bounded concurrency: two small files at once, but a large
+    // or RAW file runs alone so two sensor buffers cannot OOM a phone.
     let nextIdx = 0;
-    await Promise.all(Array.from({ length: Math.min(2, incoming.length) }, async () => {
-      while (!cancelled() && nextIdx < incoming.length) {
-        const i = nextIdx++; await processOne(incoming[i], i);
+    const active = new Map<number, Promise<void>>();
+    let activeBytes = 0;
+    while ((nextIdx < incoming.length || active.size) && !cancelled()) {
+      while (nextIdx < incoming.length && active.size < 2) {
+        const file = incoming[nextIdx];
+        const heavy = isRaw(file.name) || file.size > 20_000_000;
+        if (active.size && (heavy || activeBytes + file.size > 64_000_000)) break;
+        const i = nextIdx++;
+        activeBytes += file.size;
+        const job = processOne(file, i).finally(() => {
+          active.delete(i); activeBytes -= file.size;
+        });
+        active.set(i, job);
+        if (heavy) break;
       }
-    }));
+      if (active.size) await Promise.race(active.values());
+      else if (nextIdx < incoming.length) {
+        const i = nextIdx++;
+        await processOne(incoming[i], i);
+      }
+    }
+    await Promise.all(active.values());
     const wasCancelled = cancelled();
     added.sort((a, b) => a.sort - b.sort);
     if (added.length) {
@@ -2286,7 +2482,8 @@ export default function Page() {
             (rawPreviewOnly ? ` ${rawPreviewOnly} RAW preview-based (decode failed).` : "")
           : activeCollection ? `Added to ${activeCollection.name}.` : "Added to your Unassigned pool.")
         + (originalsKept ? ` ${originalsKept} original file${originalsKept === 1 ? "" : "s"} retained in private storage.` : "")
-        + (originalsFailed ? ` ${originalsFailed} original${originalsFailed === 1 ? "" : "s"} could not be retained — keep your own backup.` : "")
+        + (originalsFailed ? ` ${originalsFailed} original${originalsFailed === 1 ? "" : "s"} could not be retained (${lastOriginalError || "storage unavailable"}) — keep your own backup.` : "")
+        + (duplicatesSkipped ? ` ${duplicatesSkipped} duplicate${duplicatesSkipped === 1 ? "" : "s"} skipped (already in your catalog).` : "")
         + (downscaledCount ? ` ${downscaledCount} working cop${downscaledCount === 1 ? "y was" : "ies were"} downscaled to fit the upload limit.` : "")
         + (unsupported.length ? ` Skipped ${unsupported.length} file${unsupported.length === 1 ? "" : "s"} this browser cannot decode (${unsupported.slice(0, 3).join(", ")}${unsupported.length > 3 ? ", …" : ""}). Convert HEIC/TIFF to JPEG and import again.` : "")
         + (rawUploadFailed ? ` ${rawUploadFailed} RAW working cop${rawUploadFailed === 1 ? "y" : "ies"} could not be uploaded and stay on this device only.` : "")
@@ -2319,7 +2516,8 @@ export default function Page() {
         const fresh: File[] = [];
         for await (const entry of handle.values()) {
           if (entry.kind !== "file") continue;
-          if (!(entry.name.match(/\.(jpe?g|png|webp|gif|heic|heif|tiff?|bmp|dng|cr3|cr2|nef|arw|raf|orf|rw2)$/i))) continue;
+          if (!isRaw(entry.name) && !/\.(jpe?g|png|webp|gif|heic|heif|tiff?|bmp)$/i.test(entry.name)) continue;
+          if (fresh.length >= 100) break; // cap each poll batch
           const file = await entry.getFile();
           const key = `${entry.name}:${file.size}:${file.lastModified}`;
           if (!watchSeen.current.has(key)) { watchSeen.current.add(key); fresh.push(file); }
@@ -2352,12 +2550,41 @@ export default function Page() {
     // output sharpening / format itself; a 4x request renders 2x there and
     // interpolates once more here. Long edge caps the final size either way.
     const format = st.format === "webp" && !webpOk ? "jpeg" : st.format;
-    const { blob, dataUrl, warnings } = await renderEdited(photo, 4000, {
+    /* Retained RAW original: fetch it back through the locked photo
+     * route and re-decode at native size, so export is not limited
+     * to the 3000px working copy. Any failure falls back to the
+     * working copy with a warning, never silently. */
+    let source = photo, maxDim = 4000, nativeOriginal = false;
+    const extraWarnings: string[] = [];
+    const retainedPath = photo.originalPathname || photo.raw?.originalPathname;
+    if (retainedPath && photo.raw && !photo.raw.placeholder) {
+      try {
+        setBusy(`Re-decoding original ${photo.raw.format} at native size…`);
+        const res = await fetch(`/api/photo?path=${encodeURIComponent(retainedPath)}`);
+        if (!res.ok) throw new Error("fetch");
+        const buffer = await res.arrayBuffer();
+        const rawMod: any = await import("@/lib/rawdecode");
+        const decoded = await rawMod.decodeRawNative(buffer, {
+          longEdge: st.longEdge > 0 && st.upscale < 4 ? st.longEdge : 0,
+        });
+        source = { ...photo, src: decoded.dataUrl };
+        maxDim = Math.max(decoded.width, decoded.height);
+        nativeOriginal = true;
+      } catch {
+        extraWarnings.push(
+          "The retained RAW original could not be re-decoded for this export, " +
+          "so the working copy was exported instead.");
+      }
+    }
+    const rendered = await renderEdited(source, maxDim, {
       watermarkText: st.watermark || undefined, colorSpace: colorSpaceId(st.color),
       upscale: st.upscale >= 2 ? 2 : 1, format, quality: st.quality / 100,
       longEdge: st.upscale >= 4 ? 0 : st.longEdge,
       outputSharpen: st.sharpenTarget, outputSharpenAmount: st.sharpenAmount,
+      nativeOriginal,
     });
+    const { blob, dataUrl } = rendered;
+    const warnings = [...extraWarnings, ...rendered.warnings];
     if (st.upscale < 4) return { blob, warnings };
     const img = await loadImage(dataUrl);
     let w = img.naturalWidth * 2, h = img.naturalHeight * 2;
@@ -2547,11 +2774,16 @@ export default function Page() {
     const text = typeof serialized === "string" ? serialized : JSON.stringify(
       { app: "sabrina-lightroom", kind: "catalog-backup", version: 2,
         exportedAt: new Date().toISOString(), library: lib }, null, 2);
-    downloadBlob(new Blob([text], { type: "application/json" }),
+    const downloaded = downloadBlob(new Blob([text], { type: "application/json" }),
       `catalog-backup-${new Date().toISOString().slice(0, 10)}.json`);
+    if (!downloaded) {
+      say("The catalog backup could not be downloaded.");
+      return false;
+    }
     const meta = await auditCall(["makeBackupMeta"], lib, "Catalog backup", text.length);
     if (meta) setLib((l) => ({ ...l, backups: [...((l as any).backups || []), meta] }));
     say("Catalog backup downloaded (versioned JSON: collections, edits, presets, keywords, snapshots, history). Cloud-stored photo files are referenced, not embedded.");
+    return true;
   };
   /* Catalog restore is destructive, so it is two-step: parse first and
    * show exactly what will replace what; only the explicit confirm
@@ -2562,7 +2794,22 @@ export default function Page() {
     library: Library; warnings: string[]; version: string;
   }>(null);
   const [restoreUndo, setRestoreUndo] = useState<Library | null>(null);
+  const restoreUndoCheckedRef = useRef("");
+  useEffect(() => {
+    if (phase !== "open" || guestDemo || !user) return;
+    const key = idbKeyFor(user);
+    if (restoreUndoCheckedRef.current === key) return;
+    restoreUndoCheckedRef.current = key;
+    void idbGet(`${key}:pre-restore`).then((saved) => {
+      if (saved && (saved.photos?.length || saved.collections?.length))
+        setRestoreUndo(normalizeLibrary(saved));
+    });
+  }, [phase, guestDemo, user]);
   const importCatalog = async (file: File) => {
+    if (file.size > 32_000_000) {
+      say("That catalog backup is too large to restore here (32 MB max). Nothing was changed.");
+      return;
+    }
     try {
       const text = await file.text();
       const parsed = await auditCall(["parseCatalog"], text);
@@ -2579,6 +2826,28 @@ export default function Page() {
         const norm = normalizeLibraryWithReport(incoming);
         library = norm.library; warnings = norm.warnings;
       }
+      // Strip foreign blob references client-side too: a backup from
+      // another account must not point this catalog at their photos.
+      const ownPrefix = !user || user.legacy ? null : `lightroom/users/${user.id}/`;
+      const ownPath = (path: unknown): string | undefined => {
+        if (typeof path !== "string" || !path.startsWith("lightroom/")) return undefined;
+        if (ownPrefix) return path.startsWith(ownPrefix) ? path : undefined;
+        return path.startsWith("lightroom/users/") ? undefined : path;
+      };
+      const sanitize = (ph: any) => ({
+        ...ph,
+        pathname: ownPath(ph.pathname),
+        originalPathname: ownPath(ph.originalPathname),
+        src: typeof ph.src === "string" && ph.src.startsWith("/api/photo?")
+          ? (ownPath(decodeURIComponent(ph.src.split("path=")[1]?.split("&")[0] || ""))
+              ? ph.src : "")
+          : ph.src,
+        raw: ph.raw && typeof ph.raw === "object"
+          ? { ...ph.raw, originalPathname: ownPath(ph.raw.originalPathname) } : ph.raw,
+      });
+      library = { ...library,
+        photos: library.photos.map(sanitize),
+        trash: (library.trash || []).map(sanitize) };
       setPendingRestore({ library, warnings, version });
       say(`Backup read: ${library.photos.length} photos, ${library.collections.length} collections. `
         + `It would replace your current ${lib.photos.length} photos. Confirm in the sidebar to restore, or cancel. Nothing changed yet.`);
@@ -2591,15 +2860,20 @@ export default function Page() {
     if (!pendingRestore) return;
     const { library, warnings, version } = pendingRestore;
     setPendingRestore(null);
-    await exportCatalog(); // backup of the current catalog first
+    const backedUp = await exportCatalog(); // backup of current catalog first
+    if (!backedUp) {
+      say("Restore stopped: the backup of your current catalog did not download, so nothing was replaced.");
+      return;
+    }
     const undo = lib;
     setRestoreUndo(undo);
-    void idbPut(undo, `${idbKeyFor(user)}:pre-restore`);
+    const undoSaved = await idbPut(undo, `${idbKeyFor(user)}:pre-restore`);
     preserveRemovedRef.current = true;
     setLib(library); setSelected(new Set()); setActiveId(null); setView("all");
     say(`Catalog restored${version ? ` (version ${version})` : ""}. `
       + "A backup of your previous catalog was downloaded, originals not in this backup were kept, "
-      + "and Undo restore is in the sidebar."
+      + (undoSaved ? "and Undo restore is in the sidebar."
+          : "Undo restore is available until you reload (on-device snapshot failed).")
       + (warnings.length ? ` Adjustments: ${warnings.slice(0, 3).join(" ")}${warnings.length > 3 ? ` (+${warnings.length - 3} more)` : ""}` : ""));
     if (warnings.length)
       setSaveState(`Catalog imported with ${warnings.length} adjustment${warnings.length === 1 ? "" : "s"}`);
@@ -2608,6 +2882,7 @@ export default function Page() {
     if (!restoreUndo) return;
     preserveRemovedRef.current = true;
     setLib(restoreUndo); setRestoreUndo(null);
+    void idbDelete(`${idbKeyFor(user)}:pre-restore`);
     setSelected(new Set()); setActiveId(null); setView("all");
     say("Restore undone. Your previous catalog is back; no originals were deleted.");
   };
@@ -3126,9 +3401,16 @@ export default function Page() {
             <button className="btn ghost small" onClick={() => { setPendingRestore(null); say("Restore cancelled. Nothing changed."); }}>Cancel</button>
           </div>
         </div>)}
-      {restoreUndo && (
+      {restoreUndo && (<>
         <button className="side-item" onClick={undoRestoreCatalog}>
-          <I d={icon.check} size={15} /><span className="grow">Undo catalog restore</span></button>)}
+          <I d={icon.check} size={15} /><span className="grow">Undo catalog restore</span></button>
+        <button className="side-item" onClick={() => {
+          setRestoreUndo(null);
+          void idbDelete(`${idbKeyFor(user)}:pre-restore`);
+          say("Pre-restore undo snapshot discarded.");
+        }}>
+          <I d={icon.x} size={15} /><span className="grow">Discard undo snapshot</span></button>
+      </>)}
       <div className="side-label"><span>Trash{(lib.trash || []).length ? ` (${(lib.trash || []).length})` : ""}</span></div>
       {(lib.trash || []).length === 0
         ? <p className="side-note">Deleted photos wait here with their originals until you delete them forever.</p>
@@ -4462,7 +4744,7 @@ export default function Page() {
           </div>
         </div>
         <input ref={fileRef} type="file" multiple hidden
-          accept="image/*,.dng,.cr3,.cr2,.nef,.arw,.raf,.orf,.rw2,.heic,.heif,.tif,.tiff,.bmp"
+          accept={`image/*,${RAW_ACCEPT},.heic,.heif,.tif,.tiff,.bmp`}
           onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = ""; }} />
         <input ref={cameraRef} type="file" hidden accept="image/*" {...({ capture: "environment" } as any)}
           onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = ""; }} />

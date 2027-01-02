@@ -113,12 +113,15 @@ export type RenderOptions = {
   // sRGB with an embedded sRGB ICC profile plus a warning, never mislabelled values.
   signal?: AbortSignal; // cancels between/inside render stages (AbortError)
   onWarning?: (message: string) => void; // caps, colour-space and RAW working-copy warnings
-  upscale?: 1 | 2; // overrides edits.enhance.upscale for this render
+  upscale?: 1 | 2 | 4; // overrides edits.enhance.upscale for this render
   quality?: number; // JPEG/WebP quality 0..1, default 0.92
   format?: "jpeg" | "png" | "webp"; // encoded format of blob/dataUrl, default jpeg
   longEdge?: number; // resize so the long edge is at most this many px (0/absent = original)
   outputSharpen?: OutputSharpenTarget; // export sharpening applied after any resize
   outputSharpenAmount?: number; // 0..100, default 50
+  nativeOriginal?: boolean; // src is a native-size re-decode of a retained
+  // original: lift the advanced-edits 3000px cap to maxDim (the device
+  // pixel-area budget still applies and still warns when it bites)
 };
 export type ExportOptions = RenderOptions;
 
@@ -639,7 +642,56 @@ export type PhotoComment = { id: string; author: string; text: string; at: numbe
 export const PHOTO_CAPS = {
   keywords: 100, faceTags: 50, snapshots: 30, history: 100, comments: 200,
   memberships: 100, exifEntries: 80, smartPreviewChars: 2_500_000,
+  // Byte budgets (JSON chars) on top of count caps: one segmentation mask
+  // can be ~600k chars, so 100 history entries could otherwise reach
+  // tens of MB for a single photo and break every library save.
+  historyBytes: 1_500_000, snapshotBytes: 1_000_000,
 } as const;
+/** EXIF keys never retained: device serials, unique ids, maker notes,
+ *  embedded XML, and GPS duplicates (location lives only in Photo.gps). */
+export const EXIF_DENY_KEY =
+  /serial|gps|xml|packet|makernote|unique|ownername|internal|uuid|guid|latitude|longitude|cameradisplayname/i;
+const jsonChars = (value: unknown): number => {
+  try { return JSON.stringify(value)?.length || 0; } catch { return Number.MAX_SAFE_INTEGER; }
+};
+/** Prune history to the byte budget, keeping the newest entries and, for
+ *  virtual copies, the copied-settings floor. Returns the adjusted index. */
+export function pruneHistory(
+  history: HistoryEntry[], historyIndex: number, keepFloor: boolean,
+): { history: HistoryEntry[]; historyIndex: number; dropped: number } {
+  if (!history.length) return { history, historyIndex: -1, dropped: 0 };
+  const sizes = history.map(jsonChars);
+  const total = sizes.reduce((a, b) => a + b, 0);
+  if (total <= PHOTO_CAPS.historyBytes)
+    return { history, historyIndex, dropped: 0 };
+  const keep = new Set<number>();
+  let used = 0;
+  if (keepFloor) { keep.add(0); used += sizes[0]; }
+  // Always keep the entry the current edits match, then newest-first.
+  const priority = [historyIndex, ...history.map((_, i) => i).reverse()];
+  for (const i of priority) {
+    if (i < 0 || i >= history.length || keep.has(i)) continue;
+    if (used + sizes[i] > PHOTO_CAPS.historyBytes && keep.size > (keepFloor ? 1 : 0)) continue;
+    keep.add(i); used += sizes[i];
+  }
+  const keptIdx = [...keep].sort((a, b) => a - b);
+  const pruned = keptIdx.map((i) => history[i]);
+  const newIndex = keptIdx.indexOf(historyIndex);
+  return { history: pruned,
+    historyIndex: newIndex >= 0 ? newIndex : pruned.length - 1,
+    dropped: history.length - pruned.length };
+}
+export function pruneSnapshots(snapshots: Snapshot[]): Snapshot[] {
+  const sizes = snapshots.map(jsonChars);
+  if (sizes.reduce((a, b) => a + b, 0) <= PHOTO_CAPS.snapshotBytes) return snapshots;
+  const keep: Snapshot[] = [];
+  let used = 0;
+  for (let i = snapshots.length - 1; i >= 0; i -= 1) {
+    if (used + sizes[i] > PHOTO_CAPS.snapshotBytes && keep.length) continue;
+    keep.unshift(snapshots[i]); used += sizes[i];
+  }
+  return keep;
+}
 
 export type Photo = {
   id: string;
@@ -754,11 +806,33 @@ export function normalizePhoto(raw: any, i = 0, warnings?: NormalizeWarnings): P
   const exif: ExifRecord = {};
   if (p.exif && typeof p.exif === "object") {
     for (const [k, v] of Object.entries(p.exif).slice(0, PHOTO_CAPS.exifEntries)) {
+      if (EXIF_DENY_KEY.test(k)) continue;
       if (typeof v === "string") exif[k.slice(0, 60)] = v.slice(0, 300);
       else if (typeof v === "number" && Number.isFinite(v)) exif[k.slice(0, 60)] = v;
       else if (typeof v === "boolean" || v === null) exif[k.slice(0, 60)] = v as boolean | null;
     }
   }
+  const rawHistory: HistoryEntry[] = (() => {
+    const hist = Array.isArray(p.history) ? p.history.slice(-PHOTO_CAPS.history).map((h: any, j: number) => ({
+      id: str(h?.id, `history-${j}`, 80) || `history-${j}`,
+      label: str(h?.label, "Edit", 120),
+      at: num(h?.at, 0, 0, Number.MAX_SAFE_INTEGER),
+      edits: normalizeEdits(h?.edits),
+    })) : [];
+    if (typeof p.virtualCopyOf === "string" && p.virtualCopyOf && hist.length === 0)
+      hist.push({ id: "history-copied-settings", label: "Copied settings",
+        at: num(p.createdAt, 0, 0, Number.MAX_SAFE_INTEGER), edits: normalizeEdits(p.edits) });
+    return hist;
+  })();
+  const rawHistoryIndex = (() => {
+    const idx = typeof p.historyIndex === "number" && Number.isFinite(p.historyIndex)
+      ? Math.round(p.historyIndex) : rawHistory.length - 1;
+    return Math.min(rawHistory.length - 1, Math.max(-1, idx));
+  })();
+  const prunedHistory = pruneHistory(rawHistory, rawHistoryIndex,
+    typeof p.virtualCopyOf === "string" && Boolean(p.virtualCopyOf));
+  if (prunedHistory.dropped)
+    warnMsg(warnings, `History pruned to fit the size budget (${prunedHistory.dropped} oldest dropped).`);
   const gps = p.gps && Number.isFinite(Number(p.gps.lat)) && Number.isFinite(Number(p.gps.lng)) &&
     Math.abs(Number(p.gps.lat)) <= 90 && Math.abs(Number(p.gps.lng)) <= 180
     ? { lat: Number(p.gps.lat), lng: Number(p.gps.lng),
@@ -817,34 +891,14 @@ export function normalizePhoto(raw: any, i = 0, warnings?: NormalizeWarnings): P
           note: str(p.raw.note, "", 300) }
       : null,
     virtualCopyOf: typeof p.virtualCopyOf === "string" && p.virtualCopyOf ? p.virtualCopyOf.slice(0, 120) : null,
-    snapshots: Array.isArray(p.snapshots) ? p.snapshots.slice(-PHOTO_CAPS.snapshots).map((s: any, j: number) => ({
+    snapshots: pruneSnapshots(Array.isArray(p.snapshots) ? p.snapshots.slice(-PHOTO_CAPS.snapshots).map((s: any, j: number) => ({
       id: str(s?.id, `snapshot-${j}`, 80) || `snapshot-${j}`,
       name: str(s?.name, `Snapshot ${j + 1}`, 80),
       createdAt: num(s?.createdAt, 0, 0, Number.MAX_SAFE_INTEGER),
       edits: normalizeEdits(s?.edits),
-    })) : [],
-    history: (() => {
-      const hist = Array.isArray(p.history) ? p.history.slice(-PHOTO_CAPS.history).map((h: any, j: number) => ({
-        id: str(h?.id, `history-${j}`, 80) || `history-${j}`,
-        label: str(h?.label, "Edit", 120),
-        at: num(h?.at, 0, 0, Number.MAX_SAFE_INTEGER),
-        edits: normalizeEdits(h?.edits),
-      })) : [];
-      // A virtual copy always starts from a "Copied settings" floor step.
-      // Older copies saved before the floor existed get one seeded from
-      // their current edits when they have no history yet.
-      if (typeof p.virtualCopyOf === "string" && p.virtualCopyOf && hist.length === 0)
-        hist.push({ id: "history-copied-settings", label: "Copied settings",
-          at: num(p.createdAt, 0, 0, Number.MAX_SAFE_INTEGER), edits: normalizeEdits(p.edits) });
-      return hist;
-    })(),
-    historyIndex: (() => {
-      const len = Array.isArray(p.history) ? Math.min(p.history.length, PHOTO_CAPS.history)
-        : (typeof p.virtualCopyOf === "string" && p.virtualCopyOf ? 1 : 0);
-      const idx = typeof p.historyIndex === "number" && Number.isFinite(p.historyIndex)
-        ? Math.round(p.historyIndex) : len - 1;
-      return Math.min(len - 1, Math.max(-1, idx));
-    })(),
+    })) : []),
+    history: prunedHistory.history,
+    historyIndex: prunedHistory.historyIndex,
     comments: normalizeComments(p.comments, PHOTO_CAPS.comments),
     // Keep a smart preview only while it stays small; a huge one is dropped, not kept.
     ...(typeof p.smartPreview === "string" && p.smartPreview.startsWith("data:image/") &&
@@ -884,11 +938,15 @@ export const makeSnapshot = (photo: Photo, id: string, name: string, at = Date.n
 export const withHistory = (photo: Photo, label: string, at = Date.now()): Photo => {
   const idx = Math.min((photo.history || []).length - 1, photo.historyIndex ?? (photo.history || []).length - 1);
   const kept = (photo.history || []).slice(0, idx + 1); // a new step drops the redo tail
+  const edits = JSON.parse(JSON.stringify(normalizeEdits(photo.edits)));
+  // Unchanged edits never append a duplicate entry.
+  if (idx >= 0 && JSON.stringify(kept[idx]?.edits) === JSON.stringify(edits))
+    return { ...photo, history: kept, historyIndex: idx };
   const history = [...kept, {
-    id: `history-${at}-${kept.length}`, label: label.slice(0, 120), at,
-    edits: JSON.parse(JSON.stringify(normalizeEdits(photo.edits))),
+    id: `history-${at}-${kept.length}`, label: label.slice(0, 120), at, edits,
   }].slice(-PHOTO_CAPS.history);
-  return { ...photo, history, historyIndex: history.length - 1 };
+  const pruned = pruneHistory(history, history.length - 1, Boolean(photo.virtualCopyOf));
+  return { ...photo, history: pruned.history, historyIndex: pruned.historyIndex };
 };
 export const makeSharedAlbum = (id: string, name: string, collectionId: string, at = Date.now()): SharedAlbum => ({
   id, name: name.slice(0, 80) || "Shared album", collectionId,

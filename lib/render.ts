@@ -10,7 +10,7 @@
  * can recover detail that exposure pushed past white and curves shape
  * above-white values instead of seeing a flat 255. The one remaining
  * 8-bit step is the source decode itself (the stored working copy is
- * an 8-bit JPEG; RAW originals are not retained — see rawdecode.ts),
+ * an 8-bit JPEG even when the RAW original is retained alongside),
  * plus canvas downscaling of the source crop before conversion.
  *
  * Mask anchoring: brush/radial/linear/heal/redeye coordinates are
@@ -61,6 +61,26 @@ export {
 export const MAX_RENDER_PIXELS = 14_000_000;
 export const MAX_FINAL_PIXELS = 20_000_000;
 export const MAX_FINAL_LONG_EDGE = 8000;
+/** Adaptive working-area budget: float RGBA is 16 bytes/px before clones
+ *  and blur buffers, so phones / low-memory devices get a smaller cap
+ *  (with a warning when it bites) instead of an OOM tab crash. */
+export function renderPixelBudget(): number {
+  try {
+    const nav: any = typeof navigator !== "undefined" ? navigator : {};
+    const mem = Number(nav.deviceMemory || 0);
+    const mobile = /iPhone|iPad|Android/i.test(String(nav.userAgent || ""))
+      || (Number(nav.maxTouchPoints || 0) > 1 && Math.min(screen.width, screen.height) < 900);
+    if (mem && mem <= 2) return 5_000_000;
+    if (mobile || (mem && mem <= 4)) return 8_000_000;
+    if (nav.connection?.saveData) return 8_000_000;
+  } catch { /* desktop defaults */ }
+  return MAX_RENDER_PIXELS;
+}
+export function finalPixelBudget(): number {
+  const working = renderPixelBudget();
+  return working <= 5_000_000 ? 8_000_000
+    : working <= 8_000_000 ? 12_000_000 : MAX_FINAL_PIXELS;
+}
 const MAX_ALPHA_PIXELS = 4_000_000;
 
 export function loadImage(src: string): Promise<HTMLImageElement> {
@@ -81,6 +101,23 @@ const abortError = () => {
   return e;
 };
 const checkAbort = (signal?: AbortSignal) => { if (signal?.aborted) throw abortError(); };
+/** Cooperative yielding: synchronous float passes would otherwise block
+ *  the main thread for seconds, so a cancel tap could not even be
+ *  delivered. Row loops call tick() periodically; it yields to the
+ *  event loop at most every ~24ms and re-checks the abort signal. */
+function makeYielder(signal?: AbortSignal) {
+  let last = performance.now();
+  return async (row: number) => {
+    if ((row & 31) !== 0) return;
+    checkAbort(signal);
+    const now = performance.now();
+    if (now - last < 24) return;
+    last = now;
+    await new Promise((res) => setTimeout(res, 0));
+    checkAbort(signal);
+    last = performance.now();
+  };
+}
 
 /** Run renders (or any async work) strictly one at a time, with
  *  cancellation between items. Batch export should use this instead
@@ -143,13 +180,42 @@ function floatToCanvas(img: FloatImage, flatten: boolean): HTMLCanvasElement {
   ctx.putImageData(out, 0, 0);
   return canvas;
 }
-/** Bilinear resize in linear light, premultiplied by alpha. */
-function resizeFloat(img: FloatImage, tw: number, th: number, signal?: AbortSignal): FloatImage {
-  if (tw === img.w && th === img.h) return img;
+/** Exact 2x2 box-average halving, premultiplied by alpha. */
+async function boxHalve(img: FloatImage, signal?: AbortSignal): Promise<FloatImage> {
+  const tw = Math.max(1, Math.ceil(img.w / 2)), th = Math.max(1, Math.ceil(img.h / 2));
   const out = newFloatImage(tw, th);
+  const tick = makeYielder(signal);
+  for (let y = 0; y < th; y++) {
+    await tick(y);
+    for (let x = 0; x < tw; x++) {
+      let a = 0; const acc = [0, 0, 0]; let n = 0;
+      for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) {
+        const sx = Math.min(img.w - 1, x * 2 + i), sy = Math.min(img.h - 1, y * 2 + j);
+        const o = (sy * img.w + sx) * 4, av = img.data[o + 3];
+        a += av; n++;
+        for (let ch = 0; ch < 3; ch++) acc[ch] += img.data[o + ch] * av;
+      }
+      const o = (y * tw + x) * 4;
+      out.data[o + 3] = a / n;
+      for (let ch = 0; ch < 3; ch++) out.data[o + ch] = a > 1e-6 ? acc[ch] / a : 0;
+    }
+  }
+  return out;
+}
+/** Bilinear resize in linear light, premultiplied by alpha. */
+async function resizeFloat(img: FloatImage, tw: number, th: number, signal?: AbortSignal): Promise<FloatImage> {
+  if (tw === img.w && th === img.h) return img;
+  // Staged halving for large downscales: exact 2x2 box averages first,
+  // so the final bilinear footprint never aliases sparse samples.
+  if (img.w / tw > 2 || img.h / th > 2) {
+    const half = await boxHalve(img, signal);
+    return resizeFloat(half, tw, th, signal);
+  }
+  const out = newFloatImage(tw, th);
+  const tick = makeYielder(signal);
   const sx = img.w / tw, sy = img.h / th;
   for (let y = 0; y < th; y++) {
-    if ((y & 63) === 0) checkAbort(signal);
+    await tick(y);
     const srcY = (y + 0.5) * sy - 0.5;
     for (let x = 0; x < tw; x++) {
       const srcX = (x + 0.5) * sx - 0.5;
@@ -176,8 +242,9 @@ function resizeFloat(img: FloatImage, tw: number, th: number, signal?: AbortSign
 }
 /** Separable box blur (2 passes approx gaussian), premultiplied,
  *  edge-clamped, sliding-window so cost is independent of radius. */
-function blurFloat(img: FloatImage, radius: number, signal?: AbortSignal): FloatImage {
+async function blurFloat(img: FloatImage, radius: number, signal?: AbortSignal): Promise<FloatImage> {
   const r = Math.max(1, Math.round(radius));
+  const tick = makeYielder(signal);
   let src = img;
   for (let pass = 0; pass < 2; pass++) {
     for (const horizontal of [true, false]) {
@@ -188,7 +255,7 @@ function blurFloat(img: FloatImage, radius: number, signal?: AbortSignal): Float
         ? (line * w + clamp(pos, 0, w - 1)) * 4
         : (clamp(pos, 0, h - 1) * w + line) * 4;
       for (let line = 0; line < lines; line++) {
-        if ((line & 63) === 0) checkAbort(signal);
+        await tick(line);
         const acc = [0, 0, 0, 0]; // premultiplied rgb + alpha
         const add = (pos: number, sign: number) => {
           const i = at(line, pos), a = data[i + 3];
@@ -287,7 +354,8 @@ const lumEncoded = (r: number, g: number, b: number) => 0.2126 * r + 0.7152 * g 
  */
 function approxMaskAlpha(mask: Mask, base: FloatImage, crop: CropFractions): Float32Array {
   const { w, h } = base;
-  const sw = Math.max(8, Math.min(w, 512)), sh = Math.max(8, Math.round((h / w) * sw));
+  const aScale = Math.min(1, 512 / Math.max(w, h), Math.sqrt(262_144 / Math.max(1, w * h)));
+  const sw = Math.max(8, Math.round(w * aScale)), sh = Math.max(8, Math.round(h * aScale));
   const strideX = w / sw, strideY = h / sh;
   const enc = (x: number, y: number): [number, number, number] => {
     const i = (Math.min(h - 1, Math.floor(y * strideY)) * w
@@ -417,7 +485,7 @@ function segAlpha(
   const px = x.getImageData(0, 0, aw, ah).data;
   let alpha: Float32Array = new Float32Array(aw * ah);
   for (let i = 0; i < alpha.length; i++) alpha[i] = px[i * 4 + 3] / 255;
-  const blur = (mask.feather / 100) * Math.min(aw, ah) * 0.02;
+  const blur = (mask.feather / 100) * Math.sqrt(aw * ah) * 0.02;
   if (blur >= 1) alpha = blurAlpha(alpha, aw, ah, blur);
   return upsampleAlpha(alpha, aw, ah, w, h);
 }
@@ -480,15 +548,16 @@ export async function maskOverlayUrl(
 
 /** Apply a mask's exposure/contrast/saturation inside its alpha, in
  *  encoded float space (no clipping), blended over the current image. */
-function applyMask(img: FloatImage, mask: Mask, alpha: Float32Array, signal?: AbortSignal) {
+async function applyMask(img: FloatImage, mask: Mask, alpha: Float32Array, signal?: AbortSignal) {
   if (mask.type === "brush" && !mask.points.length && !(mask.components?.length)) return;
   if (mask.exposure === 0 && mask.contrast === 0 && mask.saturation === 0) return;
   const bright = Math.max(0, 1 + mask.exposure / 100);
   const contrast = 1 + mask.contrast / 100;
   const sat = Math.max(0, 1 + mask.saturation / 100);
   const d = img.data;
+  const tick = makeYielder(signal);
   for (let y = 0; y < img.h; y++) {
-    if ((y & 63) === 0) checkAbort(signal);
+    await tick(y);
     for (let x = 0; x < img.w; x++) {
       const p = y * img.w + x, a = alpha[p];
       if (a <= 0.001) continue;
@@ -516,7 +585,7 @@ function applyMask(img: FloatImage, mask: Mask, alpha: Float32Array, signal?: Ab
  * average at the centre, with deterministic noise so it is not flat.
  * Works in linear float, so healed highlights are not clipped.
  */
-function applyHeals(img: FloatImage, e: Edits, crop: CropFractions, signal?: AbortSignal) {
+async function applyHeals(img: FloatImage, e: Edits, crop: CropFractions, signal?: AbortSignal) {
   if (!e.heals.length) return;
   const { w, h } = img;
   const snapshot = cloneFloat(img);
@@ -565,7 +634,7 @@ function applyHeals(img: FloatImage, e: Edits, crop: CropFractions, signal?: Abo
         for (let ch = 0; ch < 4; ch++)
           patch.data[o + ch] = bilinearChannel(sd, w, h, 4, ch, sx - r + x, sy - r + y, true).value;
       }
-      patch = blurFloat(patch, Math.max(1, r * 0.08), signal);
+      patch = await blurFloat(patch, Math.max(1, r * 0.08), signal);
     }
     const x0 = Math.max(0, Math.floor(dx - r)), x1 = Math.min(w - 1, Math.ceil(dx + r));
     const y0 = Math.max(0, Math.floor(dy - r)), y1 = Math.min(h - 1, Math.ceil(dy + r));
@@ -645,7 +714,7 @@ export function toneCurveDelta(lum: number, basic: Edits["basic"]): number {
 }
 
 /* ---------- global float pass: exposure / WB / tone / curves / colour ---------- */
-function globalPass(img: FloatImage, e: Edits, signal?: AbortSignal) {
+async function globalPass(img: FloatImage, e: Edits, signal?: AbortSignal) {
   const { basic, grading, calibration } = e;
   const gradingOn = grading.shadows.saturation > 0 || grading.midtones.saturation > 0
     || grading.highlights.saturation > 0;
@@ -674,8 +743,9 @@ function globalPass(img: FloatImage, e: Edits, signal?: AbortSignal) {
   const contrastSlope = 1 + e.contrast / 100;
   const satFactor = Math.max(0, 1 + e.saturation / 100);
   const d = img.data;
+  const tick = makeYielder(signal);
   for (let y = 0; y < img.h; y++) {
-    if ((y & 31) === 0) checkAbort(signal);
+    await tick(y);
     for (let x = 0; x < img.w; x++) {
       const i = (y * img.w + x) * 4;
       if (d[i + 3] <= 0) continue;
@@ -697,14 +767,33 @@ function globalPass(img: FloatImage, e: Edits, signal?: AbortSignal) {
         const scale = Math.pow(target / lumE, 2.2);
         r *= scale; g *= scale; b *= scale;
       }
-      if (basic.dehaze) {
-        const f = 1 + basic.dehaze / 180, air = 0.55;
-        r = (r - air) * f + air; g = (g - air) * f + air; b = (b - air) * f + air;
-      }
       // Encoded-space adjustments (float, unclipped).
       let er = linearToSrgb(r), eg = linearToSrgb(g), eb = linearToSrgb(b);
-      er += calibration.redHue * 0.0008; eg += calibration.greenHue * 0.0008;
-      eb += calibration.blueHue * 0.0008;
+      if (basic.dehaze) {
+        // Contrast around an encoded airlight estimate: positive dehaze
+        // pushes haze-grey toward saturation/dark, negative adds haze.
+        // (Doing this in linear light around 0.55 crushed shadows.)
+        const f = 1 + basic.dehaze / 220, air = 0.72;
+        er = (er - air) * f + air; eg = (eg - air) * f + air; eb = (eb - air) * f + air;
+      }
+      // Calibration hue: rotate each primary toward its neighbour,
+      // weighted by that primary's dominance (neutrals stay neutral).
+      if (calibration.redHue || calibration.greenHue || calibration.blueHue) {
+        const mx = Math.max(er, eg, eb), mn = Math.min(er, eg, eb);
+        const spread = Math.max(0, mx - mn);
+        if (spread > 0.01) {
+          const wr = Math.max(0, er - Math.max(eg, eb)) / spread;
+          const wg = Math.max(0, eg - Math.max(er, eb)) / spread;
+          const wb = Math.max(0, eb - Math.max(er, eg)) / spread;
+          const kr = calibration.redHue / 100 * 0.18 * wr;
+          const kg = calibration.greenHue / 100 * 0.18 * wg;
+          const kb = calibration.blueHue / 100 * 0.18 * wb;
+          const nr = er + (eg - er) * Math.max(0, kr) + (eb - er) * Math.max(0, -kr);
+          const ng = eg + (eb - eg) * Math.max(0, kg) + (er - eg) * Math.max(0, -kg);
+          const nb = eb + (er - eb) * Math.max(0, kb) + (eg - eb) * Math.max(0, -kb);
+          er = nr; eg = ng; eb = nb;
+        }
+      }
       if (calibration.shadowTint) {
         const wgt = Math.max(0, 1 - lumEncoded(er, eg, eb) * 2.4)
           * calibration.shadowTint / 100 * 0.1;
@@ -740,8 +829,12 @@ function globalPass(img: FloatImage, e: Edits, signal?: AbortSignal) {
             clamp01(ss * (1 + ds)),
             clamp01(ll + dl * (ll < 0.5 ? ll : 1 - ll) * 2));
           // Preserve above-white / below-black excursion magnitude.
-          const exc = Math.max(er, eg, eb) > 1 ? Math.max(er, eg, eb) : 1;
-          er = nr * exc; eg = ng * exc; eb = nb * exc;
+          const mxE = Math.max(er, eg, eb), mnE = Math.min(er, eg, eb);
+          const exc = mxE > 1 ? mxE : 1;
+          const below = mnE < 0 ? mnE : 0;
+          er = nr * exc + below * (1 - nr);
+          eg = ng * exc + below * (1 - ng);
+          eb = nb * exc + below * (1 - nb);
         }
       }
       if (gradingOn) {
@@ -768,13 +861,13 @@ function globalPass(img: FloatImage, e: Edits, signal?: AbortSignal) {
 }
 
 /* ---------- detail overlays: clarity / texture / sharpen / noise ---------- */
-function detailPass(img: FloatImage, e: Edits, signal?: AbortSignal) {
+async function detailPass(img: FloatImage, e: Edits, signal?: AbortSignal) {
   const { basic, detail, enhance } = e;
-  const unit = Math.max(1, img.w / 900);
-  const blendBlur = (radius: number, amount: number, mode: "overlay" | "soft" | "normal",
+  const unit = Math.max(0.5, Math.min(img.w, img.h) / 900);
+  const blendBlur = async (radius: number, amount: number, mode: "overlay" | "soft" | "normal",
     saturationScale = 1) => {
     if (!amount) return;
-    const blurred = blurFloat(img, radius, signal);
+    const blurred = await blurFloat(img, radius, signal);
     const a = Math.min(1, Math.abs(amount));
     const d = img.data, bd = blurred.data;
     for (let i = 0; i < d.length; i += 4) {
@@ -795,18 +888,18 @@ function detailPass(img: FloatImage, e: Edits, signal?: AbortSignal) {
       }
     }
   };
-  if (basic.clarity) blendBlur(6 * unit, basic.clarity / 130,
+  if (basic.clarity) await blendBlur(6 * unit, basic.clarity / 130,
     basic.clarity > 0 ? "overlay" : "soft");
-  if (basic.texture) blendBlur(1.6 * unit, basic.texture / 160,
+  if (basic.texture) await blendBlur(1.6 * unit, basic.texture / 160,
     basic.texture > 0 ? "overlay" : "soft");
-  if (detail.sharpen) blendBlur(Math.max(0.6, detail.radius * unit), detail.sharpen / 180, "overlay");
-  if (detail.noise) blendBlur(1.2 * unit, detail.noise / 130, "normal");
-  if (detail.noiseColor) blendBlur(2.4 * unit, detail.noiseColor / 160, "normal", 0.35);
+  if (detail.sharpen) await blendBlur(Math.max(0.6, detail.radius * unit), detail.sharpen / 180, "overlay");
+  if (detail.noise) await blendBlur(1.2 * unit, detail.noise / 130, "normal");
+  if (detail.noiseColor) await blendBlur(2.4 * unit, detail.noiseColor / 160, "normal", 0.35);
   // Enhance approximations: denoise is a blur blend; enhanceSharpen an
   // unsharp mask. Neither is an AI model and neither invents detail.
-  if (enhance.denoise) blendBlur((0.8 + enhance.denoise / 45) * unit,
+  if (enhance.denoise) await blendBlur((0.8 + enhance.denoise / 45) * unit,
     enhance.denoise / 125, "normal", 0.96);
-  if (enhance.enhanceSharpen) blendBlur(0.9 * unit, enhance.enhanceSharpen / 140, "overlay");
+  if (enhance.enhanceSharpen) await blendBlur(0.9 * unit, enhance.enhanceSharpen / 140, "overlay");
 }
 
 /* ---------- warps: lens / geometry (bilinear, transparent outside) ---------- */
@@ -834,14 +927,15 @@ function samplePremultiplied(
   out[o + 3] = acc[3];
   for (let ch = 0; ch < 3; ch++) out[o + ch] = acc[3] > 1e-6 ? acc[ch] / acc[3] : 0;
 }
-function warpFloat(
+async function warpFloat(
   img: FloatImage, outW: number, outH: number,
   map: (x: number, y: number) => [number, number] | null,
   signal?: AbortSignal,
-): FloatImage {
+): Promise<FloatImage> {
   const out = newFloatImage(outW, outH);
+  const tick = makeYielder(signal);
   for (let y = 0; y < outH; y++) {
-    if ((y & 31) === 0) checkAbort(signal);
+    await tick(y);
     for (let x = 0; x < outW; x++) {
       const src = map(x, y);
       const o = (y * outW + x) * 4;
@@ -854,7 +948,7 @@ function warpFloat(
 /** Lens distortion / chromatic aberration / lens vignette. The optical
  *  centre is the FULL frame centre mapped through the crop, not the
  *  crop centre, so cropping does not move the correction. */
-function lensPass(img: FloatImage, e: Edits, crop: CropFractions, signal?: AbortSignal): FloatImage {
+async function lensPass(img: FloatImage, e: Edits, crop: CropFractions, signal?: AbortSignal): Promise<FloatImage> {
   const { lens } = e;
   if (!lens.distortion && !lens.chromatic && !lens.vignette) return img;
   const centreX = ((0.5 - crop.x) / Math.max(1e-9, crop.w)) * img.w;
@@ -862,8 +956,9 @@ function lensPass(img: FloatImage, e: Edits, crop: CropFractions, signal?: Abort
   const maxR = Math.hypot(Math.max(centreX, img.w - centreX),
     Math.max(centreY, img.h - centreY)) || 1;
   const out = newFloatImage(img.w, img.h);
+  const tick = makeYielder(signal);
   for (let y = 0; y < img.h; y++) {
-    if ((y & 31) === 0) checkAbort(signal);
+    await tick(y);
     for (let x = 0; x < img.w; x++) {
       const o = (y * img.w + x) * 4;
       const pts = lensSamplePoint(x, y, img.w, img.h,
@@ -889,7 +984,7 @@ function lensPass(img: FloatImage, e: Edits, crop: CropFractions, signal?: Abort
 /** Flip / rotate / straighten (one affine warp) then perspective
  *  (homography warp). Outside the warped frame is transparent, not
  *  the old flat #888 fill. */
-function geometryPass(img: FloatImage, e: Edits, signal?: AbortSignal): FloatImage {
+async function geometryPass(img: FloatImage, e: Edits, signal?: AbortSignal): Promise<FloatImage> {
   const t = e.transform;
   let cur = img;
   if (e.flipH || e.flipV || e.rotate || e.straighten) {
@@ -899,7 +994,7 @@ function geometryPass(img: FloatImage, e: Edits, signal?: AbortSignal): FloatIma
     const rot = (e.rotate * Math.PI) / 180;
     const str = (e.straighten * Math.PI) / 180;
     const src = cur;
-    cur = warpFloat(src, outW, outH, (x, y) => {
+    cur = await warpFloat(src, outW, outH, (x, y) => {
       // Undo straighten (rotate back, un-cover), in output frame.
       let dx = x - (outW - 1) / 2, dy = y - (outH - 1) / 2;
       if (e.straighten) {
@@ -922,7 +1017,7 @@ function geometryPass(img: FloatImage, e: Edits, signal?: AbortSignal): FloatIma
     const inv = perspectiveInverse(t.vertical, t.horizontal, t.scale);
     if (inv) {
       const src = cur;
-      cur = warpFloat(src, src.w, src.h, (x, y) => {
+      cur = await warpFloat(src, src.w, src.h, (x, y) => {
         const uv = inv((x + 0.5) / src.w, (y + 0.5) / src.h);
         return uv ? [uv[0] * src.w - 0.5, uv[1] * src.h - 0.5] : null;
       }, signal);
@@ -932,14 +1027,15 @@ function geometryPass(img: FloatImage, e: Edits, signal?: AbortSignal): FloatIma
 }
 /** Creative vignette + grain. Grain cell size scales with output size
  *  (grainCellSize) so preview and export grain match relatively. */
-function effectsPass(img: FloatImage, e: Edits, signal?: AbortSignal) {
+async function effectsPass(img: FloatImage, e: Edits, signal?: AbortSignal) {
   const { effects } = e;
   if (!effects.vignette && !effects.grain) return;
   const { w, h, data } = img;
   const cx = w / 2, cy = h / 2, maxR = Math.hypot(cx, cy) || 1;
   const cell = grainCellSize(effects.grainSize, Math.max(w, h));
+  const tick = makeYielder(signal);
   for (let y = 0; y < h; y++) {
-    if ((y & 63) === 0) checkAbort(signal);
+    await tick(y);
     for (let x = 0; x < w; x++) {
       const i = (y * w + x) * 4;
       if (data[i + 3] <= 0) continue;
@@ -999,17 +1095,22 @@ async function renderFloatImage(
   const cw = Math.max(1, crop.w * img.naturalWidth), ch = Math.max(1, crop.h * img.naturalHeight);
   /* Pixel-level edits are capped so export stays responsive on a phone;
      the cap is reported, never silent. */
-  const advanced = hasAdvancedEdits(e);
+  const advanced = hasAdvancedEdits(e) && !options.nativeOriginal;
   const capLong = advanced ? Math.min(maxDim, 3000) : maxDim;
-  const capped = capDimensions(cw, ch, capLong, MAX_RENDER_PIXELS);
-  if (capped.capped && Math.max(cw, ch) > capLong + 1)
-    warnings.push(advanced
+  const budget = renderPixelBudget();
+  const capped = capDimensions(cw, ch, capLong, budget);
+  if (capped.capped && ((advanced && Math.max(cw, ch) > 3000) || cw * ch > budget))
+    warnings.push(advanced && Math.max(cw, ch) > 3000
       ? `Render capped at ${capped.width} × ${capped.height} (advanced edits cap the long edge at 3000px); the stored photo is ${img.naturalWidth} × ${img.naturalHeight}.`
-      : `Render capped at ${capped.width} × ${capped.height} by the ${Math.round(MAX_RENDER_PIXELS / 1e6)}MP working-area limit.`);
-  if (photo.raw?.fullWidth && photo.raw.fullWidth > img.naturalWidth)
-    warnings.push(
-      `RAW native size is ${photo.raw.fullWidth} × ${photo.raw.fullHeight ?? "?"} but only the ` +
-      `${img.naturalWidth} × ${img.naturalHeight} working copy is stored; export cannot exceed the working copy.`);
+      : `Render capped at ${capped.width} × ${capped.height} by the ${Math.round(budget / 1e6)}MP working-area limit for this device.`);
+  if (photo.raw?.fullWidth && photo.raw.fullWidth > img.naturalWidth &&
+      !options.nativeOriginal)
+    warnings.push(photo.originalPathname || photo.raw.originalPathname
+      ? `RAW native size is ${photo.raw.fullWidth} × ${photo.raw.fullHeight ?? "?"}; ` +
+        `this render used the ${img.naturalWidth} × ${img.naturalHeight} working copy ` +
+        `(export re-decodes the retained original).`
+      : `RAW native size is ${photo.raw.fullWidth} × ${photo.raw.fullHeight ?? "?"} but only the ` +
+        `${img.naturalWidth} × ${img.naturalHeight} working copy is stored; export cannot exceed the working copy.`);
   if (photo.raw?.placeholder)
     warnings.push("This RAW photo is a placeholder frame with no decoded image data.");
   const canvas = makeCanvas(capped.width, capped.height);
@@ -1019,24 +1120,26 @@ async function renderFloatImage(
   ctx.drawImage(img, cx, cy, cw, ch, 0, 0, canvas.width, canvas.height);
   let float = canvasToFloat(canvas);
   applyRedEye(float, e, crop);
-  applyHeals(float, e, crop, signal);
-  globalPass(float, e, signal);
+  await applyHeals(float, e, crop, signal);
+  await globalPass(float, e, signal);
   if (e.masks.length) {
-    // Same pre-mask base for every mask's range/approx detection.
-    const maskBase = cloneFloat(float);
+    // Same pre-mask base for range/approx detection — cloned only when
+    // a mask actually needs it (shape/seg masks skip the extra buffer).
+    const maskBase = e.masks.some((m) => !m.seg && isApproxMaskType(m.type))
+      ? cloneFloat(float) : undefined;
     for (const mask of e.masks) {
       checkAbort(signal);
       const segImg = mask.seg ? await loadImage(mask.seg.png).catch(() => null) : null;
       if (mask.seg && !segImg)
         warnings.push(`Segmentation data for "${mask.name}" could not be loaded; mask skipped.`);
       const alpha = maskAlpha(mask, float.w, float.h, maskBase, segImg, crop, signal);
-      applyMask(float, mask, alpha, signal);
+      await applyMask(float, mask, alpha, signal);
     }
   }
-  detailPass(float, e, signal);
-  float = lensPass(float, e, crop, signal);
-  float = geometryPass(float, e, signal);
-  effectsPass(float, e, signal);
+  await detailPass(float, e, signal);
+  float = await lensPass(float, e, crop, signal);
+  float = await geometryPass(float, e, signal);
+  await effectsPass(float, e, signal);
   return float;
 }
 
@@ -1078,26 +1181,32 @@ export async function renderEdited(
   if (options.colorSpace && options.colorSpace !== "srgb")
     warn(`${options.colorSpace === "display-p3" ? "Display P3" : "Adobe RGB"} export is disabled: ` +
       "this renderer cannot honestly tag those colour spaces, so the file is sRGB with an embedded sRGB ICC profile.");
+  // Final size first: compute the delivered dimensions (upscale, then
+  // long-edge, then area/long caps) and resize ONCE from the working
+  // buffer — never materialise a huge upscaled intermediate only to
+  // shrink it again.
   const upscale = options.upscale ?? e.enhance.upscale;
-  if (upscale === 2)
-    float = resizeFloat(float, float.w * 2, float.h * 2, signal);
+  let targetW = float.w * upscale, targetH = float.h * upscale;
   const longEdge = Math.round(options.longEdge || 0);
-  if (longEdge > 0 && Math.max(float.w, float.h) > longEdge) {
-    const k = longEdge / Math.max(float.w, float.h);
-    float = resizeFloat(float, Math.round(float.w * k), Math.round(float.h * k), signal);
+  if (longEdge > 0 && Math.max(targetW, targetH) > longEdge) {
+    const k = longEdge / Math.max(targetW, targetH);
+    targetW = Math.round(targetW * k); targetH = Math.round(targetH * k);
   }
-  const finalCap = capDimensions(float.w, float.h, MAX_FINAL_LONG_EDGE, MAX_FINAL_PIXELS);
+  const finalBudget = finalPixelBudget();
+  const finalCap = capDimensions(targetW, targetH, MAX_FINAL_LONG_EDGE, finalBudget);
   if (finalCap.capped) {
     warn(`Final size capped at ${finalCap.width} × ${finalCap.height} ` +
-      `(${MAX_FINAL_LONG_EDGE}px long edge / ${Math.round(MAX_FINAL_PIXELS / 1e6)}MP area limit).`);
-    float = resizeFloat(float, finalCap.width, finalCap.height, signal);
+      `(${MAX_FINAL_LONG_EDGE}px long edge / ${Math.round(finalBudget / 1e6)}MP area limit for this device).`);
+    targetW = finalCap.width; targetH = finalCap.height;
   }
+  if (targetW !== float.w || targetH !== float.h)
+    float = await resizeFloat(float, targetW, targetH, signal);
   /* Output sharpening at the delivered size: unsharp mask in linear
      light. Print gets a stronger amount than screen. */
   const sharpenTarget = options.outputSharpen || "none";
   const sharpenAmount = clamp(options.outputSharpenAmount ?? 50, 0, 100);
   if (sharpenTarget !== "none" && sharpenAmount > 0 && float.w > 2 && float.h > 2) {
-    const blurred = blurFloat(float, 1, signal);
+    const blurred = await blurFloat(float, 1, signal);
     const k = (sharpenAmount / 100) * (sharpenTarget === "print" ? 0.85 : 0.5);
     for (let i = 0; i < float.data.length; i += 4)
       for (let ch = 0; ch < 3; ch++)
@@ -1113,8 +1222,9 @@ export async function renderEdited(
     });
   }
   const quality = clamp(options.quality ?? 0.92, 0.1, 1);
-  let blob = await new Promise<Blob>((res) =>
-    canvas.toBlob((b) => res(b || new Blob()), mime, quality));
+  let blob = await new Promise<Blob>((res, rej) =>
+    canvas.toBlob((b) => b && b.size ? res(b)
+      : rej(new Error("Export failed: the browser could not encode that image. Try a smaller size.")), mime, quality));
   checkAbort(signal);
   // Embed the sRGB ICC profile so the file is honestly tagged.
   let bytes: Uint8Array = new Uint8Array(await blob.arrayBuffer());

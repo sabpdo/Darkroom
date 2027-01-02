@@ -6,19 +6,17 @@
  * This demosaics the actual sensor data — it is not the embedded JPEG
  * preview. Decode is 16-bit with highlight blending and no auto
  * brightening, so highlights are not hard-clipped at decode time; the
- * 16-bit result is kept in a one-entry session cache (see
- * getCachedRaw16) and the stored working copy is a JPEG capped at
+ * stored working copy is a JPEG capped at
  * 3000px on the long edge, tone-mapped from the 16-bit data with a
  * soft highlight shoulder.
  *
- * Honest limits: the Photo data model (lib/types.ts) has no field for
- * original file bytes, so the original RAW file itself is NOT stored
- * (originalRetained is false and the result says so). Editing and
- * export therefore work on the 3000px working copy; exporting larger
- * than that cannot recover native resolution, which renderEdited
- * warns about. The 16-bit cache is session-only and keyed by content
- * hash; it is not persisted and renderEdited does not consume it yet
- * (that needs the UI to store raw.cacheKey on the photo).
+ * The original RAW file is retained client-direct in private Blob
+ * storage at import (see /api/upload-original); editing works on the
+ * 3000px working copy, and export re-decodes the retained original
+ * at native size via decodeRawNative below. Photos imported before
+ * retention existed have no originalPathname and export from the
+ * working copy, which renderEdited warns about. No 16-bit decode is
+ * retained in memory after the working copy is made.
  * If decode fails (unsupported compression, out of memory), callers
  * fall back to the embedded preview and label it as preview-based.
  */
@@ -42,7 +40,7 @@ export type RawDecodeResult = {
   previewWidth?: number; previewHeight?: number;
   /** False: src is a real decode, not a placeholder/preview. */
   placeholder: false;
-  /** False: the Photo model cannot retain the original RAW bytes. */
+  /** Retention is the import flow's job, not the decoder's. */
   originalRetained: false;
   /** Session 16-bit cache key, when the decode was cached. */
   cacheKey?: string;
@@ -55,8 +53,8 @@ export type RawDecodeResult = {
 export const RAW_WORKING_LONG_EDGE = 3000;
 const WORKING_LONG_EDGE = RAW_WORKING_LONG_EDGE;
 const MAX_RAW_BYTES = 120_000_000;
-/** 16-bit cache budget: one decode, at most ~96 MB of RGB samples. */
-const RAW_CACHE_MAX_BYTES = 96 * 1024 * 1024;
+/** No 16-bit cache is retained (nothing consumed it; it only held RAM). */
+const RAW_CACHE_MAX_BYTES = 0;
 
 /**
  * Explicit LibRaw settings. Every value that affects the pixels is
@@ -132,7 +130,7 @@ const abortError = () => {
 };
 
 async function decodeOnce(
-  LibRaw: any, buffer: ArrayBuffer, halfSize: boolean,
+  LibRaw: any, buffer: ArrayBuffer, halfSize: boolean, metadataOnly = false,
 ): Promise<{ meta: any; img: any }> {
   const raw = new LibRaw();
   try {
@@ -141,6 +139,7 @@ async function decodeOnce(
       ...LIBRAW_SETTINGS, halfSize,
     });
     const meta = await raw.metadata();
+    if (metadataOnly) return { meta, img: null };
     const img = await raw.imageData();
     if (!img?.data?.length || !img.width || !img.height)
       throw new Error("LibRaw returned no image data.");
@@ -166,10 +165,11 @@ export function softShoulder(v: number): number {
  * an 8-bit canvas with the soft shoulder. Pure typed-array math apart
  * from the final canvas.
  */
-function workingCopyCanvas(
+async function workingCopyCanvas(
   data: Uint16Array, w: number, h: number, channels: number,
-): HTMLCanvasElement {
-  const scale = Math.min(1, WORKING_LONG_EDGE / Math.max(w, h));
+  longEdge: number = WORKING_LONG_EDGE,
+): Promise<HTMLCanvasElement> {
+  const scale = Math.min(1, longEdge / Math.max(w, h));
   const tw = Math.max(1, Math.round(w * scale)), th = Math.max(1, Math.round(h * scale));
   const canvas = document.createElement("canvas");
   canvas.width = tw; canvas.height = th;
@@ -178,6 +178,7 @@ function workingCopyCanvas(
   const od = imgData.data;
   const boxW = w / tw, boxH = h / th;
   for (let ty = 0; ty < th; ty++) {
+    if ((ty & 63) === 0 && ty > 0) await new Promise((r) => setTimeout(r, 0));
     const y0 = Math.floor(ty * boxH), y1 = Math.min(h, Math.max(y0 + 1, Math.ceil((ty + 1) * boxH)));
     for (let tx = 0; tx < tw; tx++) {
       const x0 = Math.floor(tx * boxW), x1 = Math.min(w, Math.max(x0 + 1, Math.ceil((tx + 1) * boxW)));
@@ -252,19 +253,21 @@ export async function decodeRawToJpeg(
     if (options.signal?.aborted) throw abortError();
     const mod: any = await import("libraw-wasm");
     const LibRaw = mod.default || mod;
-    // Probe at half size first to learn the sensor size cheaply, then
-    // decode full size only when half size would undershoot the cap.
-    const probe = await decodeOnce(LibRaw, buffer, true);
+    // Metadata-only probe to learn the sensor size, then ONE decode at
+    // the chosen size (the old flow decoded half-size pixels, threw
+    // them away, and decoded again for smaller sensors).
+    const probe = await decodeOnce(LibRaw, buffer, true, true);
     if (options.signal?.aborted) throw abortError();
     const orientation = rawFlipToExifOrientation(probe.meta?.flip);
-    // meta.width/height are pre-flip sensor dims; img dims are already
-    // oriented output, so only orient the metadata pair.
     const sensor = probe.meta?.width
       ? orientedDimensions(probe.meta.width, probe.meta.height, orientation)
-      : { width: probe.img.width * 2, height: probe.img.height * 2 };
-    const fullWidth = sensor.width, fullHeight = sensor.height;
-    const halfSize = Math.max(fullWidth, fullHeight) > WORKING_LONG_EDGE * 2 + 200;
-    const { meta, img } = halfSize ? probe : await decodeOnce(LibRaw, buffer, false);
+      : null;
+    const halfSize = sensor
+      ? Math.max(sensor.width, sensor.height) > WORKING_LONG_EDGE * 2 + 200
+      : true;
+    const { meta, img } = await decodeOnce(LibRaw, buffer, halfSize);
+    const fullWidth = sensor?.width || img.width * (halfSize ? 2 : 1);
+    const fullHeight = sensor?.height || img.height * (halfSize ? 2 : 1);
 
     const { width: w, height: h } = img as { width: number; height: number };
     const rawData = img.data as Uint8Array | Uint16Array;
@@ -274,7 +277,7 @@ export async function decodeRawToJpeg(
     // Normalise to 16-bit samples whatever the wrapper returned.
     const data16 = rawData instanceof Uint16Array ? rawData
       : Uint16Array.from(rawData, (v) => v * 257);
-    const canvas = workingCopyCanvas(data16, w, h, channels);
+    const canvas = await workingCopyCanvas(data16, w, h, channels);
 
     const warnings: string[] = [];
     let cacheKey: string | undefined;
@@ -290,17 +293,13 @@ export async function decodeRawToJpeg(
       })();
       rawCache = { key: cacheKey, width: w, height: h, channels: 3,
         data: rgb, fullWidth, fullHeight, halfSize };
-    } else {
-      warnings.push("16-bit decode was too large for the session cache and was not retained.");
     }
     if (Math.max(fullWidth, fullHeight) > WORKING_LONG_EDGE)
       warnings.push(
         `Native RAW is ${fullWidth} × ${fullHeight}; the stored working copy is ` +
-        `${canvas.width} × ${canvas.height}. Export cannot exceed the working copy ` +
-        `because the original RAW file is not stored.`);
+        `${canvas.width} × ${canvas.height}. Native export re-decodes the retained original when retention succeeds.`);
     if (halfSize)
       warnings.push("Decoded at half size for memory; fine detail beyond the working copy is not retained.");
-    warnings.push("Original RAW file is not stored (the catalog has no original-file field); keep your own backup.");
 
     const camera = [meta?.camera_make, meta?.camera_model]
       .filter(Boolean).join(" ").replace(/^(\S+) \1\b/, "$1").trim();
@@ -317,6 +316,48 @@ export async function decodeRawToJpeg(
       ...(cacheKey ? { cacheKey } : {}),
       warnings,
       importNote: importColorNote({ orientation }),
+    };
+  }, options.signal);
+}
+
+/**
+ * Re-decode a retained original RAW at native size for export.
+ * Full-size LibRaw decode (never half size), 16-bit, tone-mapped to
+ * a JPEG data URL capped at `longEdge` (0/absent = native long
+ * edge, itself capped at 8000 to match the renderer's final cap).
+ * Throws on failure so the caller can fall back to the working
+ * copy and say so.
+ */
+export async function decodeRawNative(
+  buffer: ArrayBuffer,
+  options: { longEdge?: number; signal?: AbortSignal } = {},
+): Promise<{ dataUrl: string; width: number; height: number;
+  fullWidth: number; fullHeight: number }> {
+  if (buffer.byteLength > MAX_RAW_BYTES)
+    throw new Error("RAW file is too large to decode in the browser.");
+  return decodeRawSequential(async () => {
+    if (options.signal?.aborted) throw abortError();
+    const mod: any = await import("libraw-wasm");
+    const LibRaw = mod.default || mod;
+    const { meta, img } = await decodeOnce(LibRaw, buffer, false);
+    const { width: w, height: h } = img as { width: number; height: number };
+    const rawData = img.data as Uint8Array | Uint16Array;
+    const channels = Math.round(rawData.length / (w * h));
+    if (channels !== 3 && channels !== 4)
+      throw new Error(`Unexpected LibRaw output (${channels} channels).`);
+    const data16 = rawData instanceof Uint16Array ? rawData
+      : Uint16Array.from(rawData, (v) => v * 257);
+    const orientation = rawFlipToExifOrientation(meta?.flip);
+    const sensor = meta?.width
+      ? orientedDimensions(meta.width, meta.height, orientation)
+      : { width: w, height: h };
+    const cap = options.longEdge && options.longEdge > 0
+      ? Math.min(options.longEdge, 8000) : 8000;
+    const canvas = await workingCopyCanvas(data16, w, h, channels, cap);
+    return {
+      dataUrl: canvas.toDataURL("image/jpeg", 0.98),
+      width: canvas.width, height: canvas.height,
+      fullWidth: sensor.width, fullHeight: sensor.height,
     };
   }, options.signal);
 }
