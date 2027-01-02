@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import {
-  COOKIE, authFailureLimit, clearAuthFailures, cookieOptions, csrfGuard,
-  hashPassword, legacyPasswordMatches, passwordPolicyError, recordAuthFailure,
+  COOKIE, cookieOptions, csrfGuard,
+  hashPassword, legacyPasswordMatches, passwordPolicyError, releaseAuthAttempt,
+  reserveAuthAttempt,
   setupNeeded, tooManyRequests, userAgentOf, validEmail, verifyPassword,
 } from "@/lib/auth";
 import {
@@ -33,24 +34,38 @@ export async function POST(req: Request) {
   const policy = passwordPolicyError(pw, email);
   if (policy) return NextResponse.json({ error: policy }, { status: 400 });
 
-  const failures = await authFailureLimit(req, "claim", email, 8);
+  const failures = await reserveAuthAttempt(req, "claim", email, 8);
   if (failures.limited) return tooManyRequests(failures.retryAfterSeconds);
-  const ipFailures = await authFailureLimit(req, "claim-ip", "", 20);
-  if (ipFailures.limited) return tooManyRequests(ipFailures.retryAfterSeconds);
-
-  if (await ownerExists().catch(() => false))
+  const ipFailures = await reserveAuthAttempt(req, "claim-ip", "", 20);
+  if (ipFailures.limited) {
+    await releaseAuthAttempt(req, "claim", email, failures);
+    return tooManyRequests(ipFailures.retryAfterSeconds);
+  }
+  const release = async () => {
+    await releaseAuthAttempt(req, "claim", email, failures);
+    await releaseAuthAttempt(req, "claim-ip", "", ipFailures);
+  };
+  // Fail closed on owner-state read errors.
+  let alreadyClaimed: boolean;
+  try { alreadyClaimed = await ownerExists(); }
+  catch (e) {
+    await release();
+    logServerError("claim-owner-check", e);
+    return NextResponse.json(
+      { error: "Claiming is temporarily unavailable. Your existing library is unchanged." },
+      { status: 503 });
+  }
+  if (alreadyClaimed) {
+    await release();
     return NextResponse.json({ error: "The owner library has already been claimed." }, { status: 409 });
-  if (!legacyPasswordMatches(legacyPw)) {
-    await recordAuthFailure(req, "claim", email);
-    await recordAuthFailure(req, "claim-ip", "");
+  }
+  if (!legacyPasswordMatches(legacyPw))
     return NextResponse.json(
       { error: "That current Darkroom password did not match, so nothing was claimed." },
       { status: 401 });
-  }
   try {
     const existing = await findUserByEmail(email);
     if (existing && !(await verifyPassword(pw, existing.passwordHash))) {
-      await recordAuthFailure(req, "claim", email);
       return NextResponse.json(
         { error: "Those details did not match an account that can claim the library." },
         { status: 409 });
@@ -61,7 +76,7 @@ export async function POST(req: Request) {
       existingUserId: existing?.id,
       expectedPasswordHash: existing?.passwordHash,
     });
-    await clearAuthFailures(req, "claim", email);
+    await release();
     const res = NextResponse.json({ ok: true, user: publicUser(user), migrated });
     res.cookies.set(COOKIE, await createSession(user.id, { userAgent: userAgentOf(req) }), cookieOptions);
     return res;

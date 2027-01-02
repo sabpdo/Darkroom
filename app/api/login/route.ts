@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import {
-  COOKIE, authFailureLimit, clearAuthFailures, cookieOptions, csrfGuard,
-  emailVerificationRequired, legacyPasswordMatches, recordAuthFailure,
+  COOKIE, cookieOptions, csrfGuard,
+  emailVerificationRequired, legacyPasswordMatches, releaseAuthAttempt,
+  reserveAuthAttempt,
   sendAuthEmail, setupNeeded, tooManyRequests, userAgentOf,
   verifyAgainstDummy, verifyPassword,
 } from "@/lib/auth";
@@ -31,38 +32,42 @@ export async function POST(req: Request) {
   const pw = String(body.value.password || "");
   const identifier = email || "legacy";
 
-  const failures = await authFailureLimit(req, "login", identifier, 10);
+  const failures = await reserveAuthAttempt(req, "login", identifier, 10);
   if (failures.limited) return tooManyRequests(failures.retryAfterSeconds);
-  const ipFailures = await authFailureLimit(req, "login-ip", "", 30);
-  if (ipFailures.limited) return tooManyRequests(ipFailures.retryAfterSeconds);
+  const ipFailures = await reserveAuthAttempt(req, "login-ip", "", 30);
+  if (ipFailures.limited) {
+    await releaseAuthAttempt(req, "login", identifier, failures);
+    return tooManyRequests(ipFailures.retryAfterSeconds);
+  }
+  const release = async () => {
+    await releaseAuthAttempt(req, "login", identifier, failures);
+    await releaseAuthAttempt(req, "login-ip", "", ipFailures);
+  };
 
   try {
     if (body.value.legacy || !email) {
-      if (await ownerExists())
+      if (await ownerExists()) {
+        await release();
         return NextResponse.json(
           { error: "Log in with your account email and password." }, { status: 403 });
-      if (!legacyPasswordMatches(pw)) {
-        await recordAuthFailure(req, "login", identifier);
-        await recordAuthFailure(req, "login-ip", "");
-        return NextResponse.json({ error: "That password did not match. Try again." }, { status: 401 });
       }
-      await clearAuthFailures(req, "login", identifier);
+      if (!legacyPasswordMatches(pw))
+        return NextResponse.json({ error: "That password did not match. Try again." }, { status: 401 });
+      await release();
       const res = NextResponse.json({ ok: true, user: publicUser(legacyUser()), claimAvailable: true });
       res.cookies.set(COOKIE, await createSession(LEGACY_USER_ID, { userAgent: userAgentOf(req) }), cookieOptions);
       return res;
     }
 
-    const user = await findUserByEmail(email).catch(() => null);
+    const user = await findUserByEmail(email);
     const ok = user ? await verifyPassword(pw, user.passwordHash)
       : await verifyAgainstDummy(pw).then(() => false);
-    if (!user || !ok) {
-      await recordAuthFailure(req, "login", identifier);
-      await recordAuthFailure(req, "login-ip", "");
+    if (!user || !ok)
       return NextResponse.json({ error: "That email and password did not match. Try again." }, { status: 401 });
-    }
     if (!user.emailVerified && emailVerificationRequired()) {
       // Correct password, unverified address: send a fresh link (the
       // token creation invalidates older ones) and explain.
+      await release(); // correct password: not a failure
       const token = await createAuthToken(user.id, "verify-email", 24 * 3600_000);
       await sendAuthEmail(req, "verify-email", email, token);
       return NextResponse.json(
@@ -70,7 +75,7 @@ export async function POST(req: Request) {
           verificationRequired: true },
         { status: 403 });
     }
-    await clearAuthFailures(req, "login", identifier);
+    await release();
     await touchLastLogin(user.id).catch(() => {});
     const res = NextResponse.json({ ok: true, user: publicUser(user) });
     res.cookies.set(COOKIE, await createSession(user.id, { userAgent: userAgentOf(req) }), cookieOptions);

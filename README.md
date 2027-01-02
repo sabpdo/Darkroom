@@ -266,3 +266,7 @@ The owner account publishes directly into photography portfolio chapters. The pu
 - **Sync only if env is set**: cloud sync, shared albums, and publishing exist only when the storage variables are configured
 - **Display P3 is approximate**: the canvas pipeline is sRGB-based, so sRGB is the accurate export path
 - **Export caps**: pixel-level edits cap export at 3000px on the long edge so phones stay responsive, except native re-decodes of retained RAW originals, which export at native size within the device pixel-area budget; basic edits export up to 4000px. The Map stage is a schematic plot of GPS coordinates, not a street-map tile service
+
+## Audit hardening (Jan 2027)
+
+Owner bootstrap/claim and auth rate limits fail closed and reserve atomically; catalog restore requires confirmation with a backup download and undo snapshot; float rendering is area-budgeted by device with cooperative cancellation; segmentation is SRI-verified and revision-pinned under CSP; publish is payload-scoped idempotent with deterministic ids/blobs; history/snapshots are byte-pruned; RAW originals are retained before working copies with server verification; imports are byte-bounded with content-hash duplicate detection; saves flush on pagehide/logout; uploads reserve quota before bytes move; private photos revalidate instead of immutable caching. iPhone Safari and real CR2 device checks remain Sabrina's to verify.

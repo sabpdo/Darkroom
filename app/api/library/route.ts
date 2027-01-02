@@ -6,6 +6,7 @@ import {
   saveUserLibraryDelta, saveUserLibraryVersioned,
 } from "@/lib/accounts";
 import { logServerError, readJsonBody } from "@/lib/server-store";
+import { validateDelta } from "@/lib/library-delta";
 export const dynamic = "force-dynamic";
 
 /* Each account reads and writes only its own library row.
@@ -64,8 +65,7 @@ export async function PUT(req: Request) {
   const preserveRemovedBlobs = payload?.preserveRemovedBlobs === true;
   if (payload && typeof payload === "object" && payload.delta) {
     const delta = payload.delta;
-    if (!Number.isFinite(Number(delta.baseVersion)) || !delta.sections
-        || typeof delta.sections !== "object")
+    if (validateDelta(delta))
       return NextResponse.json({ error: "That catalog could not be saved." }, { status: 400 });
     try {
       const result = await saveUserLibraryDelta(user,
