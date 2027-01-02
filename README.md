@@ -33,14 +33,14 @@
 
 Darkroom is my private photo workspace in the browser: the place photos go between the camera and my [photography portfolio](https://sabrina-photography.vercel.app). It is organized as three stages — **Cull** to find the keepers, **Edit** to make them yours, and **Deliver** to export, print, and publish — with Map, Book, and Slideshow living inside Deliver.
 
-Editing is non-destructive and built around circle sliders: drag around a dial to change exposure, color, and everything else, or start from a preset and blend it in with an Amount slider. Originals are never modified, every step lands in history, and the owner account can publish finished photos straight into portfolio chapters with their cover crop synced.
+Editing is non-destructive and built around stacked sliders with hollow circle thumbs, or start from a preset and blend it in with an Amount slider. Originals are never modified, every step lands in history, and the owner account can publish finished photos straight into portfolio chapters with their cover crop synced.
 
 Live at [photo-darkroom.vercel.app](https://photo-darkroom.vercel.app). Accounts are private: each person gets an isolated library, and only the owner can publish to the portfolio.
 
 ### Key Capabilities
 
 - **Cull**: grid, single, compare, and survey views with ratings, pick/reject flags, and keyboard flow
-- **Edit**: a full non-destructive edit stack driven by circle sliders, presets, and looks
+- **Edit**: a full non-destructive edit stack driven by sliders, presets, and looks
 - **Deliver**: batch export, print layouts, book spreads, and slideshows
 - **Publish**: send finished photos to the photography portfolio, cover crop included
 - **Private libraries**: per-account storage, with an honest on-device mode when cloud storage is not connected
@@ -60,7 +60,7 @@ Live at [photo-darkroom.vercel.app](https://photo-darkroom.vercel.app). Accounts
 
 ### Edit
 
-- **Circle sliders**: the adjustment UI is a set of dials — drag around the circle, with fine control near the center
+- **Sliders**: label and value on one line, thin track full width below, hollow circle thumb; drag the number to scrub, click it to type
 - **Presets and looks**: start from a preset and blend it with the Amount slider; save, apply, and delete your own presets, export and import them as JSON, and copy/paste settings between photos
 - **Basic panel**: temperature/tint, exposure, contrast, highlights/shadows/whites/blacks, texture/clarity/dehaze, vibrance/saturation
 - **Tone curve**: point curve for RGB and individual R/G/B channels
@@ -157,15 +157,15 @@ Names only — real values live in Vercel, never in this repo.
 | `BLOB_READ_WRITE_TOKEN` | Read-write token **from that same private store**; required for client-direct retained originals over ~4.4 MB (OIDC alone cannot mint upload tokens). If it names a different store than `BLOB_STORE_ID`, the token wins on every path and only OIDC thumbnails turn off | For retained RAW/oversized originals |
 | `PORTFOLIO_BLOB_READ_WRITE_TOKEN` | Token for the public Blob store used by the photography portfolio, so published copies get a public URL | For Publish |
 | `PORTFOLIO_DATABASE_URL` | Portfolio database connection, if separate | Optional |
-| `DARKROOM_SIGNUP_MODE` | `open`, `allowlist`, or `closed` (default: allowlist when one is set, else open) | Optional |
+| `DARKROOM_SIGNUP_MODE` | `open`, `allowlist`, or `closed` (default: closed, or allowlist when one is set; open is explicit opt-in) | Optional |
 | `DARKROOM_SIGNUP_ALLOWLIST` | Comma-separated emails and/or `@domain` entries allowed to sign up | Optional |
 | `DARKROOM_MAX_ACCOUNTS` | Total account cap (default 100, `0` = unlimited) | Optional |
 | `RESEND_API_KEY` + `DARKROOM_EMAIL_FROM` | Send email-verification and password-reset links via Resend; setting both turns verification on for new accounts | For verification/reset |
 | `DARKROOM_APP_URL` | Public base URL used in verification/reset links | Optional |
 | `DARKROOM_REQUIRE_EMAIL_VERIFICATION` | `1` forces verification even if mail delivery is broken | Optional |
-| `DARKROOM_LIBRARY_MAX_BYTES` | Library save body cap (default 8 MB) | Optional |
+| `DARKROOM_LIBRARY_MAX_BYTES` | Library save body cap (default 16 MB; delta saves are far smaller) | Optional |
 | `DARKROOM_MAX_IMAGE_PIXELS` | Upload pixel cap (default 80 MP) | Optional |
-| `DARKROOM_USER_STORAGE_MAX_BYTES` | Per-account private-blob quota (`0`/unset = off) | Optional |
+| `DARKROOM_USER_STORAGE_MAX_BYTES` | Per-account private-blob quota (default 2 GB, owner 20 GB; `0` = off) | Optional |
 
 Uploads through the server are capped near Vercel's roughly 4.5 MB request limit; larger photos re-encode at original dimensions first and only downscale when needed (the import summary says so). Original RAW/oversized files (up to 150 MB) upload client-direct from the browser to the private store with a scoped signed token, bypassing the serverless cap; the server then range-reads the head bytes, checks magic bytes against the extension and the stored size, and deletes mismatches before recording the original as retained (quota-reserved before the token is minted). Without a read-write token from the same private store the photo is labeled as not retained (OIDC alone cannot mint client upload tokens, and when a token names a different store than the OIDC connection the token wins on every path, so uploads and verification cannot split). A verified original is claimed at verify time, so the 24h unclaimed-upload sweep can never delete it while its library save is pending; failed/cancelled uploads release their quota reservation immediately. Uploads refuse a public store on purpose — originals only ever go to the private store.
 
@@ -183,10 +183,17 @@ Darkroom/
 │   ├── manifest.ts   # PWA manifest
 │   ├── opengraph-image.tsx
 │   └── globals.css   # Site styles
-└── lib/
-    ├── types.ts      # Library, photo, edits, preset, and mask types
-    ├── render.ts     # Canvas render pipeline shared by preview and export
-    └── audit.ts      # Library integrity checks
+├── lib/
+│   ├── types.ts          # Library, photo, edits, preset, and mask types
+│   ├── render.ts         # Canvas render pipeline shared by preview and export
+│   ├── audit.ts          # EXIF/GPS parsing, catalog backup, PDF, export naming
+│   ├── exif-write.ts     # EXIF embedding for exported JPEGs
+│   ├── rawdecode.ts      # LibRaw WASM decode (working copy + native export)
+│   ├── segment.ts        # SegFormer masks (SRI-verified CDN bundle)
+│   ├── library-delta.ts  # Delta saves + three-way catalog merge (pure)
+│   ├── accounts.ts       # Accounts, libraries, quota/orphan tracking
+│   └── server-store.ts   # Blob/photo serving, sniffing, metadata stripping
+└── tests/                # node --test unit/regression tests (CI runs them)
 ```
 
 ---
@@ -268,5 +275,7 @@ The owner account publishes directly into photography portfolio chapters. The pu
 - **Export caps**: pixel-level edits cap export at 3000px on the long edge so phones stay responsive, except native re-decodes of retained RAW originals, which export at native size within the device pixel-area budget; basic edits export up to 4000px. The Map stage is a schematic plot of GPS coordinates, not a street-map tile service
 
 ## Audit hardening (Jan 2027)
+
+Audit 1-33 pass: orphan-retry quota release, preserved-blob grace sweep, retention/decode caps aligned at 150 MB, import cancel aborts upload+decode, batch-aware rate limits, catalog merge via local merge + delta (no double-catalog 413), CSP without a script CDN, export EXIF/filename restored with a native-decode cache, and a mobile layout pass (bottom chrome, reference/compare panes, crop height, login/import/deliver at 320px, landscape two-column edit, scrolling menus).
 
 Owner bootstrap/claim and auth rate limits fail closed and reserve atomically; catalog restore requires confirmation with a backup download and undo snapshot; float rendering is area-budgeted by device with cooperative cancellation; segmentation is SRI-verified and revision-pinned under CSP; publish is payload-scoped idempotent with deterministic ids/blobs; history/snapshots are byte-pruned; RAW originals are retained before working copies with server verification; imports are byte-bounded with content-hash duplicate detection; saves flush on pagehide/logout; uploads reserve quota before bytes move; private photos revalidate instead of immutable caching. iPhone Safari and real CR2 device checks remain Sabrina's to verify: large-RAW import/native export on a real iPhone is **unverified** (mitigations in place — original retained before decode, half-size decode and 2000px working copy on constrained devices, chunked multipart original upload, skipped whole-file hash over 30 MB — but no device test has confirmed memory headroom).

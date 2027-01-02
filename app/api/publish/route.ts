@@ -103,9 +103,6 @@ export async function POST(req: Request) {
   if (!user.isOwner) return ownerOnly();
   if (!publishConfigured())
     return NextResponse.json({ error: "Publishing is not set up yet. Your photos stay here." }, { status: 501 });
-  const limit = await rateLimit(req, "publish", user.id, 60, 3600_000);
-  if (limit.limited) return tooManyRequests(limit.retryAfterSeconds);
-
   const body = await readJsonBody(req, 24_000_000);
   if ("error" in body) {
     return body.error === "too-large"
@@ -118,6 +115,10 @@ export async function POST(req: Request) {
     return NextResponse.json(
       { error: "Publish at most 20 photos at a time." }, { status: 400 });
   const items: any[] = Array.isArray(payload?.photos) ? payload.photos : [];
+  // A batch counts per photo, not per request.
+  const limit = await rateLimit(req, "publish", user.id, 240, 3600_000,
+    Math.max(1, items.length));
+  if (limit.limited) return tooManyRequests(limit.retryAfterSeconds);
   const rawKey = String(payload?.idempotencyKey || "").slice(0, 200);
   // Scope the key to this user AND this exact payload: the same queue id
   // replayed with different photos is a different publish, never a

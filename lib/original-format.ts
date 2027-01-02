@@ -103,3 +103,6 @@ export function originalBytesMatchExtension(
       return false;
   }
 }
+
+/** Retained-original size cap; decode cap matches (lib/rawdecode.ts). */
+export const MAX_ORIGINAL_BYTES = 150_000_000;

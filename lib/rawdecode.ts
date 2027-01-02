@@ -23,7 +23,7 @@
 import {
   clamp, fnv1a64, importColorNote, linearToSrgb, orientedDimensions,
   rawFlipToExifOrientation, srgbToLinear,
-} from "./image-core";
+} from "./image-core.ts";
 
 export type RawDecodeResult = {
   dataUrl: string; // working-copy JPEG, long edge <= 3000px
@@ -52,7 +52,10 @@ export type RawDecodeResult = {
 
 export const RAW_WORKING_LONG_EDGE = 3000;
 const WORKING_LONG_EDGE = RAW_WORKING_LONG_EDGE;
-const MAX_RAW_BYTES = 120_000_000;
+/* Aligned with the 150 MB retained-original cap
+ * (lib/original-verify.ts): a retained file must always be
+ * decodable for native export, never retained-but-undecodable. */
+export const MAX_RAW_BYTES = 150_000_000;
 /** No 16-bit cache is retained (nothing consumed it; it only held RAM). */
 const RAW_CACHE_MAX_BYTES = 0;
 
@@ -131,11 +134,14 @@ const abortError = () => {
 
 async function decodeOnce(
   LibRaw: any, buffer: ArrayBuffer, halfSize: boolean, metadataOnly = false,
+  transfer = false,
 ): Promise<{ meta: any; img: any }> {
   const raw = new LibRaw();
   try {
     // Copy: open() transfers (detaches) the buffer it is given.
-    await raw.open(new Uint8Array(buffer.slice(0)), {
+    // Callers that will never reuse the buffer (native export) pass
+    // transfer to skip a second full-size copy on phones.
+    await raw.open(new Uint8Array(transfer ? buffer : buffer.slice(0)), {
       ...LIBRAW_SETTINGS, halfSize,
     });
     const meta = await raw.metadata();
@@ -286,6 +292,7 @@ export async function decodeRawToJpeg(
     // Normalise to 16-bit samples whatever the wrapper returned.
     const data16 = rawData instanceof Uint16Array ? rawData
       : Uint16Array.from(rawData, (v) => v * 257);
+    if (options.signal?.aborted) throw abortError();
     const canvas = await workingCopyCanvas(data16, w, h, channels,
       constrained ? 2000 : WORKING_LONG_EDGE);
 
@@ -351,7 +358,8 @@ export async function decodeRawNative(
     const LibRaw = mod.default || mod;
     // Constrained devices decode half-size: a full 16-bit sensor
     // buffer plus canvas can OOM a phone tab (unverified on iPhone).
-    const { meta, img } = await decodeOnce(LibRaw, buffer, Boolean(options.constrained));
+    const { meta, img } = await decodeOnce(LibRaw, buffer,
+      Boolean(options.constrained), false, true);
     const { width: w, height: h } = img as { width: number; height: number };
     const rawData = img.data as Uint8Array | Uint16Array;
     const channels = Math.round(rawData.length / (w * h));

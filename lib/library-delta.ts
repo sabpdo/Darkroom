@@ -158,3 +158,77 @@ export function validateDelta(delta: any): string {
   }
   return "";
 }
+
+/* Three-way per-item merge: base is what the client last loaded,
+ * current is what is stored now, incoming is the client's save. Items
+ * changed on only one side take that side; additions from both sides
+ * union; deletions stick unless the other side edited the item; items
+ * edited on both sides keep the incoming copy and are reported as
+ * conflicts so the client can surface them instead of losing work
+ * silently. */
+const stable = (value: unknown): string => JSON.stringify(value ?? null);
+function mergeById<T extends Record<string, any>>(
+  base: T[], current: T[], incoming: T[], keyOf: (item: T) => string,
+  conflicts: string[], label: string,
+): T[] {
+  const baseMap = new Map(base.map((item) => [keyOf(item), item]));
+  const currentMap = new Map(current.map((item) => [keyOf(item), item]));
+  const incomingMap = new Map(incoming.map((item) => [keyOf(item), item]));
+  const keys = new Set([...baseMap.keys(), ...currentMap.keys(), ...incomingMap.keys()]);
+  const merged: T[] = [];
+  for (const key of keys) {
+    const b = baseMap.get(key), c = currentMap.get(key), i = incomingMap.get(key);
+    if (i && c) {
+      if (stable(i) === stable(b)) merged.push(c);
+      else if (stable(c) === stable(b) || stable(c) === stable(i)) merged.push(i);
+      else {
+        const newer = Number(i.updatedAt || 0) >= Number(c.updatedAt || 0) ? i : c;
+        merged.push(newer);
+        conflicts.push(`${label}:${key}`);
+      }
+    } else if (i && !c) {
+      if (!b) merged.push(i); // added by incoming
+      else if (stable(i) !== stable(b)) { merged.push(i); conflicts.push(`${label}:${key}`); }
+      // unchanged incoming + deleted in current = deletion stands
+    } else if (c && !i) {
+      if (!b) merged.push(c); // added by current
+      else if (stable(c) !== stable(b)) { merged.push(c); conflicts.push(`${label}:${key}`); }
+      // unchanged current + deleted in incoming = deletion stands
+    }
+  }
+  // Preserve incoming order first, then current-only additions.
+  const order = new Map<string, number>();
+  incoming.forEach((item, index) => order.set(keyOf(item), index));
+  current.forEach((item, index) => {
+    if (!order.has(keyOf(item))) order.set(keyOf(item), incoming.length + index);
+  });
+  return merged.sort((a, b) => (order.get(keyOf(a)) || 0) - (order.get(keyOf(b)) || 0));
+}
+export function mergeLibraries(
+  base: Library, current: Library, incoming: Library,
+): { library: Library; conflicts: string[] } {
+  const conflicts: string[] = [];
+  const byId = (item: any) => String(item.id);
+  const catalogName = incoming.catalogName === base.catalogName
+    ? current.catalogName : incoming.catalogName;
+  return {
+    conflicts,
+    library: {
+      ...incoming,
+      catalogName,
+      collections: mergeById(base.collections, current.collections, incoming.collections, byId, conflicts, "collection"),
+      photos: mergeById(base.photos, current.photos, incoming.photos, byId, conflicts, "photo"),
+      presets: mergeById(base.presets, current.presets, incoming.presets, byId, conflicts, "preset"),
+      publishQueue: mergeById(base.publishQueue, current.publishQueue, incoming.publishQueue, byId, conflicts, "queue"),
+      coverCrops: mergeById(base.coverCrops, current.coverCrops, incoming.coverCrops,
+        (item: any) => `${item.targetType}:${item.targetId}`, conflicts, "cover"),
+      sharedAlbums: mergeById(base.sharedAlbums || [], current.sharedAlbums || [],
+        incoming.sharedAlbums || [], byId, conflicts, "album"),
+      backups: mergeById(base.backups || [], current.backups || [],
+        incoming.backups || [], byId, conflicts, "backup"),
+      trash: mergeById(base.trash || [], current.trash || [],
+        incoming.trash || [], byId, conflicts, "trash"),
+    },
+  };
+}
+

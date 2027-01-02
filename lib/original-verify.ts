@@ -12,7 +12,8 @@ import { logServerError, privateBlobOptions } from "./server-store";
  * and confirm the stored size. A mismatch is deleted on the spot —
  * the private store never becomes arbitrary-file storage under a
  * photo extension. */
-export const MAX_ORIGINAL_BYTES = 150_000_000;
+export { MAX_ORIGINAL_BYTES } from "./original-format";
+import { MAX_ORIGINAL_BYTES } from "./original-format";
 const HEAD_BYTES = 65_536;
 
 const privateToken = privateBlobOptions;

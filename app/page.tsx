@@ -11,10 +11,13 @@ import {
 import { cropFractionsFor, displayToFullFrame, fullFrameToDisplay, loadImage, maskOverlayUrl, renderEdited } from "@/lib/render";
 import { SEG_DOWNLOAD_MB, segmentPhoto, segmenterLoaded, type SegLabelMask } from "@/lib/segment";
 import { CollectionCoverPanel, ColorWheel, EditedPreview, Histogram, PublishQueuePanel, Range, Section, SectionGroup, ToneCurve, type Section as PortfolioSection } from "./panels";
-import { computeDelta, deltaBytes, deltaIsEmpty, stripForWire } from "@/lib/library-delta";
+import { computeDelta, deltaBytes, deltaIsEmpty, mergeLibraries, stripForWire } from "@/lib/library-delta";
+import { embedJpegExif, exportExifFromPhoto } from "@/lib/exif-write";
 import { buildZip } from "@/lib/zip";
 import { RAW_ACCEPT, RAW_EXTENSIONS, isRawFilename } from "@/lib/raw-formats";
 import { safeOriginalFilename } from "@/lib/original-format";
+import { Walkthrough } from "./walkthrough";
+import { modalOpen, useFocusTrap } from "@/lib/use-focus-trap";
 
 /* Darkroom: Sabrina's private photo workspace. Stages are Cull / Edit /
    Deliver (Map, Book, Slideshow and Print live inside Deliver / the more
@@ -87,15 +90,22 @@ const icon = {
   auto: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 3v18",
   dropper: "M14.5 3.5a2.1 2.1 0 0 1 3 0l3 3a2.1 2.1 0 0 1 0 3l-1.2 1.2-6-6zM12.3 5.7l6 6-6.8 6.8H6v-5.5zM6 18.5 3 21",
 };
-/* Darkroom mark: an enlarger lamp cone over a print tray, one copper
-   safelight wedge. Original line icon; matches favicon/manifest icons. */
+/* Darkroom mark: a plump enlarger bell lamp with a little bow, its
+   safelight cone falling on a landscape print in the tray. Original
+   drawn icon; matches favicon/manifest/home-screen icons. */
 const LogoMark = ({ size = 34 }: { size?: number }) => (
   <svg width={size} height={size} viewBox="0 0 64 64" aria-hidden="true">
-    <path className="logo-wedge" d="M32 30 20 50h24z" fill="#D08B5B" />
-    <g fill="none" stroke="currentColor" strokeWidth="3.6" strokeLinecap="square">
-      <path d="M14 12h36M20 12l4 10h16l4-10M32 22v4" />
-      <path d="M10 50h44M14 57h36" />
-    </g>
+    <path className="logo-wedge" d="M27.25 27h9.5L45 45H19z" fill="#E8A87C" opacity=".55" />
+    <circle cx="32" cy="7" r="2.6" fill="#E8A87C" />
+    <path d="M22.75 16a9.25 7.5 0 0 1 18.5 0L44 25.5H20z" fill="#FAF6EF" stroke="currentColor" strokeWidth="2.4" strokeLinejoin="round" />
+    <path d="M40.75 11L37 8.75l.25 4.5zM40.75 11l3.5-2.5.5 4.5z" fill="#E8A0B4" />
+    <circle cx="40.75" cy="11" r="1.3" fill="#D97E9B" />
+    <rect x="19.75" y="23.75" width="24.5" height="4.5" rx="2.25" fill="#B4552D" />
+    <rect x="28.25" y="25" width="7.5" height="2.25" rx="1.1" fill="#FFD9A8" />
+    <rect x="17.5" y="44.5" width="29" height="9" rx="2.25" fill="#FFFDF8" stroke="currentColor" strokeWidth="2" />
+    <circle cx="38.75" cy="48" r="1.7" fill="#B4552D" />
+    <path d="M20 52l7-3.75L34 52zM29.5 52l7.5-3 6.5 3z" fill="#7A8450" />
+    <rect x="14.75" y="55.5" width="34.5" height="3" rx="1.5" fill="#D08B5B" />
   </svg>
 );
 
@@ -110,41 +120,6 @@ const isEditableTarget = (t: EventTarget | null): boolean => {
     || el.tagName === "SELECT" || el.isContentEditable
     || el.closest?.("[contenteditable='true']")));
 };
-const modalOpen = (): boolean =>
-  typeof document !== "undefined"
-  && Boolean(document.querySelector("[aria-modal='true']"));
-const FOCUSABLE = "a[href],button:not([disabled]),input:not([disabled]):not([type='hidden']),"
-  + "select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex='-1'])";
-/* Focus trap + restore for dialogs and overlay sheets. On open, focus
-   moves to the first control (or the container); Tab/Shift+Tab cycle
-   inside; on close, focus returns to whatever opened it. */
-function useFocusTrap(ref: React.RefObject<HTMLElement | null>, active: boolean) {
-  useEffect(() => {
-    if (!active) return;
-    const node = ref.current;
-    if (!node) return;
-    const previous = document.activeElement as HTMLElement | null;
-    const focusables = () => [...node.querySelectorAll<HTMLElement>(FOCUSABLE)]
-      .filter((el) => el.offsetParent !== null || el === document.activeElement);
-    const first = node.querySelector<HTMLElement>("[data-autofocus]")
-      || focusables()[0] || node;
-    if (!node.contains(document.activeElement)) first.focus({ preventScroll: true });
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Tab") return;
-      const items = focusables();
-      if (!items.length) { e.preventDefault(); node.focus({ preventScroll: true }); return; }
-      const idx = items.indexOf(document.activeElement as HTMLElement);
-      if (e.shiftKey && idx <= 0) { e.preventDefault(); items[items.length - 1].focus(); }
-      else if (!e.shiftKey && idx === items.length - 1) { e.preventDefault(); items[0].focus(); }
-      else if (idx === -1) { e.preventDefault(); items[0].focus(); }
-    };
-    node.addEventListener("keydown", onKey);
-    return () => {
-      node.removeEventListener("keydown", onKey);
-      if (previous && document.contains(previous)) previous.focus({ preventScroll: true });
-    };
-  }, [ref, active]);
-}
 /* Arrow-key navigation for tablists and menus (roving focus, Home/End,
    wrap-around). Tabs activate on arrow, per the ARIA tabs pattern. */
 const arrowNav = (selector: string, activate: boolean) =>
@@ -167,78 +142,6 @@ const arrowNav = (selector: string, activate: boolean) =>
 const tabListKeys = arrowNav("[role='tab']", true);
 const menuKeys = arrowNav("[role='menuitem'],[role='menuitemradio'],[role='menuitemcheckbox']", false);
 const groupKeys = arrowNav("button:not([disabled]),a[href]", false);
-
-/* ---------------- walkthrough ----------------
-   Click-through intro shown on first open; replay from More > Walkthrough,
-   or preview from the login screen. Plain pages, drawn icons only. */
-const TOUR_STEPS: { icon: string; title: string; body: string; points: [string, string][] }[] = [
-  { icon: "aperture", title: "Welcome to Darkroom",
-    body: "Your private place to sort, edit, and share your photos. It works in three stages, and your originals are never changed.",
-    points: [["grid", "Cull — pick the keepers"], ["sliders", "Edit — make them yours"], ["send", "Deliver — export and share"]] },
-  { icon: "grid", title: "Cull: find the keepers",
-    body: "Import a shoot, then move fast. Rate with the number keys, flag picks and rejects, and compare near-duplicates side by side.",
-    points: [["star", "1–5 to rate, P to pick, X to reject"], ["compare", "Compare and Survey views for close calls"], ["folder", "Collections and folders to stay organized"]] },
-  { icon: "sliders", title: "Edit: shape the photo",
-    body: "Start from a preset and blend it with the Amount slider, or work the circle sliders yourself — light, color, curve, crop, and masks.",
-    points: [["sparkle", "Presets you can dial up or down"], ["eye", "Hold to see the original, any time"], ["history", "History and snapshots if you change your mind"]] },
-  { icon: "send", title: "Deliver: send it out",
-    body: "Export finished photos at the size you need, print them, build a book or slideshow, or publish straight to your portfolio.",
-    points: [["download", "Export with size and watermark options"], ["book", "Books, slideshows, and prints"], ["pin", "A map of where your photos were taken"]] },
-  { icon: "lock", title: "Your photos stay yours",
-    body: "Edits sit on top of the original file, so nothing is ever overwritten. Your library is private to your account, and Backup saves a copy of your catalog.",
-    points: [["check", "Non-destructive, always undoable"], ["lock", "Private library, your account only"], ["history", "Replay this tour from the More menu"]] },
-];
-function Walkthrough({ onClose, onTrySample }: { onClose: () => void; onTrySample?: () => void }) {
-  const [step, setStep] = useState(0);
-  const cardRef = useRef<HTMLDivElement>(null);
-  useFocusTrap(cardRef, true);
-  const last = step === TOUR_STEPS.length - 1;
-  const cur = TOUR_STEPS[step];
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-      else if (e.key === "ArrowRight") setStep((v) => Math.min(TOUR_STEPS.length - 1, v + 1));
-      else if (e.key === "ArrowLeft") setStep((v) => Math.max(0, v - 1));
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-  return (
-    <div className="tour-scrim" onClick={onClose}>
-      <div ref={cardRef} className="tour-card" role="dialog" aria-modal="true"
-        aria-labelledby="tour-title" tabIndex={-1}
-        onClick={(e) => e.stopPropagation()}>
-        <button type="button" className="tour-skip" onClick={onClose}>Skip</button>
-        <div className="tour-art" key={step}>
-          <span className="tour-ring"><I d={icon[cur.icon as keyof typeof icon]} size={44} /></span>
-        </div>
-        <h2 id="tour-title">{cur.title}</h2>
-        <p>{cur.body}</p>
-        <ul className="tour-points">
-          {cur.points.map(([ic, text]) => (
-            <li key={text}><I d={icon[ic as keyof typeof icon]} size={16} /><span>{text}</span></li>
-          ))}
-        </ul>
-        <div className="tour-dots" aria-hidden="true">
-          {TOUR_STEPS.map((_, i) => <span key={i} className={i === step ? "on" : ""} />)}
-        </div>
-        <div className="tour-nav">
-          <button type="button" className="btn ghost" disabled={step === 0}
-            onClick={() => setStep(step - 1)}>Back</button>
-          {last && onTrySample ? (
-            <button type="button" className="btn grow" autoFocus
-              onClick={() => { onClose(); onTrySample(); }}>Try with sample photos</button>
-          ) : (
-            <button type="button" className="btn grow" autoFocus
-              onClick={() => (last ? onClose() : setStep(step + 1))}>
-              {last ? "Start" : "Next"}</button>
-          )}
-        </div>
-        <p className="tour-count" role="status">Step {step + 1} of {TOUR_STEPS.length}</p>
-      </div>
-    </div>
-  );
-}
 
 type ThemePref = "dark" | "light" | "system";
 /* UUIDs lead retained-original pathnames and the server only accepts
@@ -435,6 +338,15 @@ const downloadBlob = (blob: Blob, name: string): boolean => {
   } catch { return false; }
 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/* Export filename base: the original camera filename (IMG_1234)
+ * when known, so exports sort beside their originals; the display
+ * name only when there is no file name. */
+const exportBaseName = (photo: Photo): string => {
+  const raw = String((photo as any).fileName || (photo as any).originalName
+    || photo.name || "photo");
+  return raw.replace(/\.[^.]+$/, "").replace(/[^\w-]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "photo";
+};
 
 /* lib/audit.ts is optional / may land concurrently: load it dynamically and
    use whatever helpers it exports, with local fallbacks otherwise. */
@@ -869,6 +781,7 @@ export default function Page() {
   const [importPreview, setImportPreview] = useState<{ file: File; url: string; checked: boolean; dup: boolean }[] | null>(null);
   const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
   const importCancel = useRef(false);
+  const importAbortRef = useRef<AbortController | null>(null);
   const importGenRef = useRef(0);
   const importChainRef = useRef<Promise<void>>(Promise.resolve());
   const importQueuedRef = useRef(0);
@@ -1199,7 +1112,7 @@ export default function Page() {
           ? computeDelta(serverBaseRef.current, snapshot, serverVersionRef.current)
           : null;
         const useDelta = Boolean(tryDelta && !deltaIsEmpty(tryDelta)
-          && deltaBytes(tryDelta) < 2_000_000);
+          && deltaBytes(tryDelta) < 14_000_000);
         try {
           r = await fetch("/api/library", { method: "PUT",
             headers: { "Content-Type": "application/json" },
@@ -1214,15 +1127,44 @@ export default function Page() {
                     preserveRemovedBlobs: preserveRemovedRef.current }) });
           d = await r.json().catch(() => ({}));
           if (useDelta && r.status === 409) {
-            /* Version moved: full three-way merge PUT with the same
-             * snapshot; the merge logic below handles its response. */
-            r = await fetch("/api/library", { method: "PUT",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ library: stripForWire(snapshot),
-                baseVersion: serverVersionRef.current,
-                base: stripForWire(serverBaseRef.current || snapshot),
-                preserveRemovedBlobs: preserveRemovedRef.current }) });
-            d = await r.json().catch(() => ({}));
+            /* Version moved: merge locally (base/current/incoming)
+             * and send a delta against the new version. The old
+             * full merge PUT sent the catalog twice and 413'd on
+             * large catalogs; a delta only sends what changed. */
+            const serverLib = d.library
+              || (await (await fetch("/api/library")).json().catch(() => ({}))).library;
+            const serverVersion = Number(d.version);
+            if (serverLib && Number.isFinite(serverVersion)
+                && serverBaseRef.current) {
+              const merged = mergeLibraries(
+                stripForWire(serverBaseRef.current),
+                stripForWire(serverLib), stripForWire(snapshot));
+              const mergedDelta = computeDelta(serverLib, merged.library,
+                serverVersion);
+              if (deltaIsEmpty(mergedDelta)) {
+                r = new Response(JSON.stringify({ ok: true,
+                  version: serverVersion, merged: true,
+                  conflicts: merged.conflicts, library: merged.library }),
+                  { status: 200, headers: { "Content-Type": "application/json" } });
+              } else if (deltaBytes(mergedDelta) < 14_000_000) {
+                r = await fetch("/api/library", { method: "PUT",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ delta: mergedDelta,
+                    preserveRemovedBlobs: preserveRemovedRef.current }) });
+                const dd = await r.json().catch(() => ({}));
+                d = r.ok ? { ...dd, merged: true,
+                  conflicts: merged.conflicts, library: merged.library } : dd;
+              } else {
+                r = await fetch("/api/library", { method: "PUT",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ library: stripForWire(snapshot),
+                    baseVersion: serverVersionRef.current,
+                    base: stripForWire(serverBaseRef.current || snapshot),
+                    preserveRemovedBlobs: preserveRemovedRef.current }) });
+                d = await r.json().catch(() => ({}));
+              }
+              if (r.ok && d.merged && !d.library) d = { ...d, library: merged.library };
+            }
           }
         } catch {
           setSaveState("Saved on this device only \u2014 could not reach Darkroom");
@@ -1231,6 +1173,7 @@ export default function Page() {
         const changedDuring = libRef.current !== snapshot;
         if (r.ok) {
           conflictStreakRef.current = 0;
+          preserveRemovedRef.current = false;
           const conflicts: string[] = Array.isArray(d.conflicts) ? d.conflicts : [];
           if (d.merged && d.library && changedDuring) {
             /* Edits landed while saving: keep the old base/version so
@@ -1248,7 +1191,6 @@ export default function Page() {
           } else {
             if (Number.isFinite(Number(d.version))) serverVersionRef.current = Number(d.version);
             serverBaseRef.current = snapshot;
-            preserveRemovedRef.current = false;
             void idbPutMeta(idbKeyFor(user),
               { savedAt: Date.now(), baseVersion: serverVersionRef.current, dirty: false });
             setSaveState(conflicts.length ? "Saved to Darkroom with conflicts" : "Saved to Darkroom");
@@ -1907,6 +1849,18 @@ export default function Page() {
     setLib((l) => ({ ...l, photos: l.photos.map((p) => (p.id === id ? { ...p, ...patch } : p)) }));
   const patchMany = (ids: string[], patch: Partial<Photo> & Record<string, any>) =>
     setLib((l) => ({ ...l, photos: l.photos.map((p) => (ids.includes(p.id) ? { ...p, ...patch } : p)) }));
+  /* Preload the next photo in single/compare so auto-advance and
+   * arrow-key culling never land on a blank frame. */
+  useEffect(() => {
+    if (module !== "library" || cullView === "grid" || !activePhoto) return;
+    const idx = visible.findIndex((p) => p.id === activePhoto.id);
+    const next = visible[idx + 1];
+    if (next?.src && !next.src.startsWith("data:")) {
+      const img = new Image();
+      img.src = next.src;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [module, cullView, activePhoto?.id, visible]);
   const advanceAfterCull = useCallback((fromId: string) => {
     if (!autoAdvance || cullView === "grid") return;
     const idx = visible.findIndex((p) => p.id === fromId);
@@ -2185,7 +2139,10 @@ export default function Page() {
     }
     const gen = ++importGenRef.current;
     importCancel.current = false;
-    const cancelled = () => importCancel.current || gen !== importGenRef.current;
+    const importAbort = new AbortController();
+    importAbortRef.current = importAbort;
+    const cancelled = () => importCancel.current || gen !== importGenRef.current
+      || importAbort.signal.aborted;
     setImportProgress({ done: 0, total: incoming.length });
     setBusy(`Importing ${incoming.length} photo${incoming.length === 1 ? "" : "s"}…`);
     const added: Photo[] = []; let rawNotes = 0; let rawDecoded = 0; let rawPreviewOnly = 0;
@@ -2234,6 +2191,7 @@ export default function Page() {
         const blob = await upload(pathname, file, {
           access: "private",
           handleUploadUrl: "/api/upload-original",
+          abortSignal: importAbort.signal,
           clientPayload: JSON.stringify({ size: file.size }),
           // Multipart (chunked) above 8 MB: bounded per-chunk memory
           // and resumable parts on phones instead of one huge PUT.
@@ -2246,6 +2204,7 @@ export default function Page() {
           const r = await fetch("/api/upload-original/verify", {
             method: "POST", headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ pathname, size: file.size }),
+            signal: importAbort.signal,
           });
           return r.ok;
         };
@@ -2256,6 +2215,13 @@ export default function Page() {
         }
         return pathname;
       } catch {
+        if (cancelled()) {
+          // Cancelled mid-upload: release the reservation (and any
+          // partial blob) instead of verifying it into retention.
+          lastOriginalError = "import cancelled";
+          await release();
+          return null;
+        }
         // The upload may have landed (and the completion callback may
         // already have verified+claimed it) despite the client error:
         // one verify retry before releasing anything.
@@ -2372,7 +2338,7 @@ export default function Page() {
           if (buffer && rawMod && !cancelled()) {
             try {
               setBusy(`Decoding ${file.name} with LibRaw…`);
-              decoded = await rawMod.decodeRawToJpeg(buffer, { constrained });
+              decoded = await rawMod.decodeRawToJpeg(buffer, { constrained, signal: importAbort.signal });
             } catch { decoded = null; }
           }
           if (decoded) {
@@ -2443,7 +2409,7 @@ export default function Page() {
                 file.name.replace(/\.[^.]+$/, "") + ".jpg", { type: "image/jpeg" }));
               if (prepared.downscaled) downscaledCount++;
               const form = new FormData(); form.append("file", prepared.file);
-              const r = await fetch("/api/upload", { method: "POST", body: form });
+              const r = await fetch("/api/upload", { method: "POST", body: form, signal: importAbort.signal });
               const d = await r.json().catch(() => ({}));
               if (!r.ok || !d.src) throw new Error(d.error || "Upload failed.");
               src = d.src; pathname = d.pathname; uploadedPathname = d.pathname;
@@ -2481,7 +2447,7 @@ export default function Page() {
               else originalsFailed++;
             }
             const form = new FormData(); form.append("file", prepared.file);
-            const r = await fetch("/api/upload", { method: "POST", body: form });
+            const r = await fetch("/api/upload", { method: "POST", body: form, signal: importAbort.signal });
             const d = await r.json().catch(() => ({}));
             if (!r.ok) throw new Error(d.error || "Upload failed.");
             src = d.src; pathname = d.pathname; uploadedPathname = d.pathname;
@@ -2623,6 +2589,8 @@ export default function Page() {
   /* ---------- export ---------- */
   const colorSpaceId = (color = expColor) => color === "Display P3" ? "display-p3" as const
     : color.startsWith("Adobe") ? "adobe-rgb" as const : "srgb" as const;
+  const nativeDecodeCacheRef = useRef<{ key: string; dataUrl: string;
+    width: number; height: number } | null>(null);
   const renderForExport = async (photo: Photo, st: ExportSettings,
     signal?: AbortSignal) => {
     // renderEdited bakes watermark / color-space matrix / upscale (incl.
@@ -2638,16 +2606,24 @@ export default function Page() {
     const retainedPath = photo.originalPathname || photo.raw?.originalPathname;
     if (retainedPath && photo.raw && !photo.raw.placeholder) {
       try {
-        setBusy(`Re-decoding original ${photo.raw.format} at native size…`);
-        const res = await fetch(`/api/photo?path=${encodeURIComponent(retainedPath)}`,
-          { signal });
-        if (!res.ok) throw new Error("fetch");
-        const buffer = await res.arrayBuffer();
-        const rawMod: any = await import("@/lib/rawdecode");
         const constrained = constrainedDevice();
-        const decoded = await rawMod.decodeRawNative(buffer, {
-          longEdge: st.longEdge > 0 ? st.longEdge : 0, constrained,
-        });
+        const cacheKey = `${retainedPath}|${st.longEdge}|${constrained ? "c" : "f"}`;
+        let decoded = nativeDecodeCacheRef.current?.key === cacheKey
+          ? nativeDecodeCacheRef.current : null;
+        if (!decoded) {
+          setBusy(`Re-decoding original ${photo.raw.format} at native size…`);
+          const res = await fetch(`/api/photo?path=${encodeURIComponent(retainedPath)}`,
+            { signal });
+          if (!res.ok) throw new Error("fetch");
+          const buffer = await res.arrayBuffer();
+          const rawMod: any = await import("@/lib/rawdecode");
+          const fresh = await rawMod.decodeRawNative(buffer, {
+            longEdge: st.longEdge > 0 ? st.longEdge : 0, constrained, signal,
+          });
+          decoded = { key: cacheKey, dataUrl: fresh.dataUrl,
+            width: fresh.width, height: fresh.height };
+          nativeDecodeCacheRef.current = decoded;
+        }
         if (constrained)
           extraWarnings.push(
             "On this device the retained RAW was re-decoded at half size " +
@@ -2669,9 +2645,18 @@ export default function Page() {
       outputSharpen: st.sharpenTarget, outputSharpenAmount: st.sharpenAmount,
       nativeOriginal,
     });
-    const { blob } = rendered;
+    let { blob } = rendered;
     if (!blob || blob.size === 0)
       throw new Error("Export produced an empty file.");
+    if (format === "jpeg") {
+      // Canvas export drops metadata; put the catalog's EXIF back.
+      try {
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const withExif = embedJpegExif(bytes, exportExifFromPhoto(photo));
+        if (withExif !== bytes)
+          blob = new Blob([withExif.buffer as ArrayBuffer], { type: "image/jpeg" });
+      } catch { /* export still succeeds without EXIF */ }
+    }
     return { blob, warnings: [...extraWarnings, ...rendered.warnings] };
   };
   const exportWarningText = (warnings: string[]) => {
@@ -2684,7 +2669,7 @@ export default function Page() {
     try {
       const { blob, warnings } = await renderForExport(photo, { ...currentExportSettings(),
         template: "{name}", watermark: "", upscale: 1, format: "jpeg", longEdge: 0 });
-      downloadBlob(blob, (photo.name || "photo").replace(/[^\w-]+/g, "-") + "-edited.jpg");
+      downloadBlob(blob, exportBaseName(photo) + "-edited.jpg");
       say("Edited photo downloaded. Your original is unchanged." + exportWarningText(warnings));
     } catch { say("That photo could not be exported. Try again."); }
     setBusy("");
@@ -2732,11 +2717,11 @@ export default function Page() {
             exportAbort.signal);
           batchWarnings.push(...warnings);
           const viaAudit = await auditCall(["formatExportName"], st.template || "{name}", {
-            name: photo.name, date: photo.createdAt, seq: i + 1, rating: photo.rating,
+            name: exportBaseName(photo), date: photo.createdAt, seq: i + 1, rating: photo.rating,
             collection: collectionName, ext,
           });
           const name = typeof viaAudit === "string" && viaAudit ? viaAudit : (st.template || "{name}")
-            .replaceAll("{name}", (photo.name || "photo").replace(/[^\w-]+/g, "-"))
+            .replaceAll("{name}", exportBaseName(photo))
             .replaceAll("{seq}", String(i + 1).padStart(3, "0"))
             .replaceAll("{date}", new Date(photo.createdAt).toISOString().slice(0, 10))
             .replaceAll("{rating}", String(photo.rating));
@@ -4213,7 +4198,7 @@ export default function Page() {
           <figure key={photo.id} className={`compare-pane ${photo.id === activePhoto.id ? "active" : ""}`}>
             <button className="compare-img" onClick={() => { setActiveId(photo.id); setSelected(new Set([photo.id])); }}
               aria-label={`Make ${photo.name} active`}>
-              <EditedPreview photo={photo} alt={photo.name} fit="contain" maxDim={1400} />
+              <EditedPreview photo={photo} alt={photo.name} fit="contain" maxDim={1400} eager />
             </button>
             <figcaption>
               <span className="compare-role">{role}</span>
@@ -4271,7 +4256,7 @@ export default function Page() {
         <div className="cull-single">
           {cullOriginal
             ? <img src={activePhoto.src} alt={activePhoto.name} />
-            : <EditedPreview photo={activePhoto} alt={activePhoto.name} fit="contain" maxDim={1600} />}
+            : <EditedPreview photo={activePhoto} alt={activePhoto.name} fit="contain" maxDim={1600} eager />}
           <span className="cull-single-name">{activePhoto.name}{cullOriginal ? " · Original" : ""}</span>
         </div>
       )}
@@ -5086,7 +5071,7 @@ export default function Page() {
 
 
       {importPreview && (() => {
-        const cols = isMobile ? 3 : 6, cell = isMobile ? 112 : 148, rowH = cell + 34;
+        const cols = winW <= 420 ? 2 : isMobile ? 3 : 6, cell = winW <= 420 ? 150 : isMobile ? 112 : 148, rowH = cell + 34;
         const rows = Math.ceil(importPreview.length / cols);
         const startRow = Math.max(0, Math.floor(importScroll / rowH) - 2);
         const endRow = Math.min(rows, startRow + Math.ceil(520 / rowH) + 4);
@@ -5132,7 +5117,7 @@ export default function Page() {
         <div className="import-progress" role="status">
           <span>Importing {importProgress.done} / {importProgress.total}</span>
           <span className="import-bar"><span style={{ width: (importProgress.total ? importProgress.done / importProgress.total * 100 : 0) + "%" }} /></span>
-          <button className="filter-btn" onClick={() => { importCancel.current = true; importGenRef.current++; }}>Cancel</button>
+          <button className="filter-btn" onClick={() => { importCancel.current = true; importGenRef.current++; importAbortRef.current?.abort(); }}>Cancel</button>
         </div>
       )}
       {showShortcuts && (
@@ -5992,7 +5977,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
                 {pinned && <button className="filter-btn" onClick={() => { setPinned(null); say("Reference unpinned."); }}>Unpin</button>}
               </figcaption>
               {pinned
-                ? <EditedPreview photo={pinned} alt={pinned.name} fit="contain" maxDim={1400} />
+                ? <EditedPreview photo={pinned} alt={pinned.name} fit="contain" maxDim={1400} eager />
                 : <img src={photo.src} alt={`${photo.name} original`} draggable={false} />}
             </figure>
             <figure className="ba-pane">
@@ -6000,7 +5985,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
                 <span className="compare-role">{pinned ? "Current" : "After"}</span>
                 <span className="compare-name">{photo.name}</span>
               </figcaption>
-              <EditedPreview photo={{ ...photo, edits: e }} alt={photo.name} fit="contain" maxDim={1400} />
+              <EditedPreview photo={{ ...photo, edits: e }} alt={photo.name} fit="contain" maxDim={1400} eager />
             </figure>
           </div>
         )}
@@ -6009,8 +5994,8 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           style={{ display: pinned || baMode === "side" ? "none" : undefined,
             aspectRatio: String(tool === "crop" ? ratio : previewAspect),
             ["--ar" as any]: String(tool === "crop" ? ratio : previewAspect),
-            width: isMobile || zoomMode === "fit" ? undefined : zoomMode === "50" ? "72%" : "150%",
-            maxWidth: isMobile || zoomMode === "fit" ? undefined : "none", maxHeight: isMobile || zoomMode === "fit" ? undefined : "none", flex: "none",
+            width: zoomMode === "fit" ? undefined : zoomMode === "50" ? "62%" : "165%",
+            maxWidth: zoomMode === "fit" ? undefined : "none", maxHeight: zoomMode === "fit" ? undefined : "none", flex: "none",
             transform: isMobile && touchZoom.scale > 1
               ? `translate(${touchZoom.x}px, ${touchZoom.y}px) scale(${touchZoom.scale})` : undefined,
             touchAction: isMobile ? "none" : undefined }}

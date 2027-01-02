@@ -2,7 +2,8 @@ import crypto from "crypto";
 import fs from "fs";
 import { del } from "@vercel/blob";
 import { EXIF_DENY_KEY, normalizeLibrary, type Library } from "./types";
-import { applyDelta, type LibraryDelta } from "./library-delta";
+import { applyDelta, mergeLibraries, type LibraryDelta } from "./library-delta";
+export { mergeLibraries };
 import {
   blobConfigured, canAccessPhotoPath, dbUrl, isProduction, logServerError,
   mapBounded, privateBlobOptions, sha256Hex, sql,
@@ -581,36 +582,38 @@ export async function changePassword(
  * counter instead of failing open; in production with no database the
  * auth routes already fail closed before reaching here. */
 const memoryLimits = new Map<string, { count: number; expiresAt: number; windowStart: number }>();
-function memoryConsume(keyHash: string, limit: number, windowMs: number) {
+function memoryConsume(keyHash: string, limit: number, windowMs: number, cost = 1) {
   const now = Date.now();
   const entry = memoryLimits.get(keyHash);
   if (!entry || entry.expiresAt <= now) {
-    memoryLimits.set(keyHash, { count: 1, expiresAt: now + windowMs, windowStart: now });
+    memoryLimits.set(keyHash, { count: cost, expiresAt: now + windowMs, windowStart: now });
     if (memoryLimits.size > 10000) {
       for (const [k, v] of memoryLimits) if (v.expiresAt <= now) memoryLimits.delete(k);
     }
-    return { limited: 1 > limit, count: 1, windowStart: now, retryAfterSeconds: Math.ceil(windowMs / 1000) };
+    return { limited: cost > limit, count: cost, windowStart: now, retryAfterSeconds: Math.ceil(windowMs / 1000) };
   }
-  entry.count += 1;
+  entry.count += cost;
   return { limited: entry.count > limit, count: entry.count, windowStart: entry.windowStart,
     retryAfterSeconds: Math.max(1, Math.ceil((entry.expiresAt - now) / 1000)) };
 }
 export type RateLimitResult = { limited: boolean; count: number; retryAfterSeconds: number; windowStart?: number };
 export async function consumeRateLimit(
   bucket: string, identifier: string, limit: number, windowMs: number,
+  cost = 1,
 ): Promise<RateLimitResult> {
+  cost = Math.max(1, Math.floor(cost) || 1);
   const keyHash = sha256Hex(`${bucket}\0${identifier}`);
   const now = Date.now();
   if (useLocal()) {
-    if (!localStorePath()) return memoryConsume(keyHash, Math.max(1, Math.floor(limit / 2)), windowMs);
+    if (!localStorePath()) return memoryConsume(keyHash, Math.max(1, Math.floor(limit / 2)), windowMs, cost);
     const store = readLocal();
     const entry = store.rateLimits[keyHash];
     if (!entry || entry.expiresAt <= now) {
-      store.rateLimits[keyHash] = { count: 1, windowStart: now, expiresAt: now + windowMs };
+      store.rateLimits[keyHash] = { count: cost, windowStart: now, expiresAt: now + windowMs };
       writeLocal(store);
-      return { limited: 1 > limit, count: 1, windowStart: now, retryAfterSeconds: Math.ceil(windowMs / 1000) };
+      return { limited: cost > limit, count: cost, windowStart: now, retryAfterSeconds: Math.ceil(windowMs / 1000) };
     }
-    entry.count += 1;
+    entry.count += cost;
     writeLocal(store);
     return { limited: entry.count > limit, count: entry.count, windowStart: entry.windowStart,
       retryAfterSeconds: Math.max(1, Math.ceil((entry.expiresAt - now) / 1000)) };
@@ -619,10 +622,10 @@ export async function consumeRateLimit(
     const s = await db();
     const rows = await s`
       INSERT INTO darkroom_rate_limits(key_hash, count, window_start, expires_at)
-      VALUES(${keyHash}, 1, ${now}, ${now + windowMs})
+      VALUES(${keyHash}, ${cost}, ${now}, ${now + windowMs})
       ON CONFLICT (key_hash) DO UPDATE SET
         count = CASE WHEN darkroom_rate_limits.expires_at <= ${now}
-                     THEN 1 ELSE darkroom_rate_limits.count + 1 END,
+                     THEN ${cost} ELSE darkroom_rate_limits.count + ${cost} END,
         window_start = CASE WHEN darkroom_rate_limits.expires_at <= ${now}
                      THEN ${now} ELSE darkroom_rate_limits.window_start END,
         expires_at = CASE WHEN darkroom_rate_limits.expires_at <= ${now}
@@ -638,7 +641,7 @@ export async function consumeRateLimit(
       retryAfterSeconds: Math.max(1, Math.ceil((expiresAt - now) / 1000)) };
   } catch (error) {
     logServerError("rate-limit", error);
-    return memoryConsume(keyHash, Math.max(1, Math.floor(limit / 2)), windowMs);
+    return memoryConsume(keyHash, Math.max(1, Math.floor(limit / 2)), windowMs, cost);
   }
 }
 export async function peekRateLimit(
@@ -823,82 +826,11 @@ export async function getUserLibrary(userId: string): Promise<Library> {
   return (await getUserLibraryWithVersion(userId)).library;
 }
 
-/* Three-way per-item merge: base is what the client last loaded,
- * current is what is stored now, incoming is the client's save. Items
- * changed on only one side take that side; additions from both sides
- * union; deletions stick unless the other side edited the item; items
- * edited on both sides keep the incoming copy and are reported as
- * conflicts so the client can surface them instead of losing work
- * silently. */
-const stable = (value: unknown): string => JSON.stringify(value ?? null);
-function mergeById<T extends Record<string, any>>(
-  base: T[], current: T[], incoming: T[], keyOf: (item: T) => string,
-  conflicts: string[], label: string,
-): T[] {
-  const baseMap = new Map(base.map((item) => [keyOf(item), item]));
-  const currentMap = new Map(current.map((item) => [keyOf(item), item]));
-  const incomingMap = new Map(incoming.map((item) => [keyOf(item), item]));
-  const keys = new Set([...baseMap.keys(), ...currentMap.keys(), ...incomingMap.keys()]);
-  const merged: T[] = [];
-  for (const key of keys) {
-    const b = baseMap.get(key), c = currentMap.get(key), i = incomingMap.get(key);
-    if (i && c) {
-      if (stable(i) === stable(b)) merged.push(c);
-      else if (stable(c) === stable(b) || stable(c) === stable(i)) merged.push(i);
-      else {
-        const newer = Number(i.updatedAt || 0) >= Number(c.updatedAt || 0) ? i : c;
-        merged.push(newer);
-        conflicts.push(`${label}:${key}`);
-      }
-    } else if (i && !c) {
-      if (!b) merged.push(i); // added by incoming
-      else if (stable(i) !== stable(b)) { merged.push(i); conflicts.push(`${label}:${key}`); }
-      // unchanged incoming + deleted in current = deletion stands
-    } else if (c && !i) {
-      if (!b) merged.push(c); // added by current
-      else if (stable(c) !== stable(b)) { merged.push(c); conflicts.push(`${label}:${key}`); }
-      // unchanged current + deleted in incoming = deletion stands
-    }
-  }
-  // Preserve incoming order first, then current-only additions.
-  const order = new Map<string, number>();
-  incoming.forEach((item, index) => order.set(keyOf(item), index));
-  current.forEach((item, index) => {
-    if (!order.has(keyOf(item))) order.set(keyOf(item), incoming.length + index);
-  });
-  return merged.sort((a, b) => (order.get(keyOf(a)) || 0) - (order.get(keyOf(b)) || 0));
-}
-export function mergeLibraries(
-  base: Library, current: Library, incoming: Library,
-): { library: Library; conflicts: string[] } {
-  const conflicts: string[] = [];
-  const byId = (item: any) => String(item.id);
-  const catalogName = incoming.catalogName === base.catalogName
-    ? current.catalogName : incoming.catalogName;
-  return {
-    conflicts,
-    library: {
-      ...incoming,
-      catalogName,
-      collections: mergeById(base.collections, current.collections, incoming.collections, byId, conflicts, "collection"),
-      photos: mergeById(base.photos, current.photos, incoming.photos, byId, conflicts, "photo"),
-      presets: mergeById(base.presets, current.presets, incoming.presets, byId, conflicts, "preset"),
-      publishQueue: mergeById(base.publishQueue, current.publishQueue, incoming.publishQueue, byId, conflicts, "queue"),
-      coverCrops: mergeById(base.coverCrops, current.coverCrops, incoming.coverCrops,
-        (item: any) => `${item.targetType}:${item.targetId}`, conflicts, "cover"),
-      sharedAlbums: mergeById(base.sharedAlbums || [], current.sharedAlbums || [],
-        incoming.sharedAlbums || [], byId, conflicts, "album"),
-      backups: mergeById(base.backups || [], current.backups || [],
-        incoming.backups || [], byId, conflicts, "backup"),
-      trash: mergeById(base.trash || [], current.trash || [],
-        incoming.trash || [], byId, conflicts, "trash"),
-    },
-  };
-}
-
 export type SaveLibraryResult = {
   library: Library; version: number; merged: boolean; conflicts: string[];
   removedPathnames: string[];
+  /** Removed-but-preserved (catalog restore): unclaimed for the sweep. */
+  preservedPathnames: string[];
 };
 const pathnamesOf = (lib: Library): Set<string> => new Set(
   [...lib.photos, ...(lib.trash || [])]
@@ -930,16 +862,17 @@ export async function saveUserLibraryVersioned(
     }
     // Catalog restore passes preserveRemovedBlobs: replacing the catalog
     // must never silently delete originals the backup did not reference.
-    const removedPathnames = options.preserveRemovedBlobs ? []
-      : [...pathnamesOf(cleanLibraryForStore(current.library, user))]
-        .filter((path) => !pathnamesOf(toStore).has(path));
+    const droppedPathnames = [...pathnamesOf(cleanLibraryForStore(current.library, user))]
+      .filter((path) => !pathnamesOf(toStore).has(path));
+    const removedPathnames = options.preserveRemovedBlobs ? [] : droppedPathnames;
+    const preservedPathnames = options.preserveRemovedBlobs ? droppedPathnames : [];
     if (useLocal()) {
       const store = readLocal();
       const version = (store.libraryVersions[libraryRowId(user.id)] || 0) + 1;
       store.libraries[libraryRowId(user.id)] = toStore;
       store.libraryVersions[libraryRowId(user.id)] = version;
       writeLocal(store);
-      return { library: toStore, version, merged, conflicts, removedPathnames };
+      return { library: toStore, version, merged, conflicts, removedPathnames, preservedPathnames };
     }
     const s = await db();
     const rows = current.version === 0
@@ -953,7 +886,7 @@ export async function saveUserLibraryVersioned(
                 RETURNING version`;
     if (rows.length) {
       return { library: toStore, version: Number(rows[0].version),
-        merged, conflicts, removedPathnames };
+        merged, conflicts, removedPathnames, preservedPathnames };
     }
     // Someone saved between our read and write: re-read and merge again.
     if (options.baseVersion === undefined) {
@@ -1147,7 +1080,13 @@ async function deleteOrphanRecord(store: string, target: string): Promise<void> 
  *  queued as orphans for a later retry instead of being forgotten. */
 export async function deletePrivateBlobs(pathnames: string[]): Promise<number> {
   const targets = [...new Set(pathnames)].filter(Boolean); // all targets, bounded concurrency below — never silently drop the tail
-  if (!targets.length || !blobConfigured()) return 0;
+  if (!targets.length) return 0;
+  if (!blobConfigured()) {
+    // Cannot delete now: queue for retry so the blob and its quota
+    // row are not silently forgotten.
+    for (const pathname of targets) await queueBlobOrphan("private", pathname);
+    return 0;
+  }
   let deleted = 0;
   await mapBounded(targets, 4, async (pathname) => {
     const derivatives = [320, 640, 1024].map((w) => `${pathname}.thumb-${w}.webp`);
@@ -1197,6 +1136,20 @@ export async function processBlobOrphans(limit = 10): Promise<number> {
           privateBlobToken());
       }
       await deleteOrphanRecord(orphan.store, orphan.target);
+      if (orphan.store !== "portfolio") {
+        // The blob is gone; its quota row must go too, or every
+        // retried orphan leaks storage quota forever.
+        if (useLocal()) {
+          if (localStorePath()) {
+            const store = readLocal();
+            delete store.uploads[orphan.target];
+            writeLocal(store);
+          }
+        } else {
+          const s2 = await db();
+          await s2`DELETE FROM darkroom_uploads WHERE pathname=${orphan.target}`;
+        }
+      }
       cleared += 1;
     } catch (error) {
       logServerError("process-blob-orphan", error);
@@ -1307,4 +1260,30 @@ export async function publishLogPut(key: string, ids: string[]): Promise<void> {
               SET portfolio_ids=EXCLUDED.portfolio_ids
               WHERE darkroom_publish_log.portfolio_ids='[]'::jsonb`;
   } catch (error) { logServerError("publish-log", error); throw error; }
+}
+
+/** Catalog restore preserves blobs the restored catalog no longer
+ *  references so undo can bring them back. Preservation is a grace
+ *  period, not forever: unclaim them with a fresh clock so the
+ *  expired-upload sweep deletes (and un-quota-counts) any that stay
+ *  unreferenced, while a save that references them again re-claims
+ *  via markUploadsClaimed. */
+export async function releasePreservedBlobs(pathnames: string[]): Promise<void> {
+  const targets = [...new Set(pathnames)].filter(Boolean);
+  if (!targets.length) return;
+  try {
+    if (useLocal()) {
+      if (!localStorePath()) return;
+      const store = readLocal();
+      for (const path of targets) {
+        const u = store.uploads[path];
+        if (u) { u.claimedAt = null; u.createdAt = Date.now(); }
+      }
+      writeLocal(store); return;
+    }
+    const s = await db();
+    await s`UPDATE darkroom_uploads
+            SET claimed_at=NULL, created_at=${Date.now()}
+            WHERE pathname IN (SELECT jsonb_array_elements_text(${JSON.stringify(targets)}::jsonb))`;
+  } catch (error) { logServerError("release-preserved-blobs", error); }
 }

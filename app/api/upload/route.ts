@@ -48,7 +48,7 @@ export async function POST(req: Request) {
   if (!user) return NextResponse.json({ error: "Locked." }, { status: 401 });
   if (!blobConfigured())
     return NextResponse.json({ error: "Private photo storage is not connected yet." }, { status: 501 });
-  const limit = await rateLimit(req, "upload", user.id, 120, 3600_000);
+  const limit = await rateLimit(req, "upload", user.id, 600, 3600_000);
   if (limit.limited) return tooManyRequests(limit.retryAfterSeconds);
 
   const declaredRaw = req.headers.get("content-length");

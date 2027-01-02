@@ -69,9 +69,12 @@ async function renderPreview(
     next?.resolve();
   }
 }
-export function EditedPreview({ photo, alt = "", className, style, fit = "contain", maxDim = 720, srcOverride }: {
+export function EditedPreview({ photo, alt = "", className, style, fit = "contain", maxDim = 720, srcOverride, eager = false }: {
   photo: Photo; alt?: string; className?: string; style?: React.CSSProperties;
   fit?: "contain" | "cover"; maxDim?: number; srcOverride?: string;
+  /** Single/compare/reference panes: load now, not lazily, so
+   *  auto-advance never lands on a blank frame. */
+  eager?: boolean;
 }) {
   const rawSrc = srcOverride || photo.src;
   const src = thumbSrc(rawSrc, maxDim);
@@ -128,7 +131,7 @@ export function EditedPreview({ photo, alt = "", className, style, fit = "contai
   return (
     <img src={url || src} srcSet={srcSet}
       sizes={srcSet ? `${Math.min(maxDim, 1024)}px` : undefined}
-      alt={alt} loading="lazy" decoding="async" fetchPriority="low" draggable={false} className={className}
+      alt={alt} loading={eager ? "eager" : "lazy"} decoding="async" fetchPriority={eager ? "high" : "low"} draggable={false} className={className}
       data-preview-failed={failed || undefined}
       style={{ objectFit: fit, ...(url ? {} : { filter: filterCss(edits) }), ...style }} />
   );

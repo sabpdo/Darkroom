@@ -14,13 +14,13 @@
  *   file assembled client-side; no print color management is performed.
  */
 import {
-  BackupMeta, ColorSpace, EXIF_DENY_KEY, Library, Photo, RawInfo,
-  LIBRARY_VERSION, normalizeLibrary, normalizeLibraryWithReport,
-} from "./types";
-import { RAW_EXTENSIONS, isRawFilename } from "./raw-formats";
+  EXIF_DENY_KEY, LIBRARY_VERSION, normalizeLibrary, normalizeLibraryWithReport,
+  type BackupMeta, type ColorSpace, type Library, type Photo, type RawInfo,
+} from "./types.ts";
+import { RAW_EXTENSIONS, isRawFilename } from "./raw-formats.ts";
 export { RAW_EXTENSIONS, isRawFilename };
 
-export type { ColorSpace } from "./types";
+export type { ColorSpace } from "./types.ts";
 
 const toBytes = (input: ArrayBuffer | Uint8Array): Uint8Array =>
   input instanceof Uint8Array ? input : new Uint8Array(input);
@@ -196,6 +196,48 @@ function parseTiff(bytes: Uint8Array, base: number): ExifData | null {
 export function parseExif(input: ArrayBuffer | Uint8Array): ExifData | null {
   const bytes = toBytes(input);
   try {
+    // CR3 / HEIC (ISO-BMFF): EXIF lives in uuid boxes as a TIFF
+    // payload. Walk top-level boxes (and moov children), then scan
+    // each uuid payload for a TIFF header and validate by parsing.
+    if (bytes.length > 12
+        && String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]) === "ftyp") {
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const scanUuid = (start: number, end: number): ExifData | null => {
+        for (let i = start; i + 8 < Math.min(end, start + 4_000_000); i++) {
+          const le = bytes[i] === 0x49 && bytes[i + 1] === 0x49
+            && bytes[i + 2] === 42 && bytes[i + 3] === 0;
+          const be = bytes[i] === 0x4d && bytes[i + 1] === 0x4d
+            && bytes[i + 2] === 0 && bytes[i + 3] === 42;
+          if (!le && !be) continue;
+          const parsed = parseTiff(bytes, i);
+          if (parsed && (parsed.make || parsed.model || parsed.dateTimeOriginal
+              || parsed.iso || parsed.fNumber)) return parsed;
+        }
+        return null;
+      };
+      const walk = (start: number, end: number, depth: number): ExifData | null => {
+        let off = start;
+        while (off + 8 <= end && off + 8 <= bytes.length) {
+          let size = dv.getUint32(off);
+          const type = String.fromCharCode(bytes[off + 4], bytes[off + 5],
+            bytes[off + 6], bytes[off + 7]);
+          if (size === 1) size = Number(dv.getBigUint64(off + 8));
+          if (size < 8) break;
+          const boxEnd = Math.min(end, off + size);
+          if (type === "uuid") {
+            const hit = scanUuid(off + 8, boxEnd);
+            if (hit) return hit;
+          } else if ((type === "moov" || type === "meta") && depth < 3) {
+            const hit = walk(off + (type === "meta" ? 12 : 8), boxEnd, depth + 1);
+            if (hit) return hit;
+          }
+          off += size;
+        }
+        return null;
+      };
+      const hit = walk(0, bytes.length, 0);
+      if (hit) return hit;
+    }
     // Bare TIFF (DNG, many NEF/ARW headers).
     if ((bytes[0] === 0x49 && bytes[1] === 0x49) || (bytes[0] === 0x4d && bytes[1] === 0x4d)) {
       const tiff = parseTiff(bytes, 0);

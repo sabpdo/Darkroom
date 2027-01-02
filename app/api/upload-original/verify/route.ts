@@ -20,7 +20,7 @@ export async function POST(req: Request) {
   if (!blobConfigured())
     return NextResponse.json(
       { error: "Private photo storage is not connected yet." }, { status: 501 });
-  const limit = await rateLimit(req, "upload-original-verify", user.id, 240, 3600_000);
+  const limit = await rateLimit(req, "upload-original-verify", user.id, 1200, 3600_000);
   if (limit.limited) return tooManyRequests(limit.retryAfterSeconds);
   const body = await readJsonBody(req, 4096);
   if ("error" in body)

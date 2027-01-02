@@ -71,7 +71,7 @@ export async function POST(req: Request) {
       onBeforeGenerateToken: async (pathname, clientPayload) => {
         const user = await currentUser();
         if (!user) throw new Error("Locked.");
-        const limit = await rateLimit(req, "upload-original", user.id, 120, 3600_000);
+        const limit = await rateLimit(req, "upload-original", user.id, 600, 3600_000);
         if (limit.limited) throw new Error("Too many uploads. Wait a few minutes.");
         const prefix = user.id === LEGACY_USER_ID
           ? "lightroom/originals/" : `lightroom/users/${user.id}/originals/`;

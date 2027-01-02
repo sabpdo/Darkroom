@@ -235,8 +235,9 @@ export const tooManyRequests = (retryAfterSeconds: number) => NextResponse.json(
  *  Consumes one attempt; check `limited` before doing the work. */
 export async function rateLimit(
   req: Request, bucket: string, identifier: string, limit: number, windowMs: number,
+  cost = 1,
 ) {
-  return consumeRateLimit(bucket, `${clientIp(req)}\0${identifier}`, limit, windowMs);
+  return consumeRateLimit(bucket, `${clientIp(req)}\0${identifier}`, limit, windowMs, cost);
 }
 /** Atomic auth-attempt reservation for login/claim/password-change:
  *  the attempt is consumed BEFORE password verification, so concurrent

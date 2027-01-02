@@ -3,6 +3,7 @@ import { csrfGuard, currentUser, rateLimit, tooManyRequests } from "@/lib/auth";
 import {
   accountStoreAvailable, cleanupExpiredUploads, deletePrivateBlobs,
   getUserLibraryWithVersion, markUploadsClaimed, processBlobOrphans,
+  releasePreservedBlobs,
   saveUserLibraryDelta, saveUserLibraryVersioned,
 } from "@/lib/accounts";
 import { logServerError, readJsonBody } from "@/lib/server-store";
@@ -76,6 +77,8 @@ export async function PUT(req: Request) {
       await markUploadsClaimed(user.id, remaining);
       if (result.removedPathnames.length)
         await deletePrivateBlobs(result.removedPathnames);
+      if (result.preservedPathnames.length)
+        await releasePreservedBlobs(result.preservedPathnames);
       await cleanupExpiredUploads(24 * 3600 * 1000, 5);
       await processBlobOrphans(5);
       return NextResponse.json({ ok: true, version: result.version,
@@ -115,6 +118,8 @@ export async function PUT(req: Request) {
     await markUploadsClaimed(user.id, remaining);
     if (result.removedPathnames.length)
       await deletePrivateBlobs(result.removedPathnames);
+    if (result.preservedPathnames.length)
+      await releasePreservedBlobs(result.preservedPathnames);
     // Opportunistic, bounded housekeeping.
     await cleanupExpiredUploads(24 * 3600 * 1000, 5);
     await processBlobOrphans(5);

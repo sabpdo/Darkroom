@@ -10,8 +10,8 @@
  * - Cross-origin requests (segmentation CDN, blob hosts) pass through.
  * Bump CACHE_VERSION whenever the shell strategy changes; old caches
  * are deleted on activate. */
-const CACHE_VERSION = "darkroom-shell-v1";
-const SHELL = ["/", "/manifest.webmanifest", "/icon.svg", "/icons/192", "/icons/512"];
+const CACHE_VERSION = "darkroom-shell-v2";
+const SHELL = ["/", "/manifest.webmanifest", "/icon.svg?v=2", "/icons/192?v=2", "/icons/512?v=2", "/icons/maskable-512?v=2"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
