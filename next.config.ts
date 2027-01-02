@@ -11,7 +11,10 @@ import type { NextConfig } from "next";
 const isProduction = process.env.NODE_ENV === "production";
 const csp = [
   "default-src 'self'",
-  `script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net${isProduction ? "" : " 'unsafe-eval'"}`,
+  // blob: lets the SRI-verified segmentation bundle execute from the
+  // exact bytes that were hashed (lib/segment.ts); nothing else loads
+  // blob scripts.
+  `script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net${isProduction ? "" : " 'unsafe-eval'"}`,
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https://*.public.blob.vercel-storage.com https://*.blob.vercel-storage.com",
   "media-src 'self' data: blob:",
