@@ -13,8 +13,8 @@ export const dynamic = "force-dynamic";
  * - pre-accounts uploads live under lightroom/<file> and belong to the
  *   owner (including the legacy session before claiming).
  *
- * Responses carry an ETag and private immutable caching (pathnames are
- * UUID-unique, so content never changes under a path); If-None-Match
+ * Responses carry an ETag and private revalidate-always caching;
+ * If-None-Match
  * gets a 304 without touching blob storage. ?w=320|640|1024 (or
  * ?thumb=1) serves a stored WebP thumbnail derivative, generating it on
  * first use when OIDC blob auth allows, and falls back to the original
@@ -25,7 +25,10 @@ const SERVABLE_TYPES = new Set([
   "image/jpeg", "image/png", "image/webp", "image/gif", "image/avif",
   "image/heic", "image/heif", "image/tiff", "image/bmp",
 ]);
-const CACHE = "private, max-age=86400, immutable";
+// Revalidate on every use: a deleted photo or a signed-out/switched
+// account must not keep serving from the browser cache. ETag/304 keeps
+// revalidation cheap after the auth check above.
+const CACHE = "private, max-age=0, must-revalidate";
 
 async function serve(path: string, etag: string, thumbnail: boolean) {
   const result = await get(path, { access: "private", ...privateToken() });

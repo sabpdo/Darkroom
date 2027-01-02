@@ -7,7 +7,7 @@ import {
 } from "@/lib/accounts";
 import {
   imageWithinLimits, logServerError, mapBounded, portfolioDbUrl, portfolioSql,
-  readJsonBody, sniffImage, stripImageMetadata,
+  readJsonBody, sha256Hex, sniffImage, stripImageMetadata,
 } from "@/lib/server-store";
 export const dynamic = "force-dynamic";
 
@@ -61,8 +61,14 @@ export async function GET() {
       { headers: { "Cache-Control": "private, no-store" } });
   try {
     const s = await portfolioSql();
-    await ensurePortfolioSchema(s);
-    const rows = await s`SELECT id,title,cover_x,cover_y,cover_zoom FROM sabrina_photo_sections ORDER BY sort`;
+    // No DDL on the read path: cover columns are added by the first
+    // publish; until then fall back to the base columns.
+    let rows: any[];
+    try {
+      rows = await s`SELECT id,title,cover_x,cover_y,cover_zoom FROM sabrina_photo_sections ORDER BY sort`;
+    } catch {
+      rows = await s`SELECT id,title FROM sabrina_photo_sections ORDER BY sort`;
+    }
     const counts = await s`SELECT count(*)::int AS total,
       count(*) FILTER (WHERE section_id IS NULL)::int AS pool,
       count(*) FILTER (WHERE hidden)::int AS hidden FROM sabrina_photo_photos`;
@@ -79,7 +85,14 @@ export async function GET() {
 
 type PreparedPhoto = {
   id: string; bytes: Buffer; contentType: string; extension: string;
-  caption: string; name: string;
+  caption: string; name: string; location: string; date: string;
+};
+/** Deterministic UUID-shaped id from a seed: retries of the same publish
+ *  converge on the same portfolio row/blob instead of duplicating. */
+const deterministicId = (seed: string): string => {
+  const h = sha256Hex(seed);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-` +
+    `${((parseInt(h[16], 16) & 0x3) | 0x8).toString(16)}${h.slice(17, 20)}-${h.slice(20, 32)}`;
 };
 
 export async function POST(req: Request) {
@@ -101,8 +114,23 @@ export async function POST(req: Request) {
   }
   const payload = body.value;
   const sectionId = String(payload?.sectionId || "");
-  const items: any[] = Array.isArray(payload?.photos) ? payload.photos.slice(0, 20) : [];
-  const idempotencyKey = String(payload?.idempotencyKey || "").slice(0, 200);
+  if (Array.isArray(payload?.photos) && payload.photos.length > 20)
+    return NextResponse.json(
+      { error: "Publish at most 20 photos at a time." }, { status: 400 });
+  const items: any[] = Array.isArray(payload?.photos) ? payload.photos : [];
+  const rawKey = String(payload?.idempotencyKey || "").slice(0, 200);
+  // Scope the key to this user AND this exact payload: the same queue id
+  // replayed with different photos is a different publish, never a
+  // silent replay of the old result (and cover sync still runs).
+  const payloadHash = sha256Hex(JSON.stringify({
+    sectionId, coverCrop: payload?.coverCrop || null,
+    photos: items.map((i: any) => ({
+      d: sha256Hex(String(i?.dataUrl || "")), c: i?.caption || "", n: i?.name || "",
+      l: i?.location || "", t: i?.date || "",
+    })),
+  }));
+  const idempotencyKey = rawKey
+    ? sha256Hex(`${user.id}\0${rawKey}\0${payloadHash}`) : "";
   // Cover-crop-only sync (no photos) is allowed so a saved cover crop can
   // reach the portfolio without publishing anything new.
   if (!sectionId || sectionId.length > 200 || (!items.length && !payload?.coverCrop))
@@ -130,7 +158,7 @@ export async function POST(req: Request) {
   // Validate and strip every photo BEFORE uploading anything, so a bad
   // item fails the whole batch with nothing public and nothing orphaned.
   const prepared: PreparedPhoto[] = [];
-  for (const item of items) {
+  for (const [index, item] of items.entries()) {
     const dataUrl = String(item?.dataUrl || "");
     const match = dataUrl.match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
     if (!match) {
@@ -147,12 +175,23 @@ export async function POST(req: Request) {
       if (claimed) await publishLogRelease(idempotencyKey);
       return NextResponse.json({ error: "One of those photos is not a publishable image." }, { status: 415 });
     }
+    const caption = String(item.caption || item.name || "");
+    const location = String(item.location || "");
+    const date = String(item.date || "");
+    if (caption.length > 500 || location.length > 200 || date.length > 40) {
+      if (claimed) await publishLogRelease(idempotencyKey);
+      return NextResponse.json(
+        { error: "A caption, location, or date is too long to publish." }, { status: 400 });
+    }
+    const bytes = stripImageMetadata(raw, sniffed.contentType);
     prepared.push({
-      id: crypto.randomUUID(),
-      bytes: stripImageMetadata(raw, sniffed.contentType),
+      id: deterministicId(`${idempotencyKey}\0${index}\0${sha256Hex(bytes.toString("base64"))}`),
+      bytes,
       contentType: sniffed.contentType,
       extension: sniffed.extension,
-      caption: String(item.caption || item.name || "").slice(0, 240),
+      caption,
+      location,
+      date,
       name: String(item.name || "photo").replace(/[^a-zA-Z0-9._-]+/g, "-").slice(-60) || "photo",
     });
   }
@@ -177,7 +216,7 @@ export async function POST(req: Request) {
       const results = await mapBounded(prepared, 3, async (photo) => {
         const blob = await put(`portfolio/${photo.id}-${photo.name}.${photo.extension}`,
           photo.bytes, {
-            access: "public", addRandomSuffix: false,
+            access: "public", addRandomSuffix: false, allowOverwrite: true,
             contentType: photo.contentType, token: publishToken(),
             cacheControlMaxAge: 31536000,
           });
@@ -203,11 +242,13 @@ export async function POST(req: Request) {
     uploaded.forEach(({ photo, url }) => {
       queries.push(s`
         INSERT INTO sabrina_photo_photos(id,section_id,url,caption,location,date,sort,favorite,hidden)
-        SELECT ${photo.id}, ${isPool ? null : sectionId}, ${url}, ${photo.caption}, '', '',
+        SELECT ${photo.id}, ${isPool ? null : sectionId}, ${url}, ${photo.caption},
+               ${photo.location}, ${photo.date},
                coalesce((SELECT max(sort) FROM sabrina_photo_photos
                          WHERE section_id IS NOT DISTINCT FROM ${isPool ? null : sectionId}), 0)
                  + 1,
-               false, false`);
+               false, false
+        ON CONFLICT (id) DO NOTHING`);
     });
     if (cover) {
       queries.push(s`UPDATE sabrina_photo_sections

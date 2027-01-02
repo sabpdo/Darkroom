@@ -2,8 +2,8 @@ import { NextResponse } from "next/server";
 import { put, putImage } from "@vercel/blob";
 import { csrfGuard, currentUser, rateLimit, tooManyRequests } from "@/lib/auth";
 import {
-  LEGACY_USER_ID, cleanupExpiredUploads, deletePrivateBlobs, recordUpload,
-  userStorageBytes,
+  LEGACY_USER_ID, cleanupExpiredUploads, deletePrivateBlobs,
+  releaseUploadReservation, reserveUpload,
 } from "@/lib/accounts";
 import {
   blobConfigured, canAccessPhotoPath, imageWithinLimits, isSvgBytes,
@@ -51,8 +51,11 @@ export async function POST(req: Request) {
   const limit = await rateLimit(req, "upload", user.id, 120, 3600_000);
   if (limit.limited) return tooManyRequests(limit.retryAfterSeconds);
 
-  const declared = Number(req.headers.get("content-length") || 0);
-  if (Number.isFinite(declared) && declared > MAX_UPLOAD_BYTES + 65536)
+  const declaredRaw = req.headers.get("content-length");
+  if (!declaredRaw)
+    return NextResponse.json({ error: "That upload could not be measured. Try again." }, { status: 411 });
+  const declared = Number(declaredRaw);
+  if (!Number.isFinite(declared) || declared > MAX_UPLOAD_BYTES + 65536)
     return NextResponse.json({ error: "That photo is too large to upload here. Try a smaller export." }, { status: 413 });
   const form = await req.formData().catch(() => null);
   const file = form?.get("file");
@@ -70,21 +73,29 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "That photo's dimensions are too large to store here." }, { status: 413 });
 
   const quota = storageQuota(user.isOwner);
-  if (quota && (await userStorageBytes(user.id)) + bytes.length > quota)
-    return NextResponse.json(
-      { error: "Your photo storage is full. Delete some photos and try again." },
-      { status: 413 });
-
   const base = file.name.replace(/\.[^.]*$/, "")
     .replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(-60) || "photo";
   const prefix = user.id === LEGACY_USER_ID ? "lightroom" : `lightroom/users/${user.id}`;
   const pathname = `${prefix}/${crypto.randomUUID()}-${base}.${sniffed.extension}`;
+  // Reserve quota/tracking atomically before bytes move; fail closed if
+  // accounting is unavailable rather than uploading untracked.
+  let reserved = false;
+  try { reserved = await reserveUpload(user.id, pathname, bytes.length, quota); }
+  catch (e) {
+    logServerError("upload-reserve", e);
+    return NextResponse.json({ error: "Upload failed. Try again in a moment." }, { status: 503 });
+  }
+  if (!reserved)
+    return NextResponse.json(
+      { error: "Your photo storage is full. Delete some photos and try again." },
+      { status: 413 });
+  let uploaded = false;
   try {
     const blob = await put(pathname, bytes, {
       access: "private", addRandomSuffix: false, contentType: sniffed.contentType,
       ...privateToken(),
     });
-    await recordUpload(user.id, blob.pathname, bytes.length);
+    uploaded = true;
     // Thumbnail derivatives via Vercel image optimisation (OIDC only;
     // a static token cannot call it). Failure never fails the upload —
     // the photo proxy falls back to the original.
@@ -105,6 +116,8 @@ export async function POST(req: Request) {
       width: sniffed.width, height: sniffed.height, contentType: sniffed.contentType,
     });
   } catch (e) {
+    if (uploaded) await deletePrivateBlobs([pathname]).catch(() => {});
+    else await releaseUploadReservation(pathname);
     logServerError("upload", e);
     return NextResponse.json({ error: "Upload failed. Check that private photo storage is connected, then try again." }, { status: 500 });
   }

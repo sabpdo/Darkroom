@@ -46,9 +46,18 @@ export async function POST(req: Request) {
     // Bootstrap owner only on a truly fresh install: no legacy password
     // and no pre-accounts library waiting to be claimed. createUser
     // re-checks "no accounts yet" inside its transaction.
-    const legacy = await getUserLibrary(LEGACY_USER_ID).catch(() => null);
+    // Fail closed: if the legacy library cannot be read we cannot prove
+    // this is a fresh install, so nobody bootstraps as owner.
+    let legacy;
+    try { legacy = await getUserLibrary(LEGACY_USER_ID); }
+    catch (e) {
+      logServerError("signup-legacy-check", e);
+      return NextResponse.json(
+        { error: "Signup is temporarily unavailable. Try again in a moment." },
+        { status: 503 });
+    }
     const bootstrapOwner = !legacyPassword()
-      && !legacy?.photos.length && !legacy?.collections.length;
+      && !legacy.photos.length && !legacy.collections.length;
     const verificationRequired = emailVerificationRequired();
     const user = await createUser(email, await hashPassword(pw), false, {
       emailVerified: !verificationRequired,
