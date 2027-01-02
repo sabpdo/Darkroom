@@ -1,5 +1,5 @@
 import { get } from "@vercel/blob";
-import { deletePrivateBlobs, recordUpload } from "./accounts";
+import { deletePrivateBlobs, getUploadReservation, recordUpload, releaseUploadReservation } from "./accounts";
 import {
   originalBytesMatchExtension, originalExtension,
 } from "./original-format";
@@ -63,6 +63,12 @@ export type VerifyOriginalResult =
 export async function verifyRetainedOriginal(
   userId: string, pathname: string, expectedSize?: number,
 ): Promise<VerifyOriginalResult> {
+  // Bound to the reservation minted with the token: no reservation,
+  // wrong owner, or wrong declared size => never delete anything.
+  const reservation = await getUploadReservation(pathname).catch(() => null);
+  if (!reservation || reservation.userId !== userId ||
+      (expectedSize !== undefined && expectedSize > 0 && reservation.sizeBytes !== expectedSize))
+    return { ok: false, reason: "missing" };
   let found: { head: Uint8Array; size: number } | null = null;
   try {
     found = await readHead(pathname);
@@ -70,12 +76,16 @@ export async function verifyRetainedOriginal(
     logServerError("original-verify-read", e);
     return { ok: false, reason: "missing" };
   }
-  if (!found) return { ok: false, reason: "missing" };
+  if (!found) {
+    if (!reservation.claimedAt) await releaseUploadReservation(pathname).catch(() => {});
+    return { ok: false, reason: "missing" };
+  }
   const badSize = !Number.isFinite(found.size) || found.size <= 0 ||
     found.size > MAX_ORIGINAL_BYTES ||
     (expectedSize !== undefined && expectedSize > 0 && found.size !== expectedSize);
   if (badSize || !originalBytesMatchExtension(found.head, originalExtension(pathname))) {
-    await deletePrivateBlobs([pathname]).catch(() => {});
+    // Claimed originals are never deleted by a re-verify.
+    if (!reservation.claimedAt) await deletePrivateBlobs([pathname]).catch(() => {});
     return { ok: false, reason: badSize ? "size" : "format" };
   }
   await recordUpload(userId, pathname, found.size);

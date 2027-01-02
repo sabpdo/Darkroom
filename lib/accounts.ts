@@ -1006,14 +1006,16 @@ export async function recordUpload(
     if (useLocal()) {
       if (!localStorePath()) return;
       const store = readLocal();
-      store.uploads[pathname] = { userId, sizeBytes, createdAt: Date.now(), claimedAt: null };
+      const prev = store.uploads[pathname];
+      store.uploads[pathname] = { userId, sizeBytes,
+        createdAt: prev?.createdAt ?? Date.now(), claimedAt: prev?.claimedAt ?? null };
       writeLocal(store); return;
     }
     const s = await db();
     await s`INSERT INTO darkroom_uploads(pathname,user_id,size_bytes,created_at)
             VALUES(${pathname},${userId},${sizeBytes},${Date.now()})
-            ON CONFLICT (pathname) DO UPDATE SET user_id=EXCLUDED.user_id,
-              size_bytes=EXCLUDED.size_bytes, created_at=EXCLUDED.created_at, claimed_at=NULL`;
+            ON CONFLICT (pathname) DO UPDATE SET size_bytes=EXCLUDED.size_bytes
+              WHERE darkroom_uploads.user_id=EXCLUDED.user_id`;
   } catch (error) { logServerError("record-upload", error); throw error; }
 }
 /** Atomically reserve quota + tracking for an upload BEFORE bytes move.
@@ -1048,6 +1050,18 @@ export async function reserveUpload(
       RETURNING pathname`,
   ]);
   return (results[1] as any[]).length > 0;
+}
+export async function getUploadReservation(pathname: string): Promise<
+  { userId: string; sizeBytes: number; claimedAt: number | null } | null> {
+  if (useLocal()) {
+    const u = readLocal().uploads[pathname];
+    return u ? { userId: u.userId, sizeBytes: u.sizeBytes, claimedAt: u.claimedAt ?? null } : null;
+  }
+  const s = await db();
+  const rows = await s`SELECT user_id, size_bytes, claimed_at FROM darkroom_uploads
+                       WHERE pathname=${pathname}`;
+  return rows[0] ? { userId: rows[0].user_id, sizeBytes: Number(rows[0].size_bytes),
+    claimedAt: rows[0].claimed_at == null ? null : Number(rows[0].claimed_at) } : null;
 }
 /** Drop a reservation whose upload never landed. */
 export async function releaseUploadReservation(pathname: string): Promise<void> {

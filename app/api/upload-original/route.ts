@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { handleUpload, type HandleUploadBody } from "@vercel/blob/client";
 import { csrfGuard, currentUser, rateLimit, tooManyRequests } from "@/lib/auth";
-import { LEGACY_USER_ID, reserveUpload } from "@/lib/accounts";
+import { LEGACY_USER_ID, releaseUploadReservation, reserveUpload } from "@/lib/accounts";
 import { MAX_ORIGINAL_BYTES, verifyRetainedOriginal } from "@/lib/original-verify";
 import { blobConfigured, logServerError, readJsonBody } from "@/lib/server-store";
 export const dynamic = "force-dynamic";
@@ -47,6 +47,7 @@ export async function POST(req: Request) {
   if (!blobConfigured())
     return NextResponse.json(
       { error: "Private photo storage is not connected yet." }, { status: 501 });
+  const reserved: string[] = [];
   try {
     const result = await handleUpload({
       body,
@@ -71,6 +72,7 @@ export async function POST(req: Request) {
         const quota = quotaFor(user.isOwner);
         if (!(await reserveUpload(user.id, pathname, size, quota)))
           throw new Error("Your photo storage is full. Delete some photos and try again.");
+        reserved.push(pathname);
         return {
           allowedContentTypes: ["application/octet-stream", "image/*"],
           maximumSizeInBytes: Math.min(size, MAX_ORIGINAL_BYTES),
@@ -89,6 +91,9 @@ export async function POST(req: Request) {
     });
     return NextResponse.json(result);
   } catch (e: any) {
+    // Token mint failed after reserving: release quota immediately.
+    for (const pathname of reserved)
+      await releaseUploadReservation(pathname).catch(() => {});
     const message = typeof e?.message === "string" && e.message.length < 200
       ? e.message : "Original upload failed.";
     logServerError("upload-original", e);

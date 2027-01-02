@@ -19,7 +19,7 @@ const csp = [
   "img-src 'self' data: blob: https://*.public.blob.vercel-storage.com https://*.blob.vercel-storage.com",
   "media-src 'self' data: blob:",
   "font-src 'self' data:",
-  "connect-src 'self' blob: data: https://cdn.jsdelivr.net https://huggingface.co https://*.huggingface.co https://*.hf.co",
+  "connect-src 'self' blob: data: https://cdn.jsdelivr.net https://huggingface.co https://*.huggingface.co https://*.hf.co https://blob.vercel-storage.com https://*.blob.vercel-storage.com",
   "worker-src 'self' blob:",
   "object-src 'none'",
   "base-uri 'self'",
