@@ -127,7 +127,7 @@ export const segmenterLoaded = () => segmenterPromise !== null;
 const resultCache = new Map<string, { result: SegResult; chars: number }>();
 let resultCacheChars = 0;
 export async function segCacheKey(src: string): Promise<string> {
-  const prefix = `${SEG_MODEL_ID}@${SEG_TRANSFORMERS_VERSION}:`;
+  const prefix = `${SEG_MODEL_ID}@${SEG_MODEL_REVISION}:q8:${SEG_TRANSFORMERS_VERSION}:`;
   try {
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(src));
     return prefix + [...new Uint8Array(digest)]

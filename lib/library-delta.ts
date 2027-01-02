@@ -118,3 +118,43 @@ export function applyDelta(current: Library, delta: LibraryDelta): Library {
 /** Rough wire size, so the client can choose delta vs full honestly. */
 export const deltaBytes = (delta: LibraryDelta): number =>
   new TextEncoder().encode(JSON.stringify(delta)).length;
+
+const SECTION_CAPS: Record<DeltaSection, number> = {
+  photos: 10000, collections: 500, presets: 500, publishQueue: 1000,
+  coverCrops: 1000, sharedAlbums: 200, backups: 100, trash: 2000,
+};
+/** Shape/cap validation for an untrusted delta before it is applied.
+ *  Returns an error string, or "" when the delta is well-formed. */
+export function validateDelta(delta: any): string {
+  if (!delta || typeof delta !== "object") return "delta missing";
+  if (!Number.isFinite(Number(delta.baseVersion))) return "baseVersion";
+  if (delta.catalogName !== undefined &&
+      (typeof delta.catalogName !== "string" || delta.catalogName.length > 120))
+    return "catalogName";
+  const sections = delta.sections;
+  if (!sections || typeof sections !== "object" || Array.isArray(sections))
+    return "sections";
+  for (const [name, change] of Object.entries<any>(sections)) {
+    if (!(DELTA_SECTIONS as readonly string[]).includes(name)) return `section ${name}`;
+    if (!change || typeof change !== "object") return `section ${name}`;
+    const cap = SECTION_CAPS[name as DeltaSection];
+    const upsert = change.upsert ?? [];
+    const remove = change.remove ?? [];
+    const order = change.order;
+    if (!Array.isArray(upsert) || upsert.length > cap) return `${name} upsert`;
+    if (!Array.isArray(remove) || remove.length > cap) return `${name} remove`;
+    if (order !== undefined && (!Array.isArray(order) || order.length > cap))
+      return `${name} order`;
+    const seen = new Set<string>();
+    for (const item of upsert) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return `${name} item`;
+      const key = keyOf(name as DeltaSection, item);
+      if (!key || key.length > 300 || seen.has(key)) return `${name} key`;
+      seen.add(key);
+    }
+    for (const key of [...remove, ...(order || [])]) {
+      if (typeof key !== "string" || !key || key.length > 300) return `${name} key`;
+    }
+  }
+  return "";
+}
