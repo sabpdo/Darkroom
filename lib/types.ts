@@ -108,7 +108,11 @@ export type RenderOptions = {
   watermarkText?: string;
   watermarkOpacity?: number; // 0..1 (values > 1 are read as 0..100)
   watermarkPosition?: "bottom-right" | "bottom-left" | "top-right" | "top-left" | "center";
-  colorSpace?: ColorSpace; // default "srgb" (identity); others are matrix approximations, see lib/audit.ts
+  colorSpace?: ColorSpace; // default "srgb". Display P3 / Adobe RGB are DISABLED in the render
+  // layer (no honest ICC-tagged conversion is available): requesting one exports
+  // sRGB with an embedded sRGB ICC profile plus a warning, never mislabelled values.
+  signal?: AbortSignal; // cancels between/inside render stages (AbortError)
+  onWarning?: (message: string) => void; // caps, colour-space and RAW working-copy warnings
   upscale?: 1 | 2; // overrides edits.enhance.upscale for this render
   quality?: number; // JPEG/WebP quality 0..1, default 0.92
   format?: "jpeg" | "png" | "webp"; // encoded format of blob/dataUrl, default jpeg
@@ -234,12 +238,36 @@ export const defaultEdits = (): Edits => ({
 const num = (v: any, fallback: number, lo: number, hi: number) => {
   const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback;
 };
+/** Warnings collected while normalising: every truncation / clamp /
+ *  dropped payload is reported here instead of happening silently.
+ *  Pass an array to collect them; omit it for the old silent behaviour
+ *  on hot paths (render). UI import/load paths should pass one and
+ *  surface the messages. */
+export type NormalizeWarnings = string[];
+const warnCap = (warnings: NormalizeWarnings | undefined, arr: unknown, cap: number, label: string) => {
+  if (warnings && Array.isArray(arr) && arr.length > cap && warnings.length < 50)
+    warnings.push(`${label}: kept ${cap} of ${arr.length} (cap).`);
+};
+const warnMsg = (warnings: NormalizeWarnings | undefined, msg: string) => {
+  if (warnings && warnings.length < 50 && !warnings.includes(msg)) warnings.push(msg);
+};
 /** Fill in fields older saved libraries do not have yet. */
-export function normalizeEdits(raw: any): Edits {
+export function normalizeEdits(raw: any, warnings?: NormalizeWarnings): Edits {
   const d = defaultEdits(); if (!raw || typeof raw !== "object") return d;
   const g = raw.grading || {}, zone = (z: any, dz: GradeZone): GradeZone => ({
     hue: num(z?.hue, dz.hue, 0, 360), saturation: num(z?.saturation, 0, 0, 100),
   });
+  warnCap(warnings, raw.masks, 24, "Masks");
+  warnCap(warnings, raw.heals, 200, "Heal spots");
+  warnCap(warnings, raw.redeye, 50, "Red-eye spots");
+  if (Array.isArray(raw.masks)) for (const m of raw.masks) {
+    warnCap(warnings, m?.points, 600, "Brush points");
+    warnCap(warnings, m?.components, 24, "Mask components");
+    warnCap(warnings, m?.zones, 24, "People zones");
+    if (m?.seg && !(typeof m.seg.png === "string" && m.seg.png.startsWith("data:image/png")
+        && m.seg.png.length <= 600_000))
+      warnMsg(warnings, "A segmentation mask payload was dropped (missing or over the 600k cap); that mask falls back to the labelled approximation.");
+  }
   return {
     exposure: num(raw.exposure, 0, -100, 100),
     contrast: num(raw.contrast, 0, -100, 100),
@@ -315,9 +343,32 @@ export function normalizeEdits(raw: any): Edits {
     curves: (() => { const dc = defaultCurves(); const out: any = {};
       for (const ch of ["rgb","r","g","b"] as const) {
         const pts = Array.isArray(raw.curves?.[ch]) ? raw.curves[ch] : dc[ch];
-        out[ch] = pts.slice(0,16).map((pt:any)=>({x:num(pt?.x,0,0,255),y:num(pt?.y,0,0,255)}))
+        warnCap(warnings, pts, 16, `Curve points (${ch})`);
+        const sorted = pts.slice(0,16).map((pt:any)=>({x:num(pt?.x,0,0,255),y:num(pt?.y,0,0,255)}))
           .sort((a:any,b:any)=>a.x-b.x);
-        if (out[ch].length < 2) out[ch] = dc[ch];
+        // Merge duplicate x (average y) and guarantee x=0 / x=255
+        // endpoints by extrapolation, matching lib/image-core.ts.
+        const merged: CurvePoint[] = [];
+        for (const pt of sorted) {
+          const last = merged[merged.length - 1];
+          if (last && Math.abs(last.x - pt.x) < 0.5) {
+            last.y = (last.y + pt.y) / 2;
+            warnMsg(warnings, "Curve points at the same x were merged.");
+          } else merged.push({ ...pt });
+        }
+        if (merged.length < 2) { out[ch] = dc[ch]; continue; }
+        if (merged[0].x > 0) {
+          const [a, b] = merged, slope = (b.y - a.y) / Math.max(1, b.x - a.x);
+          merged.unshift({ x: 0, y: Math.min(255, Math.max(0, a.y - slope * a.x)) });
+          warnMsg(warnings, "Curve had no point at x=0; endpoint extrapolated.");
+        }
+        const tail = merged[merged.length - 1];
+        if (tail.x < 255) {
+          const a = merged[merged.length - 2], slope = (tail.y - a.y) / Math.max(1, tail.x - a.x);
+          merged.push({ x: 255, y: Math.min(255, Math.max(0, tail.y + slope * (255 - tail.x))) });
+          warnMsg(warnings, "Curve had no point at x=255; endpoint extrapolated.");
+        }
+        out[ch] = merged;
       } return out as Curves; })(),
     detail: { sharpen: num(raw.detail?.sharpen,0,0,150), radius: num(raw.detail?.radius,1,0.5,3),
       noise: num(raw.detail?.noise,0,0,100), noiseColor: num(raw.detail?.noiseColor,0,0,100) },
@@ -335,8 +386,16 @@ export function normalizeEdits(raw: any): Edits {
     straighten: num(raw.straighten,0,-45,45),
     flipH: Boolean(raw.flipH), flipV: Boolean(raw.flipV),
     rotate: [0,90,180,270].includes(raw.rotate) ? raw.rotate : 0,
-    cropRect: raw.cropRect ? { x: num(raw.cropRect.x,0,0,95), y: num(raw.cropRect.y,0,0,95),
-      w: num(raw.cropRect.w,100,5,100), h: num(raw.cropRect.h,100,5,100) } : null,
+    cropRect: raw.cropRect ? (() => {
+      // Preserve the crop SIZE and shift the origin back inside the
+      // frame; only shrink when the size itself exceeds the frame.
+      let w = num(raw.cropRect.w,100,5,100), h = num(raw.cropRect.h,100,5,100);
+      let x = num(raw.cropRect.x,0,0,100), y = num(raw.cropRect.y,0,0,100);
+      if (x + w > 100 || y + h > 100)
+        warnMsg(warnings, "Crop rectangle extended past the frame; origin shifted inside, size preserved.");
+      x = Math.min(x, 100 - w); y = Math.min(y, 100 - h);
+      return { x: Math.max(0, x), y: Math.max(0, y), w, h };
+    })() : null,
     redeye: Array.isArray(raw.redeye) ? raw.redeye.slice(0,50).map((r:any,i:number)=>({
       id: String(r?.id||`redeye-${i}`), x: num(r?.x,50,0,100), y: num(r?.y,50,0,100), r: num(r?.r,2,0.5,15) })) : [],
     enhance: {
@@ -556,6 +615,22 @@ export type RawInfo = {
   /** Sensor output size, when decoded. */
   fullWidth?: number; fullHeight?: number;
   note: string; // honest note: decoded working copy vs embedded preview
+  /** True when src is a generated placeholder frame, not image data. */
+  placeholder?: boolean;
+  /** EXIF orientation (1..8) reported by the decoder, when known. */
+  orientation?: number;
+  /** Embedded preview size, when the preview path was used / reported. */
+  previewWidth?: number; previewHeight?: number;
+  /** Bit depth of the decode the working copy was made from (16 for LibRaw). */
+  bitDepth?: number;
+  /** The Photo model has no original-file field, so this is normally
+   *  false/absent: the original RAW bytes are not retained. */
+  originalRetained?: boolean;
+  /** Private Blob pathname of the retained original RAW file, if uploaded. */
+  originalPathname?: string;
+  /** Session cache key for the 16-bit decode (lib/rawdecode.ts), if cached. */
+  cacheKey?: string;
+  warnings?: string[];
 };
 export type Snapshot = { id: string; name: string; createdAt: number; edits: Edits };
 export type HistoryEntry = { id: string; label: string; at: number; edits: Edits };
@@ -595,6 +670,14 @@ export type Photo = {
   colorLabel?: string; // red/yellow/green/blue/purple or ""
   stackId?: string; // photos sharing a stackId form one stack
   stackTop?: boolean; // shown when the stack is collapsed
+  /** SHA-256 (hex) of the imported file bytes; keys preview caches. */
+  contentHash?: string;
+  /** Retained original file (RAW or oversized original) in private storage. */
+  originalPathname?: string;
+  originalName?: string;
+  originalBytes?: number;
+  /** Set while the photo sits in Library.trash. */
+  deletedAt?: number;
 };
 export type Collection = { id: string; name: string; sort: number };
 export type SharedAlbum = {
@@ -624,24 +707,41 @@ export type Library = {
   catalogName?: string;
   sharedAlbums?: SharedAlbum[];
   backups?: BackupMeta[]; // metadata about catalog backups, not the backups themselves
+  /** Soft-deleted photos. Originals are kept until permanently deleted. */
+  trash?: Photo[];
 };
 export const emptyLibrary = (): Library => ({
   collections: [], photos: [], presets: [], publishQueue: [], coverCrops: [],
   version: LIBRARY_VERSION, catalogName: "My Catalog", sharedAlbums: [], backups: [],
+  trash: [],
 });
 
 const str = (v: any, fallback: string, max: number) =>
   typeof v === "string" ? v.slice(0, max) : fallback;
 const normalizeComment = (c: any, i: number): PhotoComment => ({
   id: str(c?.id, `comment-${i}`, 80) || `comment-${i}`,
-  author: str(c?.author, "Sabrina", 60),
+  author: str(c?.author, "You", 60),
   text: str(c?.text, "", 2000),
   at: num(c?.at, 0, 0, Number.MAX_SAFE_INTEGER),
 });
 const normalizeComments = (raw: any, cap: number): PhotoComment[] =>
   Array.isArray(raw) ? raw.slice(-cap).map(normalizeComment).filter((c) => c.text) : [];
-export function normalizePhoto(raw: any, i = 0): Photo {
+export function normalizePhoto(raw: any, i = 0, warnings?: NormalizeWarnings): Photo {
   const p = raw && typeof raw === "object" ? raw : {};
+  warnCap(warnings, p.keywords, PHOTO_CAPS.keywords, "Keywords");
+  warnCap(warnings, p.faceTags, PHOTO_CAPS.faceTags, "Face tags");
+  warnCap(warnings, p.snapshots, PHOTO_CAPS.snapshots, "Snapshots (oldest dropped)");
+  warnCap(warnings, p.history, PHOTO_CAPS.history, "History (oldest dropped)");
+  warnCap(warnings, p.comments, PHOTO_CAPS.comments, "Comments (oldest dropped)");
+  warnCap(warnings, p.memberships, PHOTO_CAPS.memberships, "Memberships");
+  if (p.exif && typeof p.exif === "object")
+    warnCap(warnings, Object.keys(p.exif), PHOTO_CAPS.exifEntries, "EXIF entries");
+  if (typeof p.smartPreview === "string" && p.smartPreview.length > PHOTO_CAPS.smartPreviewChars)
+    warnMsg(warnings, "Smart preview dropped (over size cap).");
+  if (typeof p.name === "string" && p.name.length > 200)
+    warnMsg(warnings, "Photo name truncated to 200 characters.");
+  if (typeof p.caption === "string" && p.caption.length > 2000)
+    warnMsg(warnings, "Caption truncated to 2000 characters.");
   const keywords: string[] = [];
   if (Array.isArray(p.keywords)) {
     const seen = new Set<string>();
@@ -674,7 +774,7 @@ export function normalizePhoto(raw: any, i = 0): Photo {
     ...(typeof p.pathname === "string" && p.pathname ? { pathname: p.pathname.slice(0, 500) } : { pathname: undefined }),
     rating: Math.round(num(p.rating, 0, 0, 5)),
     flag: p.flag === "pick" || p.flag === "reject" ? p.flag : "none",
-    edits: normalizeEdits(p.edits),
+    edits: normalizeEdits(p.edits, warnings),
     memberships: Array.isArray(p.memberships)
       ? p.memberships.slice(0, PHOTO_CAPS.memberships)
           .filter((m: any) => m && typeof m.collectionId === "string")
@@ -699,6 +799,21 @@ export function normalizePhoto(raw: any, i = 0): Photo {
           ...(Number.isFinite(Number(p.raw.fullWidth)) && p.raw.fullWidth
             ? { fullWidth: Math.round(Number(p.raw.fullWidth)),
                 fullHeight: Math.round(Number(p.raw.fullHeight) || 0) } : {}),
+          ...(p.raw.placeholder ? { placeholder: true } : {}),
+          ...(Number.isFinite(Number(p.raw.orientation)) && p.raw.orientation
+            ? { orientation: Math.round(Number(p.raw.orientation)) } : {}),
+          ...(Number.isFinite(Number(p.raw.previewWidth)) && p.raw.previewWidth
+            ? { previewWidth: Math.round(Number(p.raw.previewWidth)),
+                previewHeight: Math.round(Number(p.raw.previewHeight) || 0) } : {}),
+          ...(Number.isFinite(Number(p.raw.bitDepth)) && p.raw.bitDepth
+            ? { bitDepth: Math.round(Number(p.raw.bitDepth)) } : {}),
+          ...(p.raw.originalRetained ? { originalRetained: true } : {}),
+          ...(typeof p.raw.originalPathname === "string" && p.raw.originalPathname
+            ? { originalPathname: p.raw.originalPathname.slice(0, 500) } : {}),
+          ...(typeof p.raw.cacheKey === "string" && p.raw.cacheKey
+            ? { cacheKey: p.raw.cacheKey.slice(0, 128) } : {}),
+          ...(Array.isArray(p.raw.warnings)
+            ? { warnings: p.raw.warnings.slice(0, 10).map((w: any) => String(w).slice(0, 300)) } : {}),
           note: str(p.raw.note, "", 300) }
       : null,
     virtualCopyOf: typeof p.virtualCopyOf === "string" && p.virtualCopyOf ? p.virtualCopyOf.slice(0, 120) : null,
@@ -739,6 +854,16 @@ export function normalizePhoto(raw: any, i = 0): Photo {
     colorLabel: ["red","yellow","green","blue","purple"].includes(p.colorLabel) ? p.colorLabel : "",
     stackId: typeof p.stackId === "string" ? p.stackId.slice(0, 120) : "",
     stackTop: Boolean(p.stackTop),
+    ...(typeof p.contentHash === "string" && /^[a-f0-9]{16,128}$/i.test(p.contentHash)
+      ? { contentHash: p.contentHash.toLowerCase() } : { contentHash: undefined }),
+    ...(typeof p.originalPathname === "string" && p.originalPathname
+      ? { originalPathname: p.originalPathname.slice(0, 500) } : { originalPathname: undefined }),
+    ...(typeof p.originalName === "string" && p.originalName
+      ? { originalName: p.originalName.slice(0, 240) } : { originalName: undefined }),
+    ...(Number.isFinite(Number(p.originalBytes)) && Number(p.originalBytes) > 0
+      ? { originalBytes: Math.round(Number(p.originalBytes)) } : { originalBytes: undefined }),
+    ...(Number.isFinite(Number(p.deletedAt)) && Number(p.deletedAt) > 0
+      ? { deletedAt: Number(p.deletedAt) } : { deletedAt: undefined }),
   };
 }
 /** A virtual copy: same src/metadata, its own edits, pointing back at the original. */
@@ -770,8 +895,16 @@ export const makeSharedAlbum = (id: string, name: string, collectionId: string, 
   createdAt: at, updatedAt: at, comments: [],
 });
 
-export function normalizeLibrary(raw: any): Library {
+export function normalizeLibrary(raw: any, warnings?: NormalizeWarnings): Library {
   if (!raw || typeof raw !== "object") return emptyLibrary();
+  warnCap(warnings, raw.collections, 500, "Collections");
+  warnCap(warnings, raw.photos, 10000, "Photos");
+  warnCap(warnings, raw.presets, 500, "Presets");
+  warnCap(warnings, raw.publishQueue, 1000, "Publish queue (oldest dropped)");
+  warnCap(warnings, raw.coverCrops, 1000, "Cover crops");
+  warnCap(warnings, raw.sharedAlbums, 200, "Shared albums");
+  warnCap(warnings, raw.backups, 100, "Backups (oldest dropped)");
+  warnCap(warnings, raw.trash, 2000, "Trash (oldest dropped)");
   const queueStatuses: QueueStatus[] = ["queued", "waiting-setup", "publishing", "published", "failed"];
   return {
     collections: (Array.isArray(raw.collections) ? raw.collections : []).slice(0, 500)
@@ -784,7 +917,7 @@ export function normalizeLibrary(raw: any): Library {
     photos: (() => {
       const collectionIds = new Set((Array.isArray(raw.collections) ? raw.collections : [])
         .map((c: any) => String(c?.id || "")));
-      return (Array.isArray(raw.photos) ? raw.photos : []).slice(0, 10000).map(normalizePhoto)
+      return (Array.isArray(raw.photos) ? raw.photos : []).slice(0, 10000).map((photoRaw: any, i: number) => normalizePhoto(photoRaw, i, warnings))
         .map((photo: Photo) => ({ ...photo,
           memberships: photo.memberships.filter((m: Membership) => collectionIds.has(m.collectionId)) }));
     })(),
@@ -837,9 +970,22 @@ export function normalizeLibrary(raw: any): Library {
           ? { sizeBytes: Math.max(0, Math.round(Number(b.sizeBytes))) } : {}),
         ...(typeof b.note === "string" ? { note: b.note.slice(0, 500) } : {}),
       })),
+    trash: (Array.isArray(raw.trash) ? raw.trash : []).slice(-2000)
+      .filter((t: any) => t && typeof t === "object")
+      .map((t: any, i: number) => normalizePhoto(t, i, warnings)),
   };
 }
 export const filterCss = (e: Pick<Edits, "exposure" | "contrast" | "saturation">) =>
   `brightness(${(1 + e.exposure / 100).toFixed(3)}) contrast(${(1 + e.contrast / 100).toFixed(3)}) saturate(${Math.max(0, 1 + e.saturation / 100).toFixed(3)})`;
 export const aspectValue = (a: Aspect): number | null =>
   a === "1:1" ? 1 : a === "4:5" ? 4 / 5 : a === "3:2" ? 3 / 2 : a === "16:9" ? 16 / 9 : null;
+
+/** normalize* variants that also return every truncation/clamp warning. */
+export const normalizeEditsWithReport = (raw: any) => {
+  const warnings: NormalizeWarnings = [];
+  return { edits: normalizeEdits(raw, warnings), warnings };
+};
+export const normalizeLibraryWithReport = (raw: any) => {
+  const warnings: NormalizeWarnings = [];
+  return { library: normalizeLibrary(raw, warnings), warnings };
+};

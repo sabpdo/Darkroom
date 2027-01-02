@@ -24,6 +24,7 @@
 - [Deployment](#deployment)
 - [How It Works](#how-it-works)
 - [Accounts and Storage](#accounts-and-storage)
+- [Security](#security)
 - [Honest Limits](#honest-limits)
 
 ---
@@ -109,7 +110,7 @@ The shell adapts to phones: rails stack, the right rail becomes a bottom sheet, 
 
 ## Prerequisites
 
-- **Node.js**: v18 or higher
+- **Node.js**: v20.9 or higher (pinned in `package.json` engines: `>=20.9.0 <25`)
 - **npm**: package manager
 - **Neon account and Vercel Blob stores**: for cloud libraries and publishing (optional locally — without them the library is on-device only and labeled as such)
 
@@ -156,8 +157,17 @@ Names only — real values live in Vercel, never in this repo.
 | `BLOB_READ_WRITE_TOKEN` | Static token alternative for the private Blob store | Alternative to `BLOB_STORE_ID` |
 | `PORTFOLIO_BLOB_READ_WRITE_TOKEN` | Token for the public Blob store used by the photography portfolio, so published copies get a public URL | For Publish |
 | `PORTFOLIO_DATABASE_URL` | Portfolio database connection, if separate | Optional |
+| `DARKROOM_SIGNUP_MODE` | `open`, `allowlist`, or `closed` (default: allowlist when one is set, else open) | Optional |
+| `DARKROOM_SIGNUP_ALLOWLIST` | Comma-separated emails and/or `@domain` entries allowed to sign up | Optional |
+| `DARKROOM_MAX_ACCOUNTS` | Total account cap (default 100, `0` = unlimited) | Optional |
+| `RESEND_API_KEY` + `DARKROOM_EMAIL_FROM` | Send email-verification and password-reset links via Resend; setting both turns verification on for new accounts | For verification/reset |
+| `DARKROOM_APP_URL` | Public base URL used in verification/reset links | Optional |
+| `DARKROOM_REQUIRE_EMAIL_VERIFICATION` | `1` forces verification even if mail delivery is broken | Optional |
+| `DARKROOM_LIBRARY_MAX_BYTES` | Library save body cap (default 8 MB) | Optional |
+| `DARKROOM_MAX_IMAGE_PIXELS` | Upload pixel cap (default 80 MP) | Optional |
+| `DARKROOM_USER_STORAGE_MAX_BYTES` | Per-account private-blob quota (`0`/unset = off) | Optional |
 
-Uploads through the server are capped near Vercel's roughly 4.5 MB request limit; larger photos are shrunk client-side to a maximum 3000px JPEG before cloud upload. Uploads refuse a public store on purpose — originals only ever go to the private store.
+Uploads through the server are capped near Vercel's roughly 4.5 MB request limit; larger photos re-encode at original dimensions first and only downscale when needed (the import summary says so). Original RAW/oversized files are retained client-direct in the private store when a read-write token is configured; otherwise the photo is labeled as not retained. Uploads refuse a public store on purpose — originals only ever go to the private store.
 
 ---
 
@@ -188,9 +198,13 @@ npm run dev        # development server (local preview login)
 npm run build      # production build
 npm start          # production server
 npm run typecheck  # TypeScript check
+npm run lint       # typecheck + test syntax
+npm test           # node --test security-helper tests
 ```
 
 ---
+
+Darkroom is installable (PWA manifest + service worker). The service worker caches only the app shell and static assets for offline opening; API responses and photos are never cached. Signup is closed by default (allowlist when one is configured); open signup requires `DARKROOM_SIGNUP_MODE=open`. Per-account storage quota defaults to 2 GB (owner 20 GB). Deleted photos go to Trash with originals kept until permanently deleted, catalog restore is confirm-first with an automatic backup and undo, and batch export downloads one ZIP.
 
 ## Deployment
 
@@ -221,6 +235,23 @@ The owner account publishes directly into photography portfolio chapters. The pu
 - The pre-accounts library is claimed from the login screen via "Claim owner library", proving ownership with the legacy shared password and choosing an email and new password. The library is copied to the owner account and the legacy row kept as a backup; after claiming, the shared password stops working
 - With `DATABASE_URL` and a connected private Blob store, library state syncs to Neon and originals live in the private store, served only through the locked `/api/photo` route
 - Without them, photos and edits persist in this browser only (IndexedDB), clearly labeled "On this device only" in the header. There is no fake cloud sync, and device-mode photos do not move to the cloud automatically later — re-add them after connecting storage
+
+---
+
+## Security
+
+- **Accounts**: scrypt password hashes with per-user salts; sessions are random tokens in an httpOnly, SameSite=Lax cookie with only the token hash stored server-side (30 days, max 10 per account, list/revoke via `GET|POST /api/sessions`). Password change (`POST /api/account/password`) revokes other sessions.
+- **Signup bounds**: `DARKROOM_SIGNUP_MODE` / `DARKROOM_SIGNUP_ALLOWLIST` / `DARKROOM_MAX_ACCOUNTS` cap who can register; the quota is enforced inside the signup transaction. Existing accounts are never affected by these settings.
+- **Verification and reset**: single-use, hashed, expiring tokens (`POST /api/verify-email`, `/api/verify-email/resend`, `/api/password-reset`, `/api/password-reset/confirm`), delivered via Resend when `RESEND_API_KEY` + `DARKROOM_EMAIL_FROM` are set. Reset consumes the token, changes the password, and revokes all sessions atomically. Responses are generic so registered addresses cannot be probed. Accounts that predate verification are grandfathered as verified.
+- **Owner claim**: one transaction under an advisory lock with a single-use claim row and a unique partial index on the owner flag — exactly one claim can ever succeed, the legacy library copies only while the owner's is empty, and legacy sessions are revoked. The claim is Sabrina's to make; nothing here claims it automatically.
+- **Rate limits**: persistent fixed-window counters in Neon (`darkroom_rate_limits`, hashed keys) for login/claim/signup/reset/upload/publish/library saves, with a stricter in-memory fallback if the database is unreachable.
+- **CSRF**: every mutation checks Origin/Sec-Fetch-Site against the host, on top of the SameSite cookie.
+- **Uploads and publishing**: files are identified by magic bytes (never the declared MIME type), SVG is rejected, dimensions/frames are pixel-capped, and published copies are stripped of EXIF/GPS/XMP before upload. Publish validates the whole batch first, uploads with bounded parallelism, inserts all portfolio rows in one transaction, and deletes or queues orphaned blobs on any failure. Removing photos from a library deletes their private blobs; unclaimed uploads expire after 24 hours.
+- **Library sync**: saves are byte-capped, unknown fields and foreign blob paths are stripped server-side, and each library row carries a version. Clients that send `{ library, baseVersion, base }` get a per-item three-way merge on conflict instead of an overwrite; older unconditional saves still work.
+- **Photo proxy**: `/api/photo` is owner-scoped, ETag/304-aware, privately cacheable, and serves stored WebP thumbnails with `?w=320|640|1024` (generated on upload/first use when OIDC blob auth is available, original as fallback).
+- **Headers and optimizer**: CSP, HSTS, frame denial, and friends on every route; the Next image optimizer only proxies known Vercel Blob/portfolio hosts and never SVG.
+- **Fail closed**: in production there is no JSON-file account store — without `DATABASE_URL` the app refuses account operations instead of writing credentials to disk. Runtime migrations are additive (`IF NOT EXISTS` tables/columns/indexes; auth tokens carry a foreign key to users — sessions intentionally do not, because the pre-claim legacy session uses a sentinel id).
+- **Disclosure**: error messages and the signed-out session response reveal only what the login screen needs; server logs carry an error scope/name/code, never bodies, tokens, or connection strings. `.env*` files are git-ignored except `.env.example` (names only).
 
 ---
 

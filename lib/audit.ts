@@ -14,7 +14,7 @@
  */
 import {
   BackupMeta, ColorSpace, Library, Photo, RawInfo,
-  LIBRARY_VERSION, normalizeLibrary,
+  LIBRARY_VERSION, normalizeLibrary, normalizeLibraryWithReport,
 } from "./types";
 
 export type { ColorSpace } from "./types";
@@ -499,7 +499,9 @@ export function parseCatalog(input: string | unknown): CatalogImport {
   if (!ok) throw new Error(`Invalid catalog: ${errors.join(" ")}`);
   const obj = raw as Record<string, any>;
   const isWrapped = obj.format === CATALOG_FORMAT;
-  const library = normalizeLibrary(isWrapped ? obj.library : obj);
+  const { library, warnings: normalizeWarnings } =
+    normalizeLibraryWithReport(isWrapped ? obj.library : obj);
+  warnings.push(...normalizeWarnings);
   if (isWrapped && typeof obj.catalogName === "string" && obj.catalogName) {
     library.catalogName = obj.catalogName.slice(0, 120);
   }

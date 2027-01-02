@@ -1,59 +1,78 @@
 import { NextResponse } from "next/server";
 import {
-  COOKIE, cookieOptions, hashPassword, legacyPasswordMatches,
-  rateLimited, recordAuthFailure, setupNeeded, validEmail, verifyPassword,
+  COOKIE, authFailureLimit, clearAuthFailures, cookieOptions, csrfGuard,
+  hashPassword, legacyPasswordMatches, passwordPolicyError, recordAuthFailure,
+  setupNeeded, tooManyRequests, userAgentOf, validEmail, verifyPassword,
 } from "@/lib/auth";
 import {
-  createSession, createUser, findUserByEmail, makeOwner,
-  migrateLegacyLibrary, ownerExists, publicUser,
+  claimOwnerAccount, createSession, findUserByEmail, ownerExists, publicUser,
 } from "@/lib/accounts";
+import { logServerError, readJsonBody } from "@/lib/server-store";
 export const dynamic = "force-dynamic";
 
 /* Claim the existing (pre-accounts) library as the owner account.
- * Proof is the current shared Darkroom password. The legacy library is
- * copied to the owner account; the legacy row stays as a backup. After
- * claiming, the shared password no longer logs anyone in. If an account
- * with that email already exists, its password must match and it is
- * upgraded to owner instead of creating a second account. */
+ * Proof is the current shared Darkroom password. The claim itself is a
+ * single transaction guarded by an advisory lock and a single-use claim
+ * row (see claimOwnerAccount): exactly one claim can ever succeed, the
+ * legacy library is copied only while the owner's is empty, the legacy
+ * row stays as a backup, and legacy/prior sessions are revoked. After
+ * claiming, the shared password no longer logs anyone in. */
 export async function POST(req: Request) {
+  const csrf = csrfGuard(req);
+  if (csrf) return csrf;
   if (setupNeeded())
     return NextResponse.json({ error: "Darkroom is not set up yet." }, { status: 503 });
-  const body = await req.json().catch(() => ({}));
-  const email = String(body.email || "").trim().toLowerCase();
-  const pw = String(body.password || "");
-  const legacyPw = String(body.legacyPassword || "");
+  const body = await readJsonBody(req, 16_384);
+  if ("error" in body)
+    return NextResponse.json({ error: "That request could not be read." }, { status: 400 });
+  const email = String(body.value.email || "").trim().toLowerCase();
+  const pw = String(body.value.password || "");
+  const legacyPw = String(body.value.legacyPassword || "");
   if (!validEmail(email))
     return NextResponse.json({ error: "Enter a valid email address." }, { status: 400 });
-  if (pw.length < 8)
-    return NextResponse.json({ error: "Use a new password of at least 8 characters." }, { status: 400 });
-  if (rateLimited("claim"))
-    return NextResponse.json({ error: "Too many tries. Wait a few minutes and try again." }, { status: 429 });
-  if (await ownerExists())
+  const policy = passwordPolicyError(pw, email);
+  if (policy) return NextResponse.json({ error: policy }, { status: 400 });
+
+  const failures = await authFailureLimit(req, "claim", email, 8);
+  if (failures.limited) return tooManyRequests(failures.retryAfterSeconds);
+  const ipFailures = await authFailureLimit(req, "claim-ip", "", 20);
+  if (ipFailures.limited) return tooManyRequests(ipFailures.retryAfterSeconds);
+
+  if (await ownerExists().catch(() => false))
     return NextResponse.json({ error: "The owner library has already been claimed." }, { status: 409 });
   if (!legacyPasswordMatches(legacyPw)) {
-    recordAuthFailure("claim");
+    await recordAuthFailure(req, "claim", email);
+    await recordAuthFailure(req, "claim-ip", "");
     return NextResponse.json(
       { error: "That current Darkroom password did not match, so nothing was claimed." },
       { status: 401 });
   }
   try {
-    let user = await findUserByEmail(email);
-    if (user) {
-      if (!(await verifyPassword(pw, user.passwordHash)))
-        return NextResponse.json(
-          { error: "An account with that email exists. Enter its password to make it the owner account." },
-          { status: 409 });
-      await makeOwner(user.id);
-      user = { ...user, isOwner: true };
-    } else {
-      user = await createUser(email, await hashPassword(pw), true);
+    const existing = await findUserByEmail(email);
+    if (existing && !(await verifyPassword(pw, existing.passwordHash))) {
+      await recordAuthFailure(req, "claim", email);
+      return NextResponse.json(
+        { error: "Those details did not match an account that can claim the library." },
+        { status: 409 });
     }
-    const migrated = await migrateLegacyLibrary(user.id);
+    const { user, migrated } = await claimOwnerAccount({
+      email,
+      passwordHash: existing ? existing.passwordHash : await hashPassword(pw),
+      existingUserId: existing?.id,
+      expectedPasswordHash: existing?.passwordHash,
+    });
+    await clearAuthFailures(req, "claim", email);
     const res = NextResponse.json({ ok: true, user: publicUser(user), migrated });
-    res.cookies.set(COOKIE, await createSession(user.id), cookieOptions);
+    res.cookies.set(COOKIE, await createSession(user.id, { userAgent: userAgentOf(req) }), cookieOptions);
     return res;
-  } catch (e) {
-    console.error("claim failed", e);
+  } catch (e: any) {
+    if (e?.message === "owner-claimed")
+      return NextResponse.json({ error: "The owner library has already been claimed." }, { status: 409 });
+    if (e?.message === "claim-password-mismatch")
+      return NextResponse.json(
+        { error: "Those details did not match an account that can claim the library." },
+        { status: 409 });
+    logServerError("claim", e);
     return NextResponse.json({ error: "Claiming failed. Your existing library is unchanged." }, { status: 500 });
   }
 }

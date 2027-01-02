@@ -2460,3 +2460,97 @@ input[type=range][data-label="Tint"]::-moz-range-track{
    above the tabs (in the scroll container's top padding), so labels
    like COLOR SPACE are not half-clipped over the tab bar. */
 .deliver-tabs{box-shadow:0 -22px 0 var(--panel,#242424)}
+
+/* ===== UI/mobile/a11y audit 21-43 ===== */
+/* Restructured rows: rename/delete and preset delete are sibling
+   buttons now, never nested inside another button. */
+.side-item-row{display:flex;align-items:center;gap:2px;border:1px solid transparent;border-radius:12px}
+.side-item-row .side-item{flex:1;min-width:0;width:auto}
+.side-item-row .mini-btn{flex:none}
+.side-item-row.drop-over{border-color:var(--accent);background:var(--accent-soft,rgba(208,139,91,.15))}
+.preset-row-flex{display:flex;align-items:center;gap:4px;margin-bottom:8px}
+.preset-row-flex .preset-row{flex:1;min-width:0;margin-bottom:0}
+.preset-row-flex .mini-btn{flex:none}
+.field .field-label{display:block;font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);margin-bottom:7px}
+.panel-head-split{display:flex;align-items:center;gap:8px}
+.panel-head-toggle{display:flex;align-items:center;gap:8px;background:none;border:none;color:inherit;font:inherit;text-align:left;cursor:pointer;min-width:0;padding:0}
+/* Slider value is a real button (type-in); reset sits in its own
+   reserved column so rows never shift when it appears. */
+.slider-row{grid-template-columns:92px 1fr 44px auto}
+.shell .slider-row{grid-template-columns:84px minmax(0,1fr) 40px auto}
+.classic-layout .slider-row,.panel-stack .slider-row,.quick-develop .slider-row,
+.enhance-panel .slider-row{grid-template-columns:88px minmax(0,1fr) 40px auto}
+.scrub-value{background:none;border:none;color:var(--muted);font:inherit;font-size:12.5px;
+  text-align:right;font-variant-numeric:tabular-nums;cursor:pointer;padding:2px 0;min-width:40px}
+.slider-reset{background:none;border:none;color:var(--muted);cursor:pointer;border-radius:8px;
+  width:28px;height:28px;display:grid;place-items:center;padding:0}
+.slider-reset:hover{color:var(--ink)}
+/* Focus visibility for the newly keyboard-operable surfaces. */
+.card:focus-visible,.page-figure:focus-visible,.preview:focus-visible,
+.crop-rect:focus-visible,.map-svg:focus-visible{outline:2px solid var(--copper,#D08B5B);outline-offset:2px}
+.map-pin{cursor:pointer}
+.map-pin:focus{outline:none}
+.map-pin:focus circle,.map-pin:focus-visible circle{stroke:var(--copper,#D08B5B);stroke-width:3}
+.crop-handle:focus-visible,.curve-point:focus-visible,.wheel:focus-visible,
+.resize-handle:focus-visible,.sheet-drag:focus-visible{outline:2px solid var(--copper,#D08B5B);outline-offset:2px}
+.curve-point{pointer-events:auto}
+.kb-cursor{box-shadow:0 0 0 2px rgba(0,0,0,.55)}
+/* Shimmer is a loading hint, not a permanent animation. */
+.preview{animation:shimmer 1.6s ease 3}
+@media (max-width:900px),(pointer:coarse){
+  /* 44px touch targets. */
+  .shell button,.shell .mini-link,.auth-tabs button{min-height:44px}
+  .shell .mini-btn,.shell .card-quick button,.shell .select-dot,
+  .compare-actions button{min-width:44px;min-height:44px}
+  .shell .select-dot{width:44px;height:44px}
+  .stack-badge{min-height:44px}
+  .crop-handle{width:44px;height:44px}
+  .crop-handle.nw{left:-22px;top:-22px}.crop-handle.ne{right:-22px;top:-22px}
+  .crop-handle.sw{left:-22px;bottom:-22px}.crop-handle.se{right:-22px;bottom:-22px}
+  .crop-handle.n{top:-22px}.crop-handle.s{bottom:-22px}
+  .crop-handle.w{left:-22px}.crop-handle.e{right:-22px}
+  .curve-point{width:24px;height:24px}
+  .scrub-value{min-height:44px;min-width:44px}
+  .slider-reset{width:44px;height:44px}
+  .slider-row input[type=range]{height:44px}
+  .sheet-drag{min-height:44px}
+  /* iOS: inputs under 16px trigger focus zoom. */
+  .shell input:not([type=range]):not([type=checkbox]):not([type=radio]):not([type=file]):not([type=hidden]),
+  .shell select,.shell textarea{font-size:16px;min-height:44px}
+  .slider-value-input{font-size:16px;min-height:44px}
+}
+@media (prefers-reduced-motion:reduce){
+  .preview,.photo-fade,.toast,.card,.card-quick,.film-thumb,
+  .develop-canvas .preview,.dev-section-collapse{animation:none;transition:none}
+  html{scroll-behavior:auto}
+}
+@media (prefers-contrast:more){
+  :root{--muted:#C9C2B4;--line:#6B655A}
+  [data-theme="light"]{--muted:#4A4234;--line:#8A7C64}
+  :focus-visible{outline-width:3px}
+  .card,.btn,.filter-btn,.aspect-btn,.check-row{border-width:2px}
+}
+@media (forced-colors:active){
+  :focus-visible,.card:focus-visible,.page-figure:focus-visible,
+  .preview:focus-visible{outline:3px solid Highlight;outline-offset:2px}
+  .map-pin circle,.crop-handle,.curve-point{forced-color-adjust:none}
+  button[aria-pressed="true"],.side-item.active,.film-thumb.on{
+    outline:2px solid Highlight;outline-offset:-2px}
+}
+
+/* Fresh-audit readability pass: no text under 11px, 44px targets on
+   touch, comfortable targets with a mouse too. */
+.tool-btn span{font-size:11px}
+.film-name,.shell .film-name{font-size:11px}
+.lr-topbar .brand small{font-size:11px}
+.hint-text,.side-note{font-size:12.5px;line-height:1.45}
+.card-sub{font-size:12px}
+@media (pointer:coarse),(max-width:900px){
+  .shell .dock-filters .filter-btn,.shell .aspect-btn,.shell .flag-btn,
+  .shell .filter-btn,.shell .chip{min-height:44px}
+  .shell .stars button,.shell .label-dot{min-width:44px;min-height:44px}
+}
+@media (pointer:fine){
+  .mini-btn{min-width:32px;min-height:32px}
+  .filter-btn,.aspect-btn{min-height:36px}
+}

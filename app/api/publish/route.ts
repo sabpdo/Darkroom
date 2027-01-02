@@ -1,51 +1,67 @@
 import { NextResponse } from "next/server";
 import { del, put } from "@vercel/blob";
-import { currentUser } from "@/lib/auth";
-import { portfolioDbUrl, portfolioSql } from "@/lib/server-store";
+import { csrfGuard, currentUser, rateLimit, tooManyRequests } from "@/lib/auth";
+import {
+  processBlobOrphans, publishLogClaim, publishLogPut, publishLogRelease,
+  queueBlobOrphan,
+} from "@/lib/accounts";
+import {
+  imageWithinLimits, logServerError, mapBounded, portfolioDbUrl, portfolioSql,
+  readJsonBody, sniffImage, stripImageMetadata,
+} from "@/lib/server-store";
 export const dynamic = "force-dynamic";
 
 // Publish hook into the existing sabrina-photography portfolio.
-// Portfolio schema (inspected, not modified): sabrina_photo_sections(id,title,subtitle,sort)
-// and sabrina_photo_photos(id,section_id,url,caption,location,date,sort,favorite,hidden).
-// The client sends the EDITED render, so exposure/contrast/saturation/crop are baked
-// into the published copy while the private original stays untouched.
-// Portfolio cover crop columns (same ones sabrina-photography uses).
-async function ensureCoverColumns(s: any) {
-  await s`ALTER TABLE sabrina_photo_sections ADD COLUMN IF NOT EXISTS cover_x double precision DEFAULT 50`;
-  await s`ALTER TABLE sabrina_photo_sections ADD COLUMN IF NOT EXISTS cover_y double precision DEFAULT 50`;
-  await s`ALTER TABLE sabrina_photo_sections ADD COLUMN IF NOT EXISTS cover_zoom double precision DEFAULT 1`;
+// Portfolio schema (inspected, not modified beyond the cover columns it
+// already uses): sabrina_photo_sections(id,title,subtitle,sort) and
+// sabrina_photo_photos(id,section_id,url,caption,location,date,sort,
+// favorite,hidden). The client sends the EDITED render, so edits are
+// baked into the published copy while the private original stays
+// untouched. Before anything goes public the bytes are sniffed by magic
+// bytes, pixel-capped, and stripped of EXIF/GPS/XMP metadata.
+let portfolioSchemaReady: Promise<void> | null = null;
+function ensurePortfolioSchema(s: any): Promise<void> {
+  if (!portfolioSchemaReady) {
+    portfolioSchemaReady = (async () => {
+      await s`ALTER TABLE sabrina_photo_sections ADD COLUMN IF NOT EXISTS cover_x double precision DEFAULT 50`;
+      await s`ALTER TABLE sabrina_photo_sections ADD COLUMN IF NOT EXISTS cover_y double precision DEFAULT 50`;
+      await s`ALTER TABLE sabrina_photo_sections ADD COLUMN IF NOT EXISTS cover_zoom double precision DEFAULT 1`;
+      try {
+        await s`CREATE INDEX IF NOT EXISTS sabrina_photo_photos_section_sort_idx
+                ON sabrina_photo_photos(section_id, sort)`;
+      } catch (e) { logServerError("portfolio-index", e); }
+    })().catch((e) => { portfolioSchemaReady = null; throw e; });
+  }
+  return portfolioSchemaReady;
 }
 const clamp = (v: any, lo: number, hi: number, fb: number) => {
   const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fb;
 };
-async function syncCoverCrop(s: any, sectionId: string, cover: any): Promise<boolean> {
-  if (!cover || typeof cover !== "object") return false;
-  await ensureCoverColumns(s);
-  const rows = await s`UPDATE sabrina_photo_sections
-    SET cover_x=${clamp(cover.focalX, 0, 100, 50)}, cover_y=${clamp(cover.focalY, 0, 100, 50)},
-        cover_zoom=${clamp(cover.zoom, 1, 2.5, 1)}
-    WHERE id=${sectionId} RETURNING id`;
-  return rows.length > 0;
-}
 // Publish writes PUBLIC copies, so it must use the portfolio's public store
 // token only. The Lightroom private store (OIDC BLOB_STORE_ID or
 // BLOB_READ_WRITE_TOKEN) is never used for publishing.
 const publishToken = () => (process.env.PORTFOLIO_BLOB_READ_WRITE_TOKEN || "").trim();
 const publishConfigured = () => Boolean(portfolioDbUrl() && publishToken());
+const ownerOnly = () => NextResponse.json(
+  { error: "Only the owner account can publish to the portfolio." }, { status: 403 });
+const isBlobUrl = (url: string) => {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" &&
+      parsed.hostname.endsWith(".public.blob.vercel-storage.com");
+  } catch { return false; }
+};
 
 export async function GET() {
   const user = await currentUser();
   if (!user) return NextResponse.json({ error: "Locked." }, { status: 401 });
-  if (!user.isOwner)
-    return NextResponse.json(
-      { error: "Only the owner account can publish to the portfolio.", configured: false, sections: [], reason: "owner-only" },
-      { status: 403 });
+  if (!user.isOwner) return ownerOnly();
   if (!publishConfigured())
-    return NextResponse.json({ configured: false, sections: [],
-      reason: !publishToken() ? "portfolio-token-missing" : "portfolio-database-missing" });
+    return NextResponse.json({ configured: false, sections: [], reason: "not-configured" },
+      { headers: { "Cache-Control": "private, no-store" } });
   try {
     const s = await portfolioSql();
-    await ensureCoverColumns(s);
+    await ensurePortfolioSchema(s);
     const rows = await s`SELECT id,title,cover_x,cover_y,cover_zoom FROM sabrina_photo_sections ORDER BY sort`;
     const counts = await s`SELECT count(*)::int AS total,
       count(*) FILTER (WHERE section_id IS NULL)::int AS pool,
@@ -53,90 +69,207 @@ export async function GET() {
     return NextResponse.json({ configured: true, portfolio: counts[0], sections: rows.map((r: any) => ({
       id: r.id, title: r.title,
       coverX: r.cover_x ?? 50, coverY: r.cover_y ?? 50, coverZoom: r.cover_zoom ?? 1,
-    })) });
+    })) }, { headers: { "Cache-Control": "private, no-store" } });
   } catch (e) {
-    console.error("publish status check failed", e);
-    return NextResponse.json({ configured: false, sections: [], reason: "portfolio-database-error" });
+    logServerError("publish-status", e);
+    return NextResponse.json({ configured: false, sections: [], reason: "unavailable" },
+      { headers: { "Cache-Control": "private, no-store" } });
   }
 }
 
+type PreparedPhoto = {
+  id: string; bytes: Buffer; contentType: string; extension: string;
+  caption: string; name: string;
+};
+
 export async function POST(req: Request) {
+  const csrf = csrfGuard(req);
+  if (csrf) return csrf;
   const user = await currentUser();
   if (!user) return NextResponse.json({ error: "Locked." }, { status: 401 });
-  if (!user.isOwner)
-    return NextResponse.json(
-      { error: "Only the owner account can publish to the portfolio.", configured: false, sections: [], reason: "owner-only" },
-      { status: 403 });
+  if (!user.isOwner) return ownerOnly();
   if (!publishConfigured())
     return NextResponse.json({ error: "Publishing is not set up yet. Your photos stay here." }, { status: 501 });
-  const body = await req.json().catch(() => null);
-  const sectionId = String(body?.sectionId || "");
-  const items: any[] = Array.isArray(body?.photos) ? body.photos.slice(0, 20) : [];
+  const limit = await rateLimit(req, "publish", user.id, 60, 3600_000);
+  if (limit.limited) return tooManyRequests(limit.retryAfterSeconds);
+
+  const body = await readJsonBody(req, 24_000_000);
+  if ("error" in body) {
+    return body.error === "too-large"
+      ? NextResponse.json({ error: "Those photos are too large to publish together. Publish fewer at a time." }, { status: 413 })
+      : NextResponse.json({ error: "That publish request could not be read." }, { status: 400 });
+  }
+  const payload = body.value;
+  const sectionId = String(payload?.sectionId || "");
+  const items: any[] = Array.isArray(payload?.photos) ? payload.photos.slice(0, 20) : [];
+  const idempotencyKey = String(payload?.idempotencyKey || "").slice(0, 200);
   // Cover-crop-only sync (no photos) is allowed so a saved cover crop can
   // reach the portfolio without publishing anything new.
-  if (!sectionId || (!items.length && !body?.coverCrop))
+  if (!sectionId || sectionId.length > 200 || (!items.length && !payload?.coverCrop))
     return NextResponse.json({ error: "Choose a portfolio section and at least one photo." }, { status: 400 });
+  /* Publishing photos requires an idempotency key (the queue item id):
+   * retries and double-taps replay the first result instead of
+   * duplicating portfolio rows. Cover-crop-only syncs are naturally
+   * idempotent and need no key. */
+  if (items.length && !idempotencyKey)
+    return NextResponse.json(
+      { error: "That publish request is missing its retry key. Reload and try again." },
+      { status: 400 });
+  let claimed = false;
+  if (idempotencyKey && items.length) {
+    const claim = await publishLogClaim(idempotencyKey);
+    if (Array.isArray(claim))
+      return NextResponse.json({ ok: true, count: claim.length, ids: claim, duplicate: true });
+    if (claim === "in-progress")
+      return NextResponse.json(
+        { error: "That publish is already in progress. Wait a moment, then check the queue." },
+        { status: 409 });
+    claimed = true;
+  }
+
+  // Validate and strip every photo BEFORE uploading anything, so a bad
+  // item fails the whole batch with nothing public and nothing orphaned.
+  const prepared: PreparedPhoto[] = [];
+  for (const item of items) {
+    const dataUrl = String(item?.dataUrl || "");
+    const match = dataUrl.match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
+    if (!match) {
+      if (claimed) await publishLogRelease(idempotencyKey);
+      return NextResponse.json({ error: "One of those photos is not a publishable image." }, { status: 415 });
+    }
+    const raw = Buffer.from(match[2], "base64");
+    if (raw.length > 4_400_000) {
+      if (claimed) await publishLogRelease(idempotencyKey);
+      return NextResponse.json({ error: "One of those edited photos is too large to publish." }, { status: 413 });
+    }
+    const sniffed = sniffImage(raw);
+    if (!sniffed || sniffed.contentType !== match[1] || !imageWithinLimits(sniffed, 40_000_000)) {
+      if (claimed) await publishLogRelease(idempotencyKey);
+      return NextResponse.json({ error: "One of those photos is not a publishable image." }, { status: 415 });
+    }
+    prepared.push({
+      id: crypto.randomUUID(),
+      bytes: stripImageMetadata(raw, sniffed.contentType),
+      contentType: sniffed.contentType,
+      extension: sniffed.extension,
+      caption: String(item.caption || item.name || "").slice(0, 240),
+      name: String(item.name || "photo").replace(/[^a-zA-Z0-9._-]+/g, "-").slice(-60) || "photo",
+    });
+  }
+
+  const uploaded: { photo: PreparedPhoto; url: string }[] = [];
   try {
     const s = await portfolioSql();
+    await ensurePortfolioSchema(s);
     const isPool = sectionId === "pool";
     if (!isPool) {
       const secs = await s`SELECT id FROM sabrina_photo_sections WHERE id=${sectionId}`;
-      if (!secs.length) return NextResponse.json({ error: "That portfolio section was not found." }, { status: 404 });
+      if (!secs.length) {
+        if (claimed) await publishLogRelease(idempotencyKey);
+        return NextResponse.json({ error: "That portfolio section was not found." }, { status: 404 });
+      }
     }
-    const mx = isPool
-      ? await s`SELECT COALESCE(MAX(sort),0) AS m FROM sabrina_photo_photos WHERE section_id IS NULL`
-      : await s`SELECT COALESCE(MAX(sort),0) AS m FROM sabrina_photo_photos WHERE section_id=${sectionId}`;
-    let sort = Number(mx[0].m) + 1;
-    const published: string[] = [];
-    for (const item of items) {
-      const dataUrl = String(item.dataUrl || "");
-      const m = dataUrl.match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
-      if (!m) continue;
-      const bytes = Buffer.from(m[2], "base64");
-      if (bytes.length > 4_400_000) continue;
-      const ext = m[1] === "image/png" ? "png" : m[1] === "image/webp" ? "webp" : "jpg";
-      const safe = String(item.name || "photo").replace(/[^a-zA-Z0-9._-]+/g, "-").slice(-60) || "photo";
-      // Published copies are public by design (the portfolio shows them);
-      // this uses the portfolio's public store token when provided.
-      const blob = await put(`portfolio/${crypto.randomUUID()}-${safe}.${ext}`, bytes, {
-        access: "public", addRandomSuffix: false, contentType: m[1], token: publishToken(),
+    await processBlobOrphans(5);
+
+    // Bounded parallel uploads; on any failure every blob from this
+    // batch is deleted (or queued as an orphan) and nothing is inserted.
+    try {
+      const results = await mapBounded(prepared, 3, async (photo) => {
+        const blob = await put(`portfolio/${photo.id}-${photo.name}.${photo.extension}`,
+          photo.bytes, {
+            access: "public", addRandomSuffix: false,
+            contentType: photo.contentType, token: publishToken(),
+            cacheControlMaxAge: 31536000,
+          });
+        return { photo, url: blob.url };
       });
-      const id = crypto.randomUUID();
-      await s`INSERT INTO sabrina_photo_photos(id,section_id,url,caption,location,date,sort,favorite,hidden)
-              VALUES(${id},${isPool ? null : sectionId},${blob.url},${String(item.caption || item.name || "").slice(0, 240)},'', '',${sort++},false,false)`;
-      published.push(id);
+      uploaded.push(...results);
+    } catch (e: any) {
+      const partial = (e?.results || []).filter(Boolean) as typeof uploaded;
+      await mapBounded(partial, 3, async ({ url }) => {
+        try { await del(url, { token: publishToken() }); }
+        catch { await queueBlobOrphan("portfolio", url); }
+      }).catch(() => {});
+      throw e;
     }
-    if (!published.length && !body?.coverCrop)
-      return NextResponse.json({ error: "Nothing was published. The edited photos may be too large." }, { status: 400 });
-    // Cover crop syncs to the portfolio section on publish when provided.
+
+    // All rows (and the cover crop) land in one transaction, serialised
+    // on an advisory lock so sort values cannot collide with a
+    // concurrent publish. If it fails, the uploaded blobs are removed.
+    const cover = payload?.coverCrop && !isPool ? payload.coverCrop : null;
+    const queries: any[] = [
+      s`SELECT pg_advisory_xact_lock(hashtext('darkroom-publish'))`,
+    ];
+    uploaded.forEach(({ photo, url }) => {
+      queries.push(s`
+        INSERT INTO sabrina_photo_photos(id,section_id,url,caption,location,date,sort,favorite,hidden)
+        SELECT ${photo.id}, ${isPool ? null : sectionId}, ${url}, ${photo.caption}, '', '',
+               coalesce((SELECT max(sort) FROM sabrina_photo_photos
+                         WHERE section_id IS NOT DISTINCT FROM ${isPool ? null : sectionId}), 0)
+                 + 1,
+               false, false`);
+    });
+    if (cover) {
+      queries.push(s`UPDATE sabrina_photo_sections
+        SET cover_x=${clamp(cover.focalX, 0, 100, 50)},
+            cover_y=${clamp(cover.focalY, 0, 100, 50)},
+            cover_zoom=${clamp(cover.zoom, 1, 2.5, 1)}
+        WHERE id=${sectionId} RETURNING id`);
+    }
     let coverSynced = false;
-    if (body?.coverCrop && !isPool) { try { coverSynced = await syncCoverCrop(s, sectionId, body.coverCrop); } catch { coverSynced = false; } }
-    return NextResponse.json({ ok: true, count: published.length, ids: published, coverSynced });
-  } catch {
-    return NextResponse.json({ error: "Publishing failed. Nothing in your portfolio was changed for the photos that did not finish." }, { status: 500 });
+    try {
+      const results = await s.transaction(queries);
+      if (cover) coverSynced = (results[results.length - 1] as any[]).length > 0;
+    } catch (e) {
+      await mapBounded(uploaded, 3, async ({ url }) => {
+        try { await del(url, { token: publishToken() }); }
+        catch { await queueBlobOrphan("portfolio", url); }
+      }).catch(() => {});
+      throw e;
+    }
+    const ids = uploaded.map(({ photo }) => photo.id);
+    if (idempotencyKey) await publishLogPut(idempotencyKey, ids);
+    return NextResponse.json({ ok: true, count: ids.length, ids, coverSynced });
+  } catch (e) {
+    if (claimed) await publishLogRelease(idempotencyKey);
+    logServerError("publish", e);
+    return NextResponse.json(
+      { error: "Publishing failed. Nothing new went public; try again in a minute." },
+      { status: 500 });
   }
 }
 
-// Remove a published photo from the portfolio (row + public copy).
+// Remove a published photo from the portfolio (row + public copy). If
+// the blob delete fails it is queued as an orphan and retried later.
 export async function DELETE(req: Request) {
+  const csrf = csrfGuard(req);
+  if (csrf) return csrf;
   const user = await currentUser();
   if (!user) return NextResponse.json({ error: "Locked." }, { status: 401 });
-  if (!user.isOwner)
-    return NextResponse.json(
-      { error: "Only the owner account can publish to the portfolio.", configured: false, sections: [], reason: "owner-only" },
-      { status: 403 });
+  if (!user.isOwner) return ownerOnly();
   if (!publishConfigured())
     return NextResponse.json({ error: "Publishing is not set up yet." }, { status: 501 });
-  const body = await req.json().catch(() => null);
-  const id = String(body?.id || "");
-  if (!id) return NextResponse.json({ error: "Choose a published photo to remove." }, { status: 400 });
+  const body = await readJsonBody(req, 4096);
+  const id = "error" in body ? "" : String(body.value.id || "");
+  if (!id || id.length > 200)
+    return NextResponse.json({ error: "Choose a published photo to remove." }, { status: 400 });
   try {
     const s = await portfolioSql();
     const rows = await s`DELETE FROM sabrina_photo_photos WHERE id=${id} RETURNING url`;
     if (!rows.length) return NextResponse.json({ error: "That photo is not on your portfolio." }, { status: 404 });
-    try { await del(rows[0].url, { token: publishToken() }); } catch { /* row already gone */ }
-    return NextResponse.json({ ok: true });
-  } catch {
+    const url = String(rows[0].url || "");
+    let cleanupQueued = false;
+    if (isBlobUrl(url)) {
+      try { await del(url, { token: publishToken() }); }
+      catch (e) {
+        logServerError("publish-delete-blob", e);
+        await queueBlobOrphan("portfolio", url);
+        cleanupQueued = true;
+      }
+    }
+    return NextResponse.json({ ok: true, cleanupQueued });
+  } catch (e) {
+    logServerError("publish-delete", e);
     return NextResponse.json({ error: "Could not remove it. Try again in a minute." }, { status: 500 });
   }
 }

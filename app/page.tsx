@@ -3,14 +3,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Aspect, Collection, CoverCrop, Edits, Flag, Grading, HSL_BANDS, HslBandName, Library, Mask, MaskComponent, MaskType,
   Photo, Preset, QueueItem, applyPreset, aspectValue, defaultEdits, emptyLibrary, filterCss,
-  hasAdvancedEdits, newMask, normalizeEdits, normalizeLibrary, normalizePreset, presetFromEdits,
+  hasAdvancedEdits, newMask, normalizeEdits, normalizeLibrary, normalizeLibraryWithReport, normalizePreset, presetFromEdits,
   SYNC_GROUPS, applySyncGroups, type SyncGroupId, type OutputSharpenTarget,
   LENS_PROFILES, CAMERA_PROFILES, CALIBRATION_PRESETS,
   applyLensProfile, applyCameraProfile, applyCalibrationPreset,
 } from "@/lib/types";
-import { cropFractionsFor, loadImage, maskOverlayUrl, renderEdited } from "@/lib/render";
+import { cropFractionsFor, displayToFullFrame, fullFrameToDisplay, loadImage, maskOverlayUrl, renderEdited } from "@/lib/render";
 import { SEG_DOWNLOAD_MB, segmentPhoto, segmenterLoaded, type SegLabelMask } from "@/lib/segment";
 import { CollectionCoverPanel, ColorWheel, EditedPreview, Histogram, PublishQueuePanel, Range, Section, SectionGroup, ToneCurve, type Section as PortfolioSection } from "./panels";
+import { computeDelta, deltaBytes, deltaIsEmpty, stripForWire } from "@/lib/library-delta";
+import { buildZip } from "@/lib/zip";
 
 /* Darkroom: Sabrina's private photo workspace. Stages are Cull / Edit /
    Deliver (Map, Book, Slideshow and Print live inside Deliver / the more
@@ -95,6 +97,75 @@ const LogoMark = ({ size = 34 }: { size?: number }) => (
   </svg>
 );
 
+
+/* ---------------- accessibility helpers ----------------
+   One place decides whether a global shortcut may run: never while
+   typing, never while a modal dialog/sheet is open, and (for the
+   panel toggle) never on Tab itself -- Tab always moves focus. */
+const isEditableTarget = (t: EventTarget | null): boolean => {
+  const el = t as HTMLElement | null;
+  return Boolean(el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA"
+    || el.tagName === "SELECT" || el.isContentEditable
+    || el.closest?.("[contenteditable='true']")));
+};
+const modalOpen = (): boolean =>
+  typeof document !== "undefined"
+  && Boolean(document.querySelector("[aria-modal='true']"));
+const FOCUSABLE = "a[href],button:not([disabled]),input:not([disabled]):not([type='hidden']),"
+  + "select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex='-1'])";
+/* Focus trap + restore for dialogs and overlay sheets. On open, focus
+   moves to the first control (or the container); Tab/Shift+Tab cycle
+   inside; on close, focus returns to whatever opened it. */
+function useFocusTrap(ref: React.RefObject<HTMLElement | null>, active: boolean) {
+  useEffect(() => {
+    if (!active) return;
+    const node = ref.current;
+    if (!node) return;
+    const previous = document.activeElement as HTMLElement | null;
+    const focusables = () => [...node.querySelectorAll<HTMLElement>(FOCUSABLE)]
+      .filter((el) => el.offsetParent !== null || el === document.activeElement);
+    const first = node.querySelector<HTMLElement>("[data-autofocus]")
+      || focusables()[0] || node;
+    if (!node.contains(document.activeElement)) first.focus({ preventScroll: true });
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Tab") return;
+      const items = focusables();
+      if (!items.length) { e.preventDefault(); node.focus({ preventScroll: true }); return; }
+      const idx = items.indexOf(document.activeElement as HTMLElement);
+      if (e.shiftKey && idx <= 0) { e.preventDefault(); items[items.length - 1].focus(); }
+      else if (!e.shiftKey && idx === items.length - 1) { e.preventDefault(); items[0].focus(); }
+      else if (idx === -1) { e.preventDefault(); items[0].focus(); }
+    };
+    node.addEventListener("keydown", onKey);
+    return () => {
+      node.removeEventListener("keydown", onKey);
+      if (previous && document.contains(previous)) previous.focus({ preventScroll: true });
+    };
+  }, [ref, active]);
+}
+/* Arrow-key navigation for tablists and menus (roving focus, Home/End,
+   wrap-around). Tabs activate on arrow, per the ARIA tabs pattern. */
+const arrowNav = (selector: string, activate: boolean) =>
+  (e: React.KeyboardEvent<HTMLElement>) => {
+    const keys = ["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp", "Home", "End"];
+    if (!keys.includes(e.key)) return;
+    const items = [...e.currentTarget.querySelectorAll<HTMLElement>(selector)]
+      .filter((el) => !(el as HTMLButtonElement).disabled);
+    if (!items.length) return;
+    const idx = items.indexOf(document.activeElement as HTMLElement);
+    if (idx === -1 && e.key !== "Home" && e.key !== "End") return;
+    e.preventDefault(); e.stopPropagation();
+    const next = e.key === "Home" ? 0
+      : e.key === "End" ? items.length - 1
+      : (idx + (e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1)
+        + items.length) % items.length;
+    items[next].focus();
+    if (activate) items[next].click();
+  };
+const tabListKeys = arrowNav("[role='tab']", true);
+const menuKeys = arrowNav("[role='menuitem'],[role='menuitemradio'],[role='menuitemcheckbox']", false);
+const groupKeys = arrowNav("button:not([disabled]),a[href]", false);
+
 /* ---------------- walkthrough ----------------
    Click-through intro shown on first open; replay from More > Walkthrough,
    or preview from the login screen. Plain pages, drawn icons only. */
@@ -117,6 +188,8 @@ const TOUR_STEPS: { icon: string; title: string; body: string; points: [string, 
 ];
 function Walkthrough({ onClose, onTrySample }: { onClose: () => void; onTrySample?: () => void }) {
   const [step, setStep] = useState(0);
+  const cardRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(cardRef, true);
   const last = step === TOUR_STEPS.length - 1;
   const cur = TOUR_STEPS[step];
   useEffect(() => {
@@ -130,13 +203,14 @@ function Walkthrough({ onClose, onTrySample }: { onClose: () => void; onTrySampl
   }, [onClose]);
   return (
     <div className="tour-scrim" onClick={onClose}>
-      <div className="tour-card" role="dialog" aria-modal="true" aria-label="Darkroom walkthrough"
+      <div ref={cardRef} className="tour-card" role="dialog" aria-modal="true"
+        aria-labelledby="tour-title" tabIndex={-1}
         onClick={(e) => e.stopPropagation()}>
         <button type="button" className="tour-skip" onClick={onClose}>Skip</button>
         <div className="tour-art" key={step}>
           <span className="tour-ring"><I d={icon[cur.icon as keyof typeof icon]} size={44} /></span>
         </div>
-        <h2>{cur.title}</h2>
+        <h2 id="tour-title">{cur.title}</h2>
         <p>{cur.body}</p>
         <ul className="tour-points">
           {cur.points.map(([ic, text]) => (
@@ -158,7 +232,7 @@ function Walkthrough({ onClose, onTrySample }: { onClose: () => void; onTrySampl
               {last ? "Start" : "Next"}</button>
           )}
         </div>
-        <p className="tour-count">{step + 1} of {TOUR_STEPS.length}</p>
+        <p className="tour-count" role="status">Step {step + 1} of {TOUR_STEPS.length}</p>
       </div>
     </div>
   );
@@ -311,11 +385,19 @@ const monthOf = (p: Photo): string => { const d = new Date(takenOf(p));
 const stackOf = (p: Photo): string => (px(p).stackId as string) || "";
 const facesOf = (p: Photo): any[] => Array.isArray(px(p).faceTags) ? px(p).faceTags : Array.isArray(px(p).faces) ? px(p).faces : [];
 const gpsOf = (p: Photo): { lat: number; lon: number } | null => {
+  /* An explicit gps:null means "removed" -- never fall back to the EXIF
+     copy, or Remove GPS would silently keep showing the location.
+     Blank strings are missing data, not 0,0 in the Gulf of Guinea. */
+  if ("gps" in px(p) && px(p).gps === null) return null;
   const g = px(p).gps;
-  const lon = g?.lng ?? g?.lon ?? px(p).exif?.gpsLng;
-  const lat = g?.lat ?? px(p).exif?.gpsLat;
-  return Number.isFinite(Number(lat)) && Number.isFinite(Number(lon)) && lat !== undefined
-    ? { lat: Number(lat), lon: Number(lon) } : null;
+  const rawLat = g?.lat ?? px(p).exif?.gpsLat;
+  const rawLon = g?.lng ?? g?.lon ?? px(p).exif?.gpsLng;
+  const blank = (v: any) => v === undefined || v === null
+    || (typeof v === "string" && v.trim() === "") || typeof v === "boolean";
+  if (blank(rawLat) || blank(rawLon)) return null;
+  const lat = Number(rawLat), lon = Number(rawLon);
+  return Number.isFinite(lat) && Number.isFinite(lon)
+    && Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? { lat, lon } : null;
 };
 const downloadBlob = (blob: Blob, name: string) => {
   const a = document.createElement("a");
@@ -364,25 +446,79 @@ async function idbGet(key = "library"): Promise<Library | null> {
     });
   } catch { return null; }
 }
-async function idbPut(lib: Library, key = "library") {
+async function idbPut(lib: Library, key = "library"): Promise<boolean> {
   try {
     const db = await idb();
-    db.transaction("kv", "readwrite").objectStore("kv").put(lib, key);
-  } catch { /* storage full/blocked: library stays in memory for this visit */ }
+    return await new Promise((res) => {
+      const tx = db.transaction("kv", "readwrite");
+      tx.objectStore("kv").put(lib, key);
+      tx.oncomplete = () => res(true);
+      tx.onerror = () => res(false);
+      tx.onabort = () => res(false);
+    });
+  } catch { return false; }
+}
+/* Local-save metadata: when the on-device copy was written, which server
+ * version it was based on, and whether it holds edits the cloud has not
+ * confirmed yet. This is what makes "saved on this device" honest and
+ * lets a reload recover unsynced edits instead of forking silently. */
+type LocalMeta = { savedAt: number; baseVersion: number | null; dirty: boolean };
+async function idbGetMeta(key: string): Promise<LocalMeta | null> {
+  try {
+    const db = await idb();
+    return await new Promise((res) => {
+      const q = db.transaction("kv").objectStore("kv").get(`${key}:meta`);
+      q.onsuccess = () => res((q.result as LocalMeta) || null);
+      q.onerror = () => res(null);
+    });
+  } catch { return null; }
+}
+async function idbPutMeta(key: string, meta: LocalMeta) {
+  try {
+    const db = await idb();
+    db.transaction("kv", "readwrite").objectStore("kv").put(meta, `${key}:meta`);
+  } catch { /* best effort */ }
 }
 
-async function shrinkForUpload(file: File): Promise<File> {
-  if (file.size <= 3_800_000 || isRaw(file.name)) return file;
+/* Working-copy upload preparation. The server route caps near 4.4 MB:
+ * files under it upload untouched (original bytes, original size).
+ * Larger files re-encode at ORIGINAL dimensions first (quality steps),
+ * and only downscale when that still does not fit — and then the
+ * caller is told, so the downscale is never silent. The retained
+ * original (client-direct upload) is the real fix for big files. */
+async function shrinkForUpload(file: File):
+    Promise<{ file: File; downscaled: boolean; reencoded: boolean }> {
+  if (file.size <= 4_350_000 || isRaw(file.name))
+    return { file, downscaled: false, reencoded: false };
   const url = URL.createObjectURL(file);
   try {
     const img = await loadImage(url);
-    const scale = Math.min(1, 3000 / Math.max(img.naturalWidth, img.naturalHeight));
-    const c = document.createElement("canvas");
-    c.width = Math.round(img.naturalWidth * scale); c.height = Math.round(img.naturalHeight * scale);
-    c.getContext("2d")!.drawImage(img, 0, 0, c.width, c.height);
-    const blob = await new Promise<Blob | null>((res) => c.toBlob(res, "image/jpeg", 0.9));
-    if (blob && blob.size < file.size) return new File([blob], file.name.replace(/\.\w+$/, "") + ".jpg", { type: "image/jpeg" });
-    return file;
+    const encode = async (scale: number, quality: number) => {
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(img.naturalWidth * scale));
+      c.height = Math.max(1, Math.round(img.naturalHeight * scale));
+      c.getContext("2d")!.drawImage(img, 0, 0, c.width, c.height);
+      return new Promise<Blob | null>((res) => c.toBlob(res, "image/jpeg", quality));
+    };
+    const name = file.name.replace(/\.\w+$/, "") + ".jpg";
+    for (const quality of [0.92, 0.85, 0.78]) {
+      const blob = await encode(1, quality);
+      if (blob && blob.size <= 4_350_000)
+        return { file: new File([blob], name, { type: "image/jpeg" }),
+          downscaled: false, reencoded: true };
+    }
+    for (const longEdge of [4000, 3000, 2400]) {
+      const scale = Math.min(1, longEdge / Math.max(img.naturalWidth, img.naturalHeight));
+      if (scale >= 1) continue;
+      const blob = await encode(scale, 0.88);
+      if (blob && blob.size <= 4_350_000)
+        return { file: new File([blob], name, { type: "image/jpeg" }),
+          downscaled: true, reencoded: true };
+    }
+    const blob = await encode(0.5, 0.85);
+    if (blob) return { file: new File([blob], name, { type: "image/jpeg" }),
+      downscaled: true, reencoded: true };
+    return { file, downscaled: false, reencoded: false };
   } finally { URL.revokeObjectURL(url); }
 }
 function samplePhoto(name: string, stops: string[], sort: number): Photo {
@@ -563,16 +699,29 @@ type View = "all" | "pool" | "picks" | "rejects" | string;
 
 export default function Page() {
   const [guestDemo, setGuestDemo] = useState(false);
-  const [phase, setPhase] = useState<"loading" | "locked" | "setup" | "open">("loading");
+  const [phase, setPhase] = useState<"loading" | "locked" | "setup" | "open" | "load-error">("loading");
+  const [loadError, setLoadError] = useState("");
   const [localPreview, setLocalPreview] = useState(false);
   const [password, setPassword] = useState("");
   const [loginError, setLoginError] = useState("");
   type AccountUser = { id: string; email: string; isOwner: boolean; legacy: boolean };
   const [user, setUser] = useState<AccountUser | null>(null);
-  const [authMode, setAuthMode] = useState<"login" | "signup" | "claim" | "legacy">("login");
+  const [authMode, setAuthMode] = useState<"login" | "signup" | "claim" | "legacy" | "forgot" | "reset">("login");
   const [email, setEmail] = useState("");
   const [legacyPw, setLegacyPw] = useState("");
   const [claimAvailable, setClaimAvailable] = useState(false);
+  const [signupMode, setSignupMode] = useState<"open" | "allowlist" | "closed">("closed");
+  const [passwordResetAvailable, setPasswordResetAvailable] = useState(false);
+  const [authNotice, setAuthNotice] = useState("");
+  const [resetToken, setResetToken] = useState("");
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [accountMsg, setAccountMsg] = useState("");
+  const [accountBusy, setAccountBusy] = useState(false);
+  const [pwCurrent, setPwCurrent] = useState("");
+  const [pwNew, setPwNew] = useState("");
+  const [pwConfirm, setPwConfirm] = useState("");
+  const [sessions, setSessions] = useState<{ id: string; createdAt: number; lastSeenAt: number; userAgent: string; current: boolean }[] | null>(null);
+  const accountRef = useRef<HTMLDivElement>(null);
   const [lib, setLib] = useState<Library>(emptyLibrary());
   const [mode, setMode] = useState<"device" | "cloud">("device");
   const [saveState, setSaveState] = useState("");
@@ -600,7 +749,7 @@ export default function Page() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [activeId, setActiveId] = useState<string | null>(null);
   const [clipboard, setClipboard] = useState<string[]>([]);
-  const [toast, setToast] = useState("");
+  const [toast, setToast] = useState<{ msg: string; id: number }>({ msg: "", id: 0 });
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [tourOpen, setTourOpen] = useState(false);
   const closeTour = useCallback(() => {
@@ -617,24 +766,69 @@ export default function Page() {
   const [dragId, setDragId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [fileOver, setFileOver] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  /* A delete confirmation is bound to the exact photo/collection ids it
+     was armed for and expires: changing the selection, or waiting,
+     disarms it instead of deleting whatever is selected later. */
+  const [confirmDelete, setConfirmDelete] =
+    useState<{ key: string; ids: string[]; expires: number } | null>(null);
   const [busy, setBusy] = useState("");
   const [importPreview, setImportPreview] = useState<{ file: File; url: string; checked: boolean; dup: boolean }[] | null>(null);
   const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
   const importCancel = useRef(false);
+  const importGenRef = useRef(0);
+  const importChainRef = useRef<Promise<void>>(Promise.resolve());
   const [importScroll, setImportScroll] = useState(0);
   const [settingsClipboard, setSettingsClipboard] = useState<Edits | null>(null);
   const [publishInfo, setPublishInfo] = useState<{ configured: boolean; sections: PortfolioSection[]; reason?: string; portfolio?: { total: number; pool: number; hidden: number } } | null>(null);
   const [isMobile, setIsMobile] = useState(false);
   const [winW, setWinW] = useState(1440);
+  /* Until the first real measurement lands we show the loading card,
+     never a desktop layout that then jumps to the phone layout. */
+  const [viewportReady, setViewportReady] = useState(false);
+  const [filmStart, setFilmStart] = useState(0);
+  const filmRef = useRef<HTMLDivElement>(null);
+  const gridMainRef = useRef<HTMLElement>(null);
+  const [previewLimit, setPreviewLimit] = useState(12);
+  const [mapLimit, setMapLimit] = useState(50);
+  const [mapCursor, setMapCursor] = useState<{ lat: number; lon: number } | null>(null);
+  const leftSheetRef = useRef<HTMLElement>(null);
+  const rightSheetRef = useRef<HTMLElement>(null);
+  const shortcutsRef = useRef<HTMLDivElement>(null);
+  const importRef2 = useRef<HTMLDivElement>(null);
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
+  const filterBtnRef = useRef<HTMLButtonElement>(null);
+  const filterWrapRef = useRef<HTMLSpanElement>(null);
   const [moreOpen, setMoreOpen] = useState(false);
   const moreRef = useRef<HTMLDivElement>(null);
   const [deliverTab, setDeliverTab] = useState<"export" | "print" | "book" | "slideshow">("export");
   const [pageFit, setPageFit] = useState<"fit" | "fill">("fit");
   const [leftOpen, setLeftOpen] = useState(false);
   const [layout, setLayout] = useState({ leftW: 240, rightW: 320, filmH: 48, leftHide: false, rightHide: false, barsHide: false, filmHide: false });
-  useEffect(() => { try { const raw = localStorage.getItem("lr-layout-v1"); if (raw) { const saved = JSON.parse(raw); if (saved.filmH > 64) saved.filmH = Math.round(saved.filmH / 2); setLayout((l) => ({ ...l, ...saved })); } } catch {} }, []);
-  useEffect(() => { try { localStorage.setItem("lr-layout-v1", JSON.stringify(layout)); } catch {} }, [layout]);
+  const layoutReady = useRef(false);
+  useEffect(() => {
+    /* Saved layout is untrusted input: keep only known keys, clamp
+       sizes to the ranges the resize handles allow, booleans only. */
+    try {
+      const raw = localStorage.getItem("lr-layout-v1");
+      if (raw) {
+        const s = JSON.parse(raw);
+        const num = (v: any, lo: number, hi: number, dflt: number) =>
+          Number.isFinite(Number(v)) ? Math.min(hi, Math.max(lo, Math.round(Number(v)))) : dflt;
+        let filmH = num(s?.filmH, 28, 72, 48);
+        if (filmH > 64) filmH = Math.max(28, Math.round(filmH / 2));
+        setLayout({
+          leftW: num(s?.leftW, 180, 400, 240), rightW: num(s?.rightW, 260, 480, 320),
+          filmH, leftHide: s?.leftHide === true, rightHide: s?.rightHide === true,
+          barsHide: s?.barsHide === true, filmHide: s?.filmHide === true,
+        });
+      }
+    } catch { /* corrupted storage keeps defaults */ }
+    layoutReady.current = true;
+  }, []);
+  useEffect(() => {
+    if (!layoutReady.current) return; // never overwrite the saved layout with defaults
+    try { localStorage.setItem("lr-layout-v1", JSON.stringify(layout)); } catch {}
+  }, [layout]);
   const [themePref, setThemePref] = useState<ThemePref>("dark");
   const [themeReady, setThemeReady] = useState(false);
   useEffect(() => {
@@ -660,7 +854,7 @@ export default function Page() {
     return () => mq.removeEventListener("change", apply);
   }, [themePref, themeReady]);
   const themeToggle = (
-    <div className="theme-toggle" role="group" aria-label="Theme">
+    <div className="theme-toggle" role="group" aria-label="Theme" onKeyDown={groupKeys}>
       {([["light", icon.sun, "Light"], ["dark", icon.moon, "Dark"], ["system", icon.auto, "Auto"]] as const).map(([v, d, label]) => (
         <button type="button" key={v} className={themePref === v ? "on" : ""} aria-pressed={themePref === v}
           aria-label={`${label} theme`} title={`${label} theme`} onClick={() => setThemePref(v)}>
@@ -673,15 +867,37 @@ export default function Page() {
       ev.preventDefault(); const start = key === "filmH" ? ev.clientY : ev.clientX; const orig = layout[key];
       const move = (e: PointerEvent) => { const d = (key === "filmH" ? e.clientY : e.clientX) - start;
         setLayout((l) => ({ ...l, [key]: Math.round(Math.min(max, Math.max(min, orig + (invert ? -d : d)))) })); };
-      const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
-      window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
+      const up = () => { window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+        window.removeEventListener("pointercancel", up); };
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+      window.addEventListener("pointercancel", up);
+    };
+  /* Keyboard twin of the drag handles: arrows resize, Home/End jump. */
+  const resizeKeys = (key: "leftW" | "rightW" | "filmH", min: number, max: number, invert = false) =>
+    (ev: React.KeyboardEvent) => {
+      const horiz = key !== "filmH";
+      const dir = ev.key === (horiz ? "ArrowRight" : "ArrowDown") ? 1
+        : ev.key === (horiz ? "ArrowLeft" : "ArrowUp") ? -1 : 0;
+      if (!dir && ev.key !== "Home" && ev.key !== "End") return;
+      ev.preventDefault(); ev.stopPropagation();
+      setLayout((l) => ({ ...l, [key]: ev.key === "Home" ? min : ev.key === "End" ? max
+        : Math.min(max, Math.max(min, l[key] + dir * (invert ? -1 : 1) * (ev.shiftKey ? 24 : 8))) }));
     };
   useEffect(() => {
+    /* Tab is never hijacked: it always moves focus. F6 hides/shows the
+       side panels (the old Tab behaviour); T toggles the bars. Neither
+       fires while typing, in a dialog, or with a modifier held. */
     const onKey = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement;
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
-      if (e.key === "Tab") { e.preventDefault(); setLayout((l) => ({ ...l, leftHide: !(l.leftHide && l.rightHide), rightHide: !(l.leftHide && l.rightHide) })); }
-      else if (e.key.toLowerCase() === "t" && !e.metaKey && !e.ctrlKey) setLayout((l) => ({ ...l, barsHide: !l.barsHide }));
+      if (isEditableTarget(e.target) || modalOpen() || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "F6") {
+        e.preventDefault();
+        setLayout((l) => { const hide = !(l.leftHide && l.rightHide);
+          return { ...l, leftHide: hide, rightHide: hide }; });
+      } else if (e.key.toLowerCase() === "t" && !e.repeat) {
+        setLayout((l) => ({ ...l, barsHide: !l.barsHide }));
+      }
     };
     window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey);
   }, []);
@@ -691,7 +907,9 @@ export default function Page() {
     const onDown = (e: PointerEvent) => {
       if (moreRef.current && !moreRef.current.contains(e.target as Node)) setMoreOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setMoreOpen(false); };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { setMoreOpen(false); moreBtnRef.current?.focus(); }
+    };
     window.addEventListener("pointerdown", onDown);
     window.addEventListener("keydown", onKey);
     return () => { window.removeEventListener("pointerdown", onDown);
@@ -723,10 +941,22 @@ export default function Page() {
   }, []);
   const [exportPresets, setExportPresets] = useState<ExportPreset[]>([]);
   const [exportPresetName, setExportPresetName] = useState("");
+  const exportPresetsKey = () =>
+    `${EXPORT_PRESETS_KEY}:${user ? user.id : "guest"}`;
   useEffect(() => {
     try {
-      const raw = JSON.parse(localStorage.getItem(
-        user && !user.legacy ? `${EXPORT_PRESETS_KEY}:${user.id}` : EXPORT_PRESETS_KEY) || "[]");
+      /* Presets are scoped per account, always. The old unscoped key is
+       * migrated once for the owner (it was theirs pre-accounts) and
+       * deleted, so it can never leak into another account. */
+      let stored = localStorage.getItem(exportPresetsKey());
+      if (!stored && user?.isOwner) {
+        stored = localStorage.getItem(EXPORT_PRESETS_KEY);
+        if (stored) {
+          localStorage.setItem(exportPresetsKey(), stored);
+          localStorage.removeItem(EXPORT_PRESETS_KEY);
+        }
+      }
+      const raw = JSON.parse(stored || "[]");
       if (Array.isArray(raw)) setExportPresets(raw.filter((x: any) => x && x.settings)
         .map((x: any) => ({ id: String(x.id || uid()), name: String(x.name || "Preset").slice(0, 60),
           settings: { template: "{name}-{seq}", watermark: "", color: "sRGB", upscale: 1,
@@ -736,8 +966,7 @@ export default function Page() {
   }, [user]);
   const persistExportPresets = (list: ExportPreset[]) => {
     setExportPresets(list);
-    try { localStorage.setItem(
-      user && !user.legacy ? `${EXPORT_PRESETS_KEY}:${user.id}` : EXPORT_PRESETS_KEY,
+    try { localStorage.setItem(exportPresetsKey(),
       JSON.stringify(list)); } catch { /* private mode */ }
   };
   const currentExportSettings = (): ExportSettings => ({
@@ -746,7 +975,8 @@ export default function Page() {
     sharpenTarget: expSharpen, sharpenAmount: expSharpenAmount,
   });
   const applyExportSettings = (st: ExportSettings) => {
-    setExpTemplate(st.template); setExpWatermark(st.watermark); setExpColor(st.color);
+    setExpTemplate(st.template); setExpWatermark(st.watermark);
+    setExpColor("sRGB"); // only honest output space; old presets coerce
     setExpUpscale(st.upscale); setExpFormat(st.format); setExpQuality(st.quality);
     setExpLongEdge(st.longEdge); setExpSharpen(st.sharpenTarget);
     setExpSharpenAmount(st.sharpenAmount);
@@ -787,13 +1017,207 @@ export default function Page() {
     paths: string[]; label: string | null; timer: any }>(null);
 
   const say = useCallback((msg: string) => {
-    setToast(msg); clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(""), 3800);
+    setToast((t) => ({ msg, id: t.id + 1 })); clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() =>
+      setToast((t) => ({ msg: "", id: t.id })), 3800);
   }, []);
+
+  /* ---------- library versioning + normalize warnings ---------- */
+  const libRef = useRef<Library>(emptyLibrary());
+  libRef.current = lib;
+  const serverVersionRef = useRef<number | null>(null);
+  const serverBaseRef = useRef<Library | null>(null);
+  const appliedLibRef = useRef<Library | null>(null);
+  const saveLoopRef = useRef(false);
+  const saveDirtyRef = useRef(false);
+  const conflictStreakRef = useRef(0);
+  /* Set by catalog restore: the next save must not delete originals the
+   * restored catalog no longer references. */
+  const preserveRemovedRef = useRef(false);
+  const resetTokenRef = useRef("");
+  /* Caps/clamps normalize* had to apply are never silent: toast them
+     (and leave a status line) on load and catalog import. */
+  const surfaceNormalizeWarnings = (warnings: string[] | undefined, context: string) => {
+    const unique = [...new Set((warnings || []).filter(Boolean))];
+    if (!unique.length) return;
+    const shown = unique.slice(0, 3).join(" ");
+    say(`${context}: ${shown}${unique.length > 3 ? ` (+${unique.length - 3} more adjustments)` : ""}`);
+    setSaveState(`${context} with ${unique.length} adjustment${unique.length === 1 ? "" : "s"}`);
+  };
+  /* The server strips data-URL srcs/smart previews from stored rows;
+     when applying a merged/reloaded library, keep this tab's local
+     copies for photos the server row has no image for, instead of
+     blanking them. */
+  const preserveLocalMedia = (serverLib: Library, local?: Library | null): Library => {
+    if (!local) return serverLib;
+    const byId = new Map(local.photos.map((ph) => [ph.id, ph]));
+    return { ...serverLib, photos: serverLib.photos.map((ph) => {
+      const mine = byId.get(ph.id);
+      if (!mine) return ph;
+      return { ...ph,
+        ...(!ph.src && mine.src ? { src: mine.src } : {}),
+        ...(!(ph as any).smartPreview && (mine as any).smartPreview
+          ? { smartPreview: (mine as any).smartPreview } : {}) };
+    }) };
+  };
+  const applyServerLibrary = (raw: any, version: number,
+      local?: Library | null, context = "Catalog loaded") => {
+    const { library, warnings } = normalizeLibraryWithReport(raw);
+    const preserved = preserveLocalMedia(library, local);
+    appliedLibRef.current = preserved;
+    serverBaseRef.current = preserved;
+    serverVersionRef.current = Number.isFinite(version) ? version : null;
+    setLib(preserved);
+    surfaceNormalizeWarnings(warnings, context);
+    return preserved;
+  };
+  const conflictSummary = (conflicts: string[]) => {
+    const labels = [...new Set(conflicts.map((c) => c.split(":")[0]))];
+    return `${conflicts.length} item${conflicts.length === 1 ? "" : "s"} (${labels.join(", ")}) changed in both places; the newest copy was kept.`;
+  };
+  /* Serialised cloud save with optimistic concurrency: every PUT sends
+     baseVersion + the base library it was edited from, so a save from
+     another tab merges per item instead of being overwritten. */
+  const saveCloudLibrary = async (firstSnapshot?: Library) => {
+    if (saveLoopRef.current) { saveDirtyRef.current = true; return; }
+    saveLoopRef.current = true;
+    try {
+      let pending = firstSnapshot;
+      do {
+        saveDirtyRef.current = false;
+        const snapshot = pending || libRef.current;
+        pending = undefined;
+        setSaveState("Saving to Darkroom\u2026 (saved on this device)");
+        let r: Response, d: any;
+        /* Per-item delta when we know the base version: a one-photo edit
+         * sends one photo, not the whole catalog twice. A 409 (another
+         * tab saved first) falls through to the full merge below. */
+        const tryDelta = serverVersionRef.current !== null && serverBaseRef.current
+          ? computeDelta(serverBaseRef.current, snapshot, serverVersionRef.current)
+          : null;
+        const useDelta = Boolean(tryDelta && !deltaIsEmpty(tryDelta)
+          && deltaBytes(tryDelta) < 2_000_000);
+        try {
+          r = await fetch("/api/library", { method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(useDelta
+              ? { delta: tryDelta, preserveRemovedBlobs: preserveRemovedRef.current }
+              : serverVersionRef.current !== null
+                ? { library: stripForWire(snapshot),
+                    baseVersion: serverVersionRef.current,
+                    base: stripForWire(serverBaseRef.current || snapshot),
+                    preserveRemovedBlobs: preserveRemovedRef.current }
+                : { library: stripForWire(snapshot),
+                    preserveRemovedBlobs: preserveRemovedRef.current }) });
+          d = await r.json().catch(() => ({}));
+          if (useDelta && r.status === 409) {
+            /* Version moved: full three-way merge PUT with the same
+             * snapshot; the merge logic below handles its response. */
+            r = await fetch("/api/library", { method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ library: stripForWire(snapshot),
+                baseVersion: serverVersionRef.current,
+                base: stripForWire(serverBaseRef.current || snapshot),
+                preserveRemovedBlobs: preserveRemovedRef.current }) });
+            d = await r.json().catch(() => ({}));
+          }
+        } catch {
+          setSaveState("Saved on this device only \u2014 could not reach Darkroom");
+          break;
+        }
+        const changedDuring = libRef.current !== snapshot;
+        if (r.ok) {
+          conflictStreakRef.current = 0;
+          const conflicts: string[] = Array.isArray(d.conflicts) ? d.conflicts : [];
+          if (d.merged && d.library && changedDuring) {
+            /* Edits landed while saving: keep the old base/version so
+               the next PUT three-way-merges them against the merged
+               server copy instead of deleting the other tab's work. */
+            saveDirtyRef.current = true;
+            setSaveState("Merging changes from another tab\u2026");
+          } else if (d.merged && d.library) {
+            applyServerLibrary(d.library, Number(d.version) || 0, snapshot, "Merged catalog");
+            setSaveState(conflicts.length
+              ? "Saved to Darkroom \u2014 merged with conflicts" : "Saved to Darkroom (merged another tab)");
+            say(conflicts.length
+              ? `Merged changes from another tab. ${conflictSummary(conflicts)}`
+              : "Merged changes from another tab into your catalog.");
+          } else {
+            if (Number.isFinite(Number(d.version))) serverVersionRef.current = Number(d.version);
+            serverBaseRef.current = snapshot;
+            preserveRemovedRef.current = false;
+            void idbPutMeta(idbKeyFor(user),
+              { savedAt: Date.now(), baseVersion: serverVersionRef.current, dirty: false });
+            setSaveState(conflicts.length ? "Saved to Darkroom with conflicts" : "Saved to Darkroom");
+            if (conflicts.length) say(conflictSummary(conflicts));
+            if (changedDuring) saveDirtyRef.current = true;
+          }
+        } else if (r.status === 409) {
+          conflictStreakRef.current += 1;
+          let serverLib = d.library, version = d.version;
+          if (!serverLib) {
+            try {
+              const g = await fetch("/api/library");
+              const gd = await g.json().catch(() => ({}));
+              if (g.ok && gd.library) { serverLib = gd.library; version = gd.version; }
+            } catch { /* handled below */ }
+          }
+          if (serverLib && !changedDuring) {
+            applyServerLibrary(serverLib, Number(version) || 0, snapshot, "Catalog reloaded");
+            conflictStreakRef.current = 0;
+            setSaveState("Reloaded newest catalog");
+            say("Your catalog changed in another tab, so the newest copy was loaded here.");
+          } else if (conflictStreakRef.current < 3) {
+            saveDirtyRef.current = true;
+            setSaveState("Catalog changed in another tab \u2014 merging\u2026");
+          } else {
+            setSaveState("Could not save \u2014 catalog changed in another tab");
+            say(d.error || "Your catalog changed in another tab. Reload to get the newest copy.");
+          }
+        } else {
+          setSaveState("Saved on this device only \u2014 Darkroom save failed");
+          if (d.error) say(d.error);
+          break;
+        }
+      } while (saveDirtyRef.current);
+    } finally { saveLoopRef.current = false; }
+  };
+  const deleteArmed = (key: string, ids: string[]) =>
+    Boolean(confirmDelete && confirmDelete.key === key
+      && confirmDelete.expires > Date.now()
+      && confirmDelete.ids.length === ids.length
+      && confirmDelete.ids.every((id, i) => id === ids[i]));
+  const armDelete = (key: string, ids: string[], msg: string) => {
+    setConfirmDelete({ key, ids: [...ids], expires: Date.now() + 6000 });
+    say(msg);
+  };
+  useEffect(() => {
+    if (!confirmDelete) return;
+    const t = setTimeout(() => setConfirmDelete(null),
+      Math.max(0, confirmDelete.expires - Date.now()));
+    return () => clearTimeout(t);
+  }, [confirmDelete]);
+  /* GPS fields belong to one photo: switching photos clears them so a
+     previous photo's coordinates can never be saved onto the next. */
+  useEffect(() => { setGpsLat(""); setGpsLon(""); setMapCursor(null); }, [activeId]);
+  useEffect(() => { setPreviewLimit(12); }, [module, deliverTab, view]);
+  useEffect(() => { setMapLimit(50); }, [view, module]);
+  useFocusTrap(leftSheetRef, leftOpen && winW < 1200 && module !== "develop");
+  useFocusTrap(rightSheetRef, rightOpen && winW < 1000 && module !== "develop");
+  useFocusTrap(shortcutsRef, showShortcuts);
+  useFocusTrap(accountRef, accountOpen);
+  useFocusTrap(importRef2, Boolean(importPreview));
+  useEffect(() => {
+    const el = gridMainRef.current;
+    if (!el) return;
+    const grid = el.querySelector(".grid") as HTMLElement | null;
+    setGridScroll((g) => ({ ...g, height: el.clientHeight, width: el.clientWidth,
+      offset: grid ? grid.offsetTop : g.offset }));
+  }, [winW, isMobile, module, layout.leftHide, layout.rightHide, cullView]);
 
   useEffect(() => {
     const mq = window.matchMedia("(max-width: 900px)");
-    const apply = () => { setIsMobile(mq.matches); setWinW(window.innerWidth); }; apply();
+    const apply = () => { setIsMobile(mq.matches); setWinW(window.innerWidth); setViewportReady(true); }; apply();
     mq.addEventListener("change", apply);
     window.addEventListener("resize", apply);
     const onNet = () => setOnline(navigator.onLine); onNet();
@@ -805,29 +1229,88 @@ export default function Page() {
 
   const openLibrary = useCallback(async (account: AccountUser | null,
       prefetched?: Promise<any>) => {
+    const openDevice = async () => {
+      setMode("device");
+      serverVersionRef.current = null; serverBaseRef.current = null;
+      const { library, warnings } =
+        normalizeLibraryWithReport(await idbGet(idbKeyFor(account)));
+      appliedLibRef.current = library;
+      setLib(library);
+      surfaceNormalizeWarnings(warnings, "Catalog loaded from this device");
+    };
+    let d: any;
     try {
-      const d = prefetched ? await prefetched
+      d = prefetched ? await prefetched
         : await (await fetch("/api/library")).json();
+    } catch { d = null; }
+    /* Fail closed: a cloud catalog that cannot be loaded must never
+     * silently fork into the on-device copy (edits would diverge and
+     * one side would lose). Only an explicit "not configured" answer
+     * opens device mode; failures show a retry screen. */
+    if (!d || (d.configured !== false && !d.library)) {
+      setLoadError(d?.error
+        || "Your catalog could not be loaded. Check your connection and try again. Nothing was changed.");
+      setPhase("load-error");
+      return;
+    }
+    try {
       if (d.configured && d.library) {
         setMode("cloud");
-        const serverLib = normalizeLibrary(d.library);
+        const version = Number.isFinite(Number(d.version)) ? Number(d.version) : 0;
         /* Owner whose library only ever lived on this device: adopt the
            legacy on-device library into the account instead of showing
-           an empty catalog. */
-        if (account?.isOwner && !account.legacy && !serverLib.photos.length) {
-          const deviceLib = normalizeLibrary(await idbGet("library"));
+           an empty catalog. The adoption save is versioned against the
+           (empty) server copy it replaces. */
+        if (account?.isOwner && !account.legacy && !d.library.photos?.length) {
+          const { library: deviceLib, warnings } =
+            normalizeLibraryWithReport(await idbGet("library"));
           if (deviceLib.photos.length) {
+            serverVersionRef.current = version;
+            serverBaseRef.current = normalizeLibrary(d.library);
+            appliedLibRef.current = deviceLib; // explicit save below; effect skips
             setLib(deviceLib);
-            fetch("/api/library", { method: "PUT", headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(deviceLib) }).catch(() => {});
-            refreshPublishInfo(); loadedRef.current = true; setPhase("open"); return;
+            surfaceNormalizeWarnings(warnings, "Catalog adopted from this device");
+            refreshPublishInfo(); loadedRef.current = true; setPhase("open");
+            void saveCloudLibrary(deviceLib);
+            return;
           }
         }
-        setLib(serverLib);
-      } else { setMode("device"); setLib(normalizeLibrary(await idbGet(idbKeyFor(account)))); }
-    } catch { setMode("device"); setLib(normalizeLibrary(await idbGet(idbKeyFor(account)))); }
+        /* Recover unsynced on-device edits: if the local copy is marked
+         * dirty against exactly this server version, it holds edits the
+         * cloud never confirmed (offline, failed save). Restore and
+         * re-save them instead of discarding. A dirty copy based on an
+         * older version is left untouched on device and reported. */
+        const localKey = idbKeyFor(account);
+        const meta = await idbGetMeta(localKey);
+        if (meta?.dirty && meta.baseVersion === version) {
+          const { library: localLib } =
+            normalizeLibraryWithReport(await idbGet(localKey));
+          if (JSON.stringify(stripForWire(localLib))
+              !== JSON.stringify(stripForWire(normalizeLibrary(d.library)))) {
+            serverVersionRef.current = version;
+            serverBaseRef.current = normalizeLibrary(d.library);
+            appliedLibRef.current = localLib;
+            setMode("cloud");
+            setLib(localLib);
+            setSaveState("Recovered edits saved on this device \u2014 syncing\u2026");
+            say("Recovered edits that were saved on this device but had not synced yet.");
+            refreshPublishInfo(); loadedRef.current = true; setPhase("open");
+            void saveCloudLibrary(localLib);
+            return;
+          }
+        }
+        if (meta?.dirty && meta.baseVersion !== null && meta.baseVersion !== version)
+          say("This device holds unsynced edits from an older catalog version. They were kept on this device, not merged, to avoid overwriting newer work.");
+        applyServerLibrary(d.library, version, null, "Catalog loaded");
+      } else await openDevice();
+    } catch {
+      setLoadError("Your catalog could not be loaded. Check your connection and try again. Nothing was changed.");
+      setPhase("load-error");
+      return;
+    }
     refreshPublishInfo();
     loadedRef.current = true; setPhase("open");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Publish status can change while the tab stays open (token added,
@@ -844,6 +1327,41 @@ export default function Page() {
     return () => { window.removeEventListener("focus", onWake); document.removeEventListener("visibilitychange", onWake); };
   }, [refreshPublishInfo]);
 
+  /* Email links land as /?verify=TOKEN or /?reset=TOKEN. Consume them
+     once, strip the token from the URL/history immediately, and POST
+     it to the matching endpoint (verify) or hold it in state for the
+     new-password form (reset). */
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const verify = params.get("verify"), reset = params.get("reset");
+    if (!verify && !reset) return;
+    params.delete("verify"); params.delete("reset");
+    const clean = window.location.pathname
+      + (params.toString() ? `?${params.toString()}` : "") + window.location.hash;
+    window.history.replaceState(null, "", clean);
+    if (reset) {
+      resetTokenRef.current = reset;
+      setResetToken(reset);
+      setAuthMode("reset");
+      setAuthNotice("Choose a new password for your Darkroom account.");
+      setPhase("locked");
+      return;
+    }
+    fetch("/api/verify-email", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: verify }) })
+      .then(async (r) => {
+        const d = await r.json().catch(() => ({}));
+        const msg = r.ok ? (d.message || "Email verified. You can log in now.")
+          : (d.error || "That verification link is no longer valid. Log in to get a new one.");
+        if (!loadedRef.current) setAuthNotice(msg);
+        say(msg);
+      })
+      .catch(() => { if (!loadedRef.current)
+        setAuthNotice("That verification link could not be used. Try again."); });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => {
     /* Session, library and publish status in parallel instead of a
        waterfall: the library endpoint is auth-gated server-side, so
@@ -854,53 +1372,102 @@ export default function Page() {
     fetch("/api/session").then((r) => r.json()).then((d) => {
       setLocalPreview(Boolean(d.localPreview));
       setClaimAvailable(Boolean(d.claimAvailable));
-      if (d.setupNeeded) setPhase("setup");
+      if (d.signupMode === "open" || d.signupMode === "allowlist" || d.signupMode === "closed")
+        setSignupMode(d.signupMode);
+      setPasswordResetAvailable(Boolean(d.passwordResetAvailable));
+      if (d.setupNeeded && !resetTokenRef.current) setPhase("setup");
+      else if (resetTokenRef.current) setPhase("locked"); // finish the reset first
       else if (d.authed && d.user) { setUser(d.user); openLibrary(d.user, libraryP); }
       else setPhase("locked");
     }).catch(() => setPhase("locked"));
   }, [openLibrary, refreshPublishInfo]);
 
   useEffect(() => {
+    if (signupMode === "closed" && authMode === "signup") setAuthMode("login");
+  }, [signupMode, authMode]);
+  useEffect(() => {
     if (!loadedRef.current || phase !== "open" || guestDemo) return;
     // Debounced in both modes: a slider drag changes the library many times
     // a second, and writing the whole library each time causes lag.
+    // The on-device copy is written in BOTH modes, before any cloud save,
+    // so edits survive offline/failed saves and the save state can say
+    // exactly where they are.
     if (mode === "device") {
-      const t = setTimeout(() => { idbPut(lib, idbKeyFor(user)); setSaveState("Saved on this device"); }, 700);
+      const t = setTimeout(async () => {
+        const ok = await idbPut(lib, idbKeyFor(user));
+        setSaveState(ok ? "Saved on this device"
+          : "Could not save on this device (storage full or blocked)");
+      }, 700);
       return () => clearTimeout(t);
     }
-    setSaveState("Saving…");
+    if (lib === appliedLibRef.current) return; // just loaded/merged from server
+    setSaveState("Saving\u2026");
     const t = setTimeout(async () => {
-      try {
-        const r = await fetch("/api/library", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(lib) });
-        setSaveState(r.ok ? "Saved to Darkroom" : "Could not save — check your connection");
-      } catch { setSaveState("Could not save — check your connection"); }
+      const key = idbKeyFor(user);
+      const ok = await idbPut(lib, key);
+      if (ok) await idbPutMeta(key, { savedAt: Date.now(),
+        baseVersion: serverVersionRef.current, dirty: true });
+      setSaveState(ok ? "Saved on this device \u2014 syncing to Darkroom\u2026"
+        : "Syncing to Darkroom\u2026 (on-device save failed)");
+      void saveCloudLibrary();
     }, 700);
     return () => clearTimeout(t);
   }, [lib, mode, phase, user, guestDemo]);
 
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [filterPopPos, setFilterPopPos] = useState<{ left: number; bottom: number } | null>(null);
+  /* The filter popover is fixed-positioned from its button: keep it
+     glued to the button on resize/scroll, close on outside tap. */
+  useEffect(() => {
+    if (!filtersOpen) return;
+    const place = () => {
+      const r = filterBtnRef.current?.getBoundingClientRect();
+      if (r) setFilterPopPos({
+        left: Math.max(8, Math.min(r.left, window.innerWidth - 272)),
+        bottom: Math.max(8, window.innerHeight - r.top + 6) });
+    };
+    place();
+    const onDown = (e: PointerEvent) => {
+      if (filterWrapRef.current && !filterWrapRef.current.contains(e.target as Node))
+        setFiltersOpen(false);
+    };
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    window.addEventListener("pointerdown", onDown);
+    return () => { window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+      window.removeEventListener("pointerdown", onDown); };
+  }, [filtersOpen]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         /* Escape closes only the topmost menu/dialog. It never leaves
-           Edit (or any module); the module tabs are how you move. */
-        if (showShortcuts) setShowShortcuts(false);
-        else if (moreOpen) setMoreOpen(false);
-        else if (filtersOpen) setFiltersOpen(false);
+           Edit (or any module); the module tabs are how you move.
+           Focus returns to the control that opened the popover. */
+        if (accountOpen) setAccountOpen(false);
+        else if (showShortcuts) setShowShortcuts(false);
+        else if (moreOpen) { setMoreOpen(false); moreBtnRef.current?.focus(); }
+        else if (filtersOpen) { setFiltersOpen(false); filterBtnRef.current?.focus(); }
+        else if (leftOpen || rightOpen) { setLeftOpen(false); setRightOpen(false); }
         else if (importPreview) {
           importPreview.forEach((x) => x.url && URL.revokeObjectURL(x.url));
           setImportPreview(null);
         }
+        return;
       }
-      if (module === "slideshow") {
-        if (e.key === "ArrowRight") setShowIndex((i) => i + 1);
-        if (e.key === "ArrowLeft") setShowIndex((i) => Math.max(0, i - 1));
-        if (e.key === " ") { e.preventDefault(); setShowPlaying((p) => !p); }
+      if (module === "slideshow" && !isEditableTarget(e.target) && !modalOpen()
+        && !moreOpen && !filtersOpen) {
+        const onControl = (e.target as HTMLElement)?.closest?.(
+          "button,[role='tab'],[role='menuitem'],[role='slider'],input,select,textarea");
+        if (e.key === "ArrowRight" && !onControl) setShowIndex((i) => i + 1);
+        if (e.key === "ArrowLeft" && !onControl) setShowIndex((i) => i - 1);
+        if (e.key === " " && !e.repeat && !onControl) {
+          e.preventDefault(); setShowPlaying((p) => !p);
+        }
       }
     };
     window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey);
-  }, [module, showShortcuts, moreOpen, filtersOpen, importPreview]);
+  }, [module, showShortcuts, moreOpen, filtersOpen, importPreview, leftOpen, rightOpen, accountOpen]);
 
   const startGuestDemo = () => {
     const guest = { id: "guest-demo", email: "Guest demo", isOwner: false, legacy: false };
@@ -923,6 +1490,27 @@ export default function Page() {
   };
   const login = async (e: React.FormEvent) => {
     e.preventDefault(); setLoginError("");
+    if (authMode === "forgot") {
+      const r = await fetch("/api/password-reset", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email }) }).catch(() => null);
+      const d = r ? await r.json().catch(() => ({})) : {};
+      if (!r?.ok) { setLoginError(d.error || "That did not work. Try again."); return; }
+      setAuthNotice(d.message || "If an account uses that address, a password reset link is on its way.");
+      setAuthMode("login");
+      return;
+    }
+    if (authMode === "reset") {
+      const r = await fetch("/api/password-reset/confirm", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: resetToken, password }) }).catch(() => null);
+      const d = r ? await r.json().catch(() => ({})) : {};
+      if (!r?.ok) { setLoginError(d.error || "That reset link is no longer valid. Ask for a new one."); return; }
+      setPassword(""); setResetToken(""); resetTokenRef.current = "";
+      setAuthNotice(d.message || "Password changed. Log in with your new password.");
+      setAuthMode("login");
+      return;
+    }
     const endpoint = authMode === "signup" ? "/api/signup"
       : authMode === "claim" ? "/api/claim" : "/api/login";
     const payload = authMode === "legacy" ? { legacy: true, password }
@@ -933,17 +1521,79 @@ export default function Page() {
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { setLoginError(d.error || "That did not work. Try again."); return; }
     setPassword(""); setLegacyPw("");
+    if (d.verificationRequired) {
+      /* No session was issued: stay on the login screen with the
+         check-your-email copy instead of opening an empty library. */
+      setAuthNotice(d.message || "Check your email to verify your account, then log in.");
+      setAuthMode("login");
+      return;
+    }
+    setAuthNotice("");
     if (d.user) setUser(d.user);
     if (authMode === "claim") setClaimAvailable(false);
     openLibrary(d.user || null);
   };
   const lock = async () => {
-    await fetch("/api/logout", { method: "POST" });
+    await fetch("/api/logout", { method: "POST" }).catch(() => {});
     loadedRef.current = false; setGuestDemo(false); setLib(emptyLibrary()); setUser(null);
     setSelected(new Set()); setActiveId(null); setClipboard([]);
     setSettingsClipboard(null); setExportQueue(null); setPhase("locked");
-    fetch("/api/session").then((r) => r.json())
-      .then((d) => setClaimAvailable(Boolean(d.claimAvailable))).catch(() => {});
+    setAccountOpen(false); setSessions(null);
+    setPwCurrent(""); setPwNew(""); setPwConfirm(""); setAccountMsg("");
+    serverVersionRef.current = null; serverBaseRef.current = null;
+    appliedLibRef.current = null;
+    fetch("/api/session").then((r) => r.json()).then((d) => {
+      setClaimAvailable(Boolean(d.claimAvailable));
+      if (d.signupMode === "open" || d.signupMode === "allowlist" || d.signupMode === "closed")
+        setSignupMode(d.signupMode);
+      setPasswordResetAvailable(Boolean(d.passwordResetAvailable));
+    }).catch(() => {});
+  };
+
+  /* ---------- account dialog actions ---------- */
+  const loadSessions = async () => {
+    const r = await fetch("/api/sessions").catch(() => null);
+    const d = r ? await r.json().catch(() => ({})) : {};
+    if (r?.ok && Array.isArray(d.sessions)) setSessions(d.sessions);
+    else setAccountMsg(d.error || "Sessions could not be loaded.");
+  };
+  const openAccount = () => {
+    setMoreOpen(false); setAccountMsg(""); setSessions(null);
+    setPwCurrent(""); setPwNew(""); setPwConfirm("");
+    setAccountOpen(true);
+    void loadSessions();
+  };
+  const changeAccountPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (pwNew !== pwConfirm) { setAccountMsg("The new passwords do not match."); return; }
+    setAccountBusy(true); setAccountMsg("");
+    const r = await fetch("/api/account/password", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ currentPassword: pwCurrent, newPassword: pwNew }) })
+      .catch(() => null);
+    const d = r ? await r.json().catch(() => ({})) : {};
+    setAccountBusy(false);
+    if (!r?.ok) { setAccountMsg(d.error || "Changing your password failed. Try again."); return; }
+    setPwCurrent(""); setPwNew(""); setPwConfirm("");
+    setAccountMsg(d.message || "Password changed. Other sessions were signed out.");
+    void loadSessions();
+  };
+  const revokeAccountSessions = async (action: "revoke-others" | "revoke-all") => {
+    setAccountBusy(true); setAccountMsg("");
+    const r = await fetch("/api/sessions", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action }) }).catch(() => null);
+    const d = r ? await r.json().catch(() => ({})) : {};
+    setAccountBusy(false);
+    if (!r?.ok) { setAccountMsg(d.error || "Sessions could not be signed out. Try again."); return; }
+    if (action === "revoke-all") {
+      setAccountOpen(false);
+      setAuthNotice("Signed out everywhere. Log in again to open Darkroom.");
+      await lock();
+      return;
+    }
+    setAccountMsg(`Signed out ${d.revoked ?? 0} other session${d.revoked === 1 ? "" : "s"}.`);
+    void loadSessions();
   };
 
   useEffect(() => {
@@ -1131,44 +1781,83 @@ export default function Page() {
     setLib((l) => ({ ...l, collections: l.collections.map((c) => (c.id === id ? { ...c, ...patch } : c)) }));
 
   useEffect(() => {
-    const el = document.querySelector(".film-thumb.on") as HTMLElement | null;
-    el?.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+    /* Windowed filmstrip: shift the rendered window to the active
+       photo and scroll it into the middle. */
+    const idx = visible.findIndex((p) => p.id === activeId);
+    if (idx < 0) return;
+    setFilmStart(Math.max(0, idx - 10));
+    const el = filmRef.current;
+    if (el) {
+      const itemW = winW <= 640 ? 66 : winW <= 900 ? 62
+        : Math.round(Math.min(layout.filmH, 48) * 1.4);
+      el.scrollTo({ left: Math.max(0, idx * (itemW + 6) - el.clientWidth / 2),
+        behavior: "smooth" });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId]);
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
-      const t = ev.target as HTMLElement;
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
-      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "z" && activePhoto) {
+      /* Scoped shortcuts: nothing fires while typing, while a dialog,
+         sheet, menu or filter popover is open, or (for arrows) while
+         focus is on a slider/tab/menu that owns arrow keys. Cull keys
+         only work in Cull; rating/flag/arrows also work in Edit, where
+         the toolbar advertises them. Holding a toggle key down does
+         not flip it repeatedly. */
+      if (isEditableTarget(ev.target) || modalOpen() || moreOpen || filtersOpen
+        || tourOpen || importPreview) return;
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "z" && activePhoto
+        && (module === "library" || module === "develop")) {
         ev.preventDefault();
         if (ev.shiftKey) redoStep(activePhoto); else undoStep(activePhoto);
         return;
       }
-      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "y" && activePhoto) {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "y" && activePhoto
+        && (module === "library" || module === "develop")) {
         ev.preventDefault(); redoStep(activePhoto); return;
       }
       if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
-      if (ev.key === "?") { setShowShortcuts((v) => !v); return; }
-      if (ev.key === "Escape") { setShowShortcuts(false); return; }
+      if (ev.key === "?" && !ev.repeat) { setShowShortcuts((v) => !v); return; }
+      if (ev.repeat && ev.key.length === 1) return;
+      if (ev.key.toLowerCase() === "i") { fileRef.current?.click(); return; }
+      if (ev.key.toLowerCase() === "f" && (module === "library" || module === "develop")) {
+        setLayout((l) => ({ ...l, filmHide: !l.filmHide })); return;
+      }
+      if (ev.key.toLowerCase() === "d" && module === "library" && activePhoto) {
+        goModule("develop"); return;
+      }
+      if (ev.key.toLowerCase() === "g" && module === "develop") {
+        setModule("library"); return;
+      }
+      if (module !== "library" && module !== "develop") return;
       if (!visible.length) return;
       const idx = Math.max(0, visible.findIndex((p) => p.id === activeId));
+      const onArrowControl = (ev.target as HTMLElement)?.closest?.(
+        "[role='slider'],[role='tab'],[role='menuitem'],[role='menuitemradio'],input,select,textarea");
       if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+        if (onArrowControl) return;
         ev.preventDefault();
         const next = visible[Math.min(visible.length - 1, Math.max(0, idx + (ev.key === "ArrowRight" ? 1 : -1)))];
-        if (next) { setActiveId(next.id); setSelected(new Set([next.id])); }
+        if (next) { setActiveId(next.id); setSelected(new Set([next.id]));
+          /* Keep keyboard focus on the card the arrows moved to. */
+          if ((document.activeElement as HTMLElement)?.classList?.contains("card"))
+            requestAnimationFrame(() => document
+              .querySelector<HTMLElement>(`[data-photo-id="${next.id}"]`)?.focus({ preventScroll: true }));
+        }
       } else if (/^[0-5]$/.test(ev.key) && activePhoto) {
         patchPhoto(activePhoto.id, { rating: Number(ev.key) }); advanceAfterCull(activePhoto.id);
       } else if ((ev.key.toLowerCase() === "p") && activePhoto) {
         patchPhoto(activePhoto.id, { flag: activePhoto.flag === "pick" ? "none" : "pick" }); advanceAfterCull(activePhoto.id);
       } else if ((ev.key.toLowerCase() === "x") && activePhoto) {
         patchPhoto(activePhoto.id, { flag: activePhoto.flag === "reject" ? "none" : "reject" }); advanceAfterCull(activePhoto.id);
-      } else if (ev.key.toLowerCase() === "g") setCullView("grid");
+      } else if (module !== "library") return;
+      else if (ev.key.toLowerCase() === "g") setCullView("grid");
       else if (ev.key.toLowerCase() === "e") setCullView("single");
       else if (ev.key.toLowerCase() === "c") setCullView("compare");
       else if (ev.key.toLowerCase() === "n") setCullView("survey");
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [visible, activeId, activePhoto, advanceAfterCull]);
+  }, [visible, activeId, activePhoto, advanceAfterCull, module, moreOpen, filtersOpen, tourOpen, importPreview]);
 
   const addToCollection = (ids: string[], collectionId: string) => {
     setLib((l) => {
@@ -1219,23 +1908,57 @@ export default function Page() {
     if (newIds[0]) { setActiveId(newIds[0]); setSelected(new Set([newIds[0]])); }
   };
 
+  /* Deletion is soft: photos move to Trash with their originals kept,
+   * and can be restored until permanently deleted from Trash. */
   const deletePhotos = (ids: string[]) => {
-    setLib((l) => ({ ...l, photos: l.photos.filter((p) => !ids.includes(p.id)),
-      publishQueue: l.publishQueue.filter((q) => !ids.includes(q.photoId) || q.status === "published") }));
+    setLib((l) => {
+      const moving = l.photos.filter((p) => ids.includes(p.id))
+        .map((p) => ({ ...p, deletedAt: Date.now() }));
+      const trashIds = new Set((l.trash || []).map((p) => p.id));
+      return { ...l,
+        photos: l.photos.filter((p) => !ids.includes(p.id)),
+        trash: [...(l.trash || []), ...moving.filter((p) => !trashIds.has(p.id))],
+        publishQueue: l.publishQueue.filter((q) => !ids.includes(q.photoId) || q.status === "published") };
+    });
     setSelected(new Set()); if (activeId && ids.includes(activeId)) setActiveId(null);
-    setConfirmDelete(null); say(ids.length === 1 ? "Photo deleted." : `${ids.length} photos deleted.`);
+    setConfirmDelete(null);
+    say(ids.length === 1
+      ? "Photo moved to Trash. Restore it from Trash in the sidebar."
+      : `${ids.length} photos moved to Trash. Restore them from Trash in the sidebar.`);
+  };
+  const restoreFromTrash = (ids: string[]) => {
+    setLib((l) => {
+      const back = (l.trash || []).filter((p) => ids.includes(p.id))
+        .map((p) => ({ ...p, deletedAt: undefined }));
+      const existing = new Set(l.photos.map((p) => p.id));
+      return { ...l, trash: (l.trash || []).filter((p) => !ids.includes(p.id)),
+        photos: [...l.photos, ...back.filter((p) => !existing.has(p.id))] };
+    });
+    say(ids.length === 1 ? "Photo restored from Trash." : `${ids.length} photos restored from Trash.`);
+  };
+  const deleteFromTrashForever = (ids: string[]) => {
+    setLib((l) => ({ ...l, trash: (l.trash || []).filter((p) => !ids.includes(p.id)) }));
+    setConfirmDelete(null);
+    say(ids.length === 1
+      ? "Photo permanently deleted, including its stored original."
+      : `${ids.length} photos permanently deleted, including stored originals.`);
   };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Delete" && e.key !== "Backspace") return;
-      const t = e.target as HTMLElement;
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+      /* Cull/Edit only, never in a dialog/menu/field, and a held key
+         cannot arm and confirm in one press-and-hold. The second
+         press only deletes the exact ids the first press named. */
+      if (e.repeat || isEditableTarget(e.target) || modalOpen() || moreOpen
+        || filtersOpen || tourOpen || importPreview) return;
+      if (module !== "library" && module !== "develop") return;
       const ids = selectedIds.length ? selectedIds : activePhoto ? [activePhoto.id] : [];
       if (!ids.length) return;
       e.preventDefault();
-      if (confirmDelete === "keyboard") deletePhotos(ids);
-      else { setConfirmDelete("keyboard"); say(`Press Delete again to delete ${ids.length} photo${ids.length===1?"":"s"}.`); }
+      if (deleteArmed("keyboard", ids)) deletePhotos(ids);
+      else armDelete("keyboard", ids,
+        `Press Delete again within a few seconds to move ${ids.length} photo${ids.length === 1 ? "" : "s"} to Trash.`);
     };
     window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey);
   });
@@ -1270,8 +1993,21 @@ export default function Page() {
   };
 
   /* ---------- import (images + RAW, EXIF/GPS, folders) ---------- */
-  const addFiles = async (files: FileList | File[], folderName?: string, direct = false) => {
-    const incoming = [...files].filter((f) => f.type.startsWith("image/") || isRaw(f.name));
+  /* Import is queued: overlapping drops/picks run one batch at a time,
+   * two files in flight, and Cancel (generation token) stops queued
+   * files and discards in-flight results — including deleting any
+   * blob an in-flight file already uploaded. */
+  const addFiles = (files: FileList | File[], folderName?: string, direct = false) => {
+    const list = [...files];
+    importChainRef.current = importChainRef.current
+      .then(() => addFilesInner(list, folderName, direct))
+      .catch(() => {});
+    return importChainRef.current;
+  };
+  const addFilesInner = async (files: File[], folderName?: string, direct = false) => {
+    const isPhotoFile = (f: File) => f.type.startsWith("image/") || isRaw(f.name)
+      || /\.(heic|heif|tiff?|bmp)$/i.test(f.name);
+    const incoming = files.filter(isPhotoFile);
     if (!incoming.length) { say("Choose image files to add."); return; }
     if (!direct && incoming.length > 3) {
       const existing = new Set(lib.photos.map((p: any) => `${p.fileName || p.name}`.toLowerCase()));
@@ -1284,19 +2020,87 @@ export default function Page() {
       }));
       return;
     }
+    const gen = ++importGenRef.current;
     importCancel.current = false;
+    const cancelled = () => importCancel.current || gen !== importGenRef.current;
     setImportProgress({ done: 0, total: incoming.length });
     setBusy(`Importing ${incoming.length} photo${incoming.length === 1 ? "" : "s"}…`);
     const added: Photo[] = []; let rawNotes = 0; let rawDecoded = 0; let rawPreviewOnly = 0;
+    let rawUploadFailed = 0; let firstRawWarning = "";
+    let downscaledCount = 0; let originalsKept = 0; let originalsFailed = 0;
+    const unsupported: string[] = [];
     let base = Math.max(0, ...lib.photos.map((p) => p.sort));
     let memberBase = activeCollection
       ? Math.max(0, ...lib.photos.flatMap((p) => p.memberships.filter((m) => m.collectionId === activeCollection.id).map((m) => m.sort))) : 0;
     let importDone = 0;
-    const processOne = async (file: File, idx: number) => {
+
+    const sha256Of = async (buf: ArrayBuffer): Promise<string | undefined> => {
       try {
+        const digest = await crypto.subtle.digest("SHA-256", buf);
+        return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+      } catch { return undefined; }
+    };
+    /* Retain the original file client-direct in private storage.
+     * Returns its pathname, or null (caller warns; never silent). */
+    const uploadOriginal = async (file: File): Promise<string | null> => {
+      if (mode !== "cloud" || file.size > 150_000_000) return null;
+      try {
+        const { upload } = await import("@vercel/blob/client");
+        const prefix = !user || user.legacy
+          ? "lightroom/originals" : `lightroom/users/${user.id}/originals`;
+        const safe = file.name.replace(/[^a-zA-Z0-9._-]+/g, "-").slice(-80) || "original";
+        const blob = await upload(`${prefix}/${uid()}-${safe}`, file, {
+          access: "private",
+          handleUploadUrl: "/api/upload-original",
+          clientPayload: JSON.stringify({ size: file.size }),
+          multipart: file.size > 20_000_000,
+        });
+        return blob.pathname;
+      } catch { return null; }
+    };
+    const deleteUploaded = async (pathname?: string) => {
+      if (!pathname) return;
+      try {
+        await fetch("/api/upload", { method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pathname }) });
+      } catch { /* orphan cleanup will collect it */ }
+    };
+    /* HEIC/TIFF/BMP (and anything this browser cannot decode): convert
+     * to a JPEG working copy when the browser CAN decode it (Safari
+     * HEIC, Chrome BMP), otherwise skip with a clear message instead
+     * of importing a broken photo. */
+    const needsConversion = (file: File) =>
+      /\.(heic|heif|tiff?|bmp)$/i.test(file.name)
+      || /image\/(heic|heif|tiff|bmp|x-ms-bmp)/.test(file.type);
+    const convertToJpeg = async (file: File): Promise<File | null> => {
+      const url = URL.createObjectURL(file);
+      try {
+        const img = await loadImage(url);
+        const c = document.createElement("canvas");
+        c.width = img.naturalWidth; c.height = img.naturalHeight;
+        c.getContext("2d")!.drawImage(img, 0, 0);
+        const blob = await new Promise<Blob | null>((res) => c.toBlob(res, "image/jpeg", 0.92));
+        return blob ? new File([blob], file.name.replace(/\.[^.]+$/, "") + ".jpg",
+          { type: "image/jpeg" }) : null;
+      } catch { return null; } finally { URL.revokeObjectURL(url); }
+    };
+    const decodable = async (file: File): Promise<boolean> => {
+      const url = URL.createObjectURL(file);
+      try { await loadImage(url); return true; }
+      catch { return false; } finally { URL.revokeObjectURL(url); }
+    };
+
+    const processOne = async (file: File, idx: number) => {
+      let uploadedPathname: string | undefined;
+      let originalPathname: string | undefined;
+      try {
+        if (cancelled()) return;
         const rel = (file as any).webkitRelativePath as string | undefined;
         const folder = folderName || (rel ? rel.split("/").slice(0, -1).join("/") : undefined);
-        const buffer = isRaw(file.name) ? await file.arrayBuffer().catch(() => null) : null;
+        const fileBuffer = await file.arrayBuffer().catch(() => null);
+        const contentHash = fileBuffer ? await sha256Of(fileBuffer) : undefined;
+        const buffer = isRaw(file.name) ? fileBuffer : null;
         const auditExif = buffer ? await auditCall(["parseExif"], buffer) : undefined;
         const localExif = auditExif ? null : await readExif(file);
         const exifData: any = auditExif || localExif;
@@ -1308,18 +2112,20 @@ export default function Page() {
           ? { lat: exifData.gps.lat, lng: exifData.gps.lng ?? exifData.gps.lon } : undefined;
         let src = "", pathname: string | undefined, rawPreview = false;
         let rawInfo: any = undefined;
+        let importNote = "";
         if (isRaw(file.name)) {
           const format = (file.name.split(".").pop() || "RAW").toUpperCase();
           // Real decode first (LibRaw WASM, lazy-loaded in a worker);
-          // embedded JPEG preview only when decode fails. The stored
-          // src is a working copy either way — the RAW file itself is
-          // not kept, and rawInfo says which path produced it.
+          // embedded JPEG preview only when decode fails. The original
+          // RAW is retained client-direct in private storage when
+          // possible (see uploadOriginal); when that fails the photo
+          // says so explicitly instead of pretending.
           let decoded: any = null;
-          if (buffer) {
+          const rawMod: any = await import("@/lib/rawdecode").catch(() => null);
+          if (buffer && rawMod && !cancelled()) {
             try {
               setBusy(`Decoding ${file.name} with LibRaw…`);
-              const { decodeRawToJpeg } = await import("@/lib/rawdecode");
-              decoded = await decodeRawToJpeg(buffer);
+              decoded = await rawMod.decodeRawToJpeg(buffer);
             } catch { decoded = null; }
           }
           if (decoded) {
@@ -1327,31 +2133,117 @@ export default function Page() {
             rawInfo = { format, preview: false, decoded: true,
               workingWidth: decoded.width, workingHeight: decoded.height,
               fullWidth: decoded.fullWidth, fullHeight: decoded.fullHeight,
+              placeholder: false,
+              ...(decoded.orientation ? { orientation: decoded.orientation } : {}),
+              ...(decoded.previewWidth ? { previewWidth: decoded.previewWidth,
+                previewHeight: decoded.previewHeight } : {}),
+              ...(decoded.bitDepth ? { bitDepth: decoded.bitDepth } : {}),
+              originalRetained: false,
+              ...(decoded.cacheKey ? { cacheKey: decoded.cacheKey } : {}),
+              warnings: [...(decoded.warnings || [])],
               note: `Decoded from ${format} RAW with LibRaw in your browser` +
                 `${decoded.halfSize ? " at half size" : ""}. Working copy ` +
-                `${decoded.width} × ${decoded.height} of ${decoded.fullWidth} × ${decoded.fullHeight}; ` +
-                `the original ${format} file is not stored.` };
+                `${decoded.width} × ${decoded.height} of ${decoded.fullWidth} × ${decoded.fullHeight}.` };
           } else {
             const preview = buffer
               ? await auditCall(["extractEmbeddedJpegDataUrl"], buffer) : undefined;
-            if (typeof preview === "string" && preview) { src = preview; rawPreview = true; rawPreviewOnly++; }
-            else { src = rawPlaceholder(file.name); rawNotes++; }
-            rawInfo = { format, preview: rawPreview,
-              note: rawPreview
-                ? `Preview-based: LibRaw could not decode this ${format} here, so you are editing its embedded JPEG preview, not the RAW data.`
-                : `No embedded JPEG preview found and LibRaw could not decode this ${format}, so there is nothing to edit here yet.` };
+            if (typeof preview === "string" && preview) {
+              src = preview; rawPreview = true; rawPreviewOnly++;
+              let pw = 0, ph = 0;
+              try { const img = await loadImage(preview);
+                pw = img.naturalWidth; ph = img.naturalHeight; } catch { /* dims unknown */ }
+              const orientation = Number(exifData?.orientation) || undefined;
+              const previewInfo = rawMod?.previewRawInfo?.(format, pw, ph, orientation);
+              rawInfo = previewInfo
+                ? { ...previewInfo, warnings: [...(previewInfo.warnings || [])] }
+                : { format, preview: true, placeholder: false,
+                    ...(pw ? { previewWidth: pw, previewHeight: ph } : {}),
+                    ...(orientation ? { orientation } : {}),
+                    originalRetained: false, warnings: [],
+                    note: `Preview-based: LibRaw could not decode this ${format} here, so you are editing its embedded JPEG preview, not the RAW data.` };
+            } else {
+              src = rawPlaceholder(file.name); rawNotes++;
+              const placeholderInfo = rawMod?.placeholderRawInfo?.(format);
+              rawInfo = placeholderInfo
+                ? { ...placeholderInfo, warnings: [...(placeholderInfo.warnings || [])] }
+                : { format, preview: false, placeholder: true, originalRetained: false,
+                    warnings: ["Placeholder frame: no image data was decoded from this RAW file."],
+                    note: `No embedded JPEG preview found and LibRaw could not decode this ${format}, so this is a placeholder frame, not image data.` };
+            }
           }
-        } else if (mode === "cloud") {
-          const up = await shrinkForUpload(file);
-          const form = new FormData(); form.append("file", up);
-          const r = await fetch("/api/upload", { method: "POST", body: form });
-          const d = await r.json().catch(() => ({}));
-          if (!r.ok) throw new Error(d.error || "Upload failed.");
-          src = d.src; pathname = d.pathname;
+          if (mode === "cloud" && !rawInfo?.placeholder && src.startsWith("data:") && !cancelled()) {
+            try {
+              const blob = await (await fetch(src)).blob();
+              const prepared = await shrinkForUpload(new File([blob],
+                file.name.replace(/\.[^.]+$/, "") + ".jpg", { type: "image/jpeg" }));
+              if (prepared.downscaled) downscaledCount++;
+              const form = new FormData(); form.append("file", prepared.file);
+              const r = await fetch("/api/upload", { method: "POST", body: form });
+              const d = await r.json().catch(() => ({}));
+              if (!r.ok || !d.src) throw new Error(d.error || "Upload failed.");
+              src = d.src; pathname = d.pathname; uploadedPathname = d.pathname;
+            } catch {
+              rawUploadFailed++;
+              rawInfo = { ...rawInfo, warnings: [...(rawInfo.warnings || []),
+                "Working copy could not be uploaded, so it is kept on this device only and may not survive reload."] };
+            }
+          }
+          if (mode === "cloud" && !cancelled()) {
+            const kept = await uploadOriginal(file);
+            if (kept) {
+              originalPathname = kept; originalsKept++;
+              rawInfo = { ...rawInfo, originalRetained: true, originalPathname: kept,
+                note: `${rawInfo.note} Original ${format} file retained in your private storage.` };
+            } else {
+              originalsFailed++;
+              rawInfo = { ...rawInfo, originalRetained: false,
+                warnings: [...(rawInfo.warnings || []),
+                  "Original RAW file could not be retained in Darkroom storage; keep your own backup."],
+                note: `${rawInfo.note} The original ${format} file is not stored.` };
+            }
+          }
+          if (rawInfo?.warnings?.length && !firstRawWarning)
+            firstRawWarning = rawInfo.warnings[0];
         } else {
-          src = await new Promise<string>((res, rej) => {
-            const fr = new FileReader(); fr.onload = () => res(String(fr.result)); fr.onerror = rej; fr.readAsDataURL(file);
-          });
+          let working = file;
+          if (needsConversion(file)) {
+            const converted = await convertToJpeg(file);
+            if (!converted) {
+              unsupported.push(file.name);
+              return;
+            }
+            working = converted;
+            importNote = `Converted from ${file.name.split(".").pop()?.toUpperCase()} to a JPEG working copy for this browser.`;
+          } else if (!(await decodable(file))) {
+            unsupported.push(file.name);
+            return;
+          }
+          if (mode === "cloud") {
+            if (cancelled()) return;
+            const prepared = await shrinkForUpload(working);
+            if (prepared.downscaled) downscaledCount++;
+            const form = new FormData(); form.append("file", prepared.file);
+            const r = await fetch("/api/upload", { method: "POST", body: form });
+            const d = await r.json().catch(() => ({}));
+            if (!r.ok) throw new Error(d.error || "Upload failed.");
+            src = d.src; pathname = d.pathname; uploadedPathname = d.pathname;
+            /* Keep the untouched original whenever the working copy is
+             * not byte-identical to it (converted, re-encoded, shrunk). */
+            if ((prepared.reencoded || working !== file) && !cancelled()) {
+              const kept = await uploadOriginal(file);
+              if (kept) { originalPathname = kept; originalsKept++; }
+              else originalsFailed++;
+            }
+          } else {
+            src = await new Promise<string>((res, rej) => {
+              const fr = new FileReader(); fr.onload = () => res(String(fr.result)); fr.onerror = rej; fr.readAsDataURL(working);
+            });
+          }
+        }
+        if (cancelled()) {
+          await deleteUploaded(uploadedPathname);
+          await deleteUploaded(originalPathname);
+          return;
         }
         let dims: any = {};
         if (incoming.length <= 20) { try { const img = await loadImage(src); dims = { width: img.naturalWidth, height: img.naturalHeight }; } catch { /* placeholder */ } }
@@ -1362,28 +2254,47 @@ export default function Page() {
           memberships: activeCollection ? [{ collectionId: activeCollection.id, sort: memberBase + (idx + 1) * 10 }] : [],
           ...( { folder, exif: exifRecord, gps, raw: rawInfo,
             keywords: [], faceTags: [], comments: [], snapshots: [], history: [],
-            fileName: file.name, ...dims } as any),
+            fileName: file.name, contentHash,
+            ...(originalPathname ? { originalPathname,
+              originalName: file.name, originalBytes: file.size } : {}),
+            ...(importNote ? { importNote } : {}),
+            ...dims } as any),
         } as Photo);
-      } catch (err: any) { say(err?.message || "One photo could not be added."); }
+      } catch (err: any) {
+        await deleteUploaded(uploadedPathname);
+        if (!cancelled()) say(err?.message || "One photo could not be added.");
+      }
       importDone++; setImportProgress({ done: importDone, total: incoming.length });
     };
     let nextIdx = 0;
-    await Promise.all(Array.from({ length: Math.min(6, incoming.length) }, async () => {
-      while (!importCancel.current && nextIdx < incoming.length) {
+    await Promise.all(Array.from({ length: Math.min(2, incoming.length) }, async () => {
+      while (!cancelled() && nextIdx < incoming.length) {
         const i = nextIdx++; await processOne(incoming[i], i);
       }
     }));
+    const wasCancelled = cancelled();
     added.sort((a, b) => a.sort - b.sort);
     if (added.length) {
       setLib((l) => ({ ...l, photos: [...l.photos, ...added] }));
       setActiveId(added[0].id);
-      say(rawNotes
-        ? `Imported ${added.length}. ${rawNotes} RAW file${rawNotes === 1 ? "" : "s"} could not be decoded or previewed.`
+      say((wasCancelled ? `Import cancelled. ${added.length} photo${added.length === 1 ? "" : "s"} added before cancelling.`
+        : rawNotes
+        ? `Imported ${added.length}. ${rawNotes} RAW file${rawNotes === 1 ? "" : "s"} could not be decoded or previewed (placeholder frame).`
         : rawDecoded || rawPreviewOnly
           ? `Imported ${added.length}.` +
             (rawDecoded ? ` ${rawDecoded} RAW decoded with LibRaw.` : "") +
             (rawPreviewOnly ? ` ${rawPreviewOnly} RAW preview-based (decode failed).` : "")
-          : activeCollection ? `Added to ${activeCollection.name}.` : "Added to your Unassigned pool.");
+          : activeCollection ? `Added to ${activeCollection.name}.` : "Added to your Unassigned pool.")
+        + (originalsKept ? ` ${originalsKept} original file${originalsKept === 1 ? "" : "s"} retained in private storage.` : "")
+        + (originalsFailed ? ` ${originalsFailed} original${originalsFailed === 1 ? "" : "s"} could not be retained — keep your own backup.` : "")
+        + (downscaledCount ? ` ${downscaledCount} working cop${downscaledCount === 1 ? "y was" : "ies were"} downscaled to fit the upload limit.` : "")
+        + (unsupported.length ? ` Skipped ${unsupported.length} file${unsupported.length === 1 ? "" : "s"} this browser cannot decode (${unsupported.slice(0, 3).join(", ")}${unsupported.length > 3 ? ", …" : ""}). Convert HEIC/TIFF to JPEG and import again.` : "")
+        + (rawUploadFailed ? ` ${rawUploadFailed} RAW working cop${rawUploadFailed === 1 ? "y" : "ies"} could not be uploaded and stay on this device only.` : "")
+        + (firstRawWarning ? ` RAW note: ${firstRawWarning}` : ""));
+    } else if (unsupported.length) {
+      say(`Nothing imported. This browser cannot decode ${unsupported.slice(0, 3).join(", ")}${unsupported.length > 3 ? ` and ${unsupported.length - 3} more` : ""}. Convert HEIC/TIFF to JPEG and import again.`);
+    } else if (wasCancelled) {
+      say("Import cancelled. Nothing was added.");
     }
     setBusy(""); setImportProgress(null);
   };
@@ -1408,7 +2319,7 @@ export default function Page() {
         const fresh: File[] = [];
         for await (const entry of handle.values()) {
           if (entry.kind !== "file") continue;
-          if (!(entry.name.match(/\.(jpe?g|png|webp|gif|heic|dng|cr3|cr2|nef|arw|raf|orf|rw2)$/i))) continue;
+          if (!(entry.name.match(/\.(jpe?g|png|webp|gif|heic|heif|tiff?|bmp|dng|cr3|cr2|nef|arw|raf|orf|rw2)$/i))) continue;
           const file = await entry.getFile();
           const key = `${entry.name}:${file.size}:${file.lastModified}`;
           if (!watchSeen.current.has(key)) { watchSeen.current.add(key); fresh.push(file); }
@@ -1441,13 +2352,13 @@ export default function Page() {
     // output sharpening / format itself; a 4x request renders 2x there and
     // interpolates once more here. Long edge caps the final size either way.
     const format = st.format === "webp" && !webpOk ? "jpeg" : st.format;
-    const { blob, dataUrl } = await renderEdited(photo, 4000, {
+    const { blob, dataUrl, warnings } = await renderEdited(photo, 4000, {
       watermarkText: st.watermark || undefined, colorSpace: colorSpaceId(st.color),
       upscale: st.upscale >= 2 ? 2 : 1, format, quality: st.quality / 100,
       longEdge: st.upscale >= 4 ? 0 : st.longEdge,
       outputSharpen: st.sharpenTarget, outputSharpenAmount: st.sharpenAmount,
     });
-    if (st.upscale < 4) return blob;
+    if (st.upscale < 4) return { blob, warnings };
     const img = await loadImage(dataUrl);
     let w = img.naturalWidth * 2, h = img.naturalHeight * 2;
     if (st.longEdge > 0 && Math.max(w, h) > st.longEdge) {
@@ -1459,15 +2370,21 @@ export default function Page() {
     x.imageSmoothingEnabled = true; x.imageSmoothingQuality = "high";
     x.drawImage(img, 0, 0, c.width, c.height);
     const mime = format === "png" ? "image/png" : format === "webp" ? "image/webp" : "image/jpeg";
-    return new Promise<Blob>((res) => c.toBlob((b) => res(b || new Blob()), mime, st.quality / 100));
+    const upscaled = await new Promise<Blob>((res) => c.toBlob((b) => res(b || new Blob()), mime, st.quality / 100));
+    return { blob: upscaled, warnings };
+  };
+  const exportWarningText = (warnings: string[]) => {
+    const unique = [...new Set(warnings.filter(Boolean))];
+    return unique.length
+      ? ` Warning: ${unique[0]}${unique.length > 1 ? ` (+${unique.length - 1} more)` : ""}` : "";
   };
   const exportPhoto = async (photo: Photo) => {
     setBusy("Preparing your download\u2026");
     try {
-      const blob = await renderForExport(photo, { ...currentExportSettings(),
+      const { blob, warnings } = await renderForExport(photo, { ...currentExportSettings(),
         template: "{name}", watermark: "", upscale: 1, format: "jpeg", longEdge: 0 });
       downloadBlob(blob, (photo.name || "photo").replace(/[^\w-]+/g, "-") + "-edited.jpg");
-      say("Edited photo downloaded. Your original is unchanged.");
+      say("Edited photo downloaded. Your original is unchanged." + exportWarningText(warnings));
     } catch { say("That photo could not be exported. Try again."); }
     setBusy("");
   };
@@ -1487,13 +2404,19 @@ export default function Page() {
       setExportQueue((q) => q ? q.map((it) => it.id === id ? { ...it, status } : it) : q);
     void (async () => {
       let done = 0, failed = 0, cancelled = 0;
+      const batchWarnings: string[] = [];
       const ext = st.format === "png" ? "png" : st.format === "webp" && webpOk ? "webp" : "jpg";
+      /* More than one photo exports as a single ZIP download instead
+       * of N browser downloads (which browsers throttle/block). */
+      const zipEntries: { name: string; data: Uint8Array }[] = [];
+      const useZip = set.length > 1;
       for (let i = 0; i < set.length; i++) {
         const photo = set[i], item = items[i];
         if (exportCancelRef.current) { mark(item.id, "cancelled"); cancelled++; continue; }
         mark(item.id, "working");
         try {
-          const blob = await renderForExport(photo, st);
+          const { blob, warnings } = await renderForExport(photo, st);
+          batchWarnings.push(...warnings);
           if (exportCancelRef.current && i > 0) { /* current file still downloads */ }
           const viaAudit = await auditCall(["formatExportName"], st.template || "{name}", {
             name: photo.name, date: photo.createdAt, seq: i + 1, rating: photo.rating,
@@ -1504,15 +2427,26 @@ export default function Page() {
             .replaceAll("{seq}", String(i + 1).padStart(3, "0"))
             .replaceAll("{date}", new Date(photo.createdAt).toISOString().slice(0, 10))
             .replaceAll("{rating}", String(photo.rating));
-          downloadBlob(blob, name.includes(".") ? name : `${name}.${ext}`);
+          const fileName = name.includes(".") ? name : `${name}.${ext}`;
+          if (useZip) {
+            zipEntries.push({ name: fileName,
+              data: new Uint8Array(await blob.arrayBuffer()) });
+          } else {
+            downloadBlob(blob, fileName);
+            await sleep(450);
+          }
           mark(item.id, "done"); done++;
-          await sleep(450); // sequential downloads, one at a time
         } catch { mark(item.id, "failed"); failed++; }
       }
+      if (useZip && zipEntries.length) {
+        const zipName = `${(collectionName || "darkroom-export").replace(/[^\w-]+/g, "-")}-${new Date().toISOString().slice(0, 10)}.zip`;
+        downloadBlob(buildZip(zipEntries), zipName);
+      }
       exportRunningRef.current = false;
-      say(cancelled
-        ? `Export stopped. ${done} downloaded, ${cancelled} cancelled${failed ? `, ${failed} failed` : ""}.`
-        : `Exported ${done} of ${plural(set.length, "photo")}${failed ? `, ${failed} failed` : ""}.`);
+      say((cancelled
+        ? `Export stopped. ${done} exported${useZip && zipEntries.length ? " in one ZIP" : ""}, ${cancelled} cancelled${failed ? `, ${failed} failed` : ""}.`
+        : `Exported ${done} of ${plural(set.length, "photo")}${useZip && zipEntries.length ? " in one ZIP download" : ""}${failed ? `, ${failed} failed` : ""}.`)
+        + exportWarningText(batchWarnings));
     })();
   };
   useEffect(() => {
@@ -1526,9 +2460,9 @@ export default function Page() {
     const finished = exportQueue.filter((it) => it.status === "done" || it.status === "failed" || it.status === "cancelled").length;
     const running = exportQueue.some((it) => it.status === "queued" || it.status === "working");
     return (
-      <div className="export-queue" role="status" aria-label="Export queue">
+      <div className="export-queue" role="region" aria-label="Export queue">
         <div className="export-queue-head">
-          <strong>{running ? "Exporting" : "Export finished"}</strong>
+          <strong role="status">{running ? "Exporting" : "Export finished"}</strong>
           <span>{finished} / {total}</span>
           {running
             ? <button className="filter-btn" onClick={() => { exportCancelRef.current = true;
@@ -1540,11 +2474,14 @@ export default function Page() {
           <span style={{ width: (total ? finished / total * 100 : 0) + "%" }} />
         </div>
         <ul className="export-queue-list">
-          {exportQueue.map((it) => (
+          {exportQueue.slice(Math.max(0, Math.min(finished - 5, total - 50)),
+            Math.max(0, Math.min(finished - 5, total - 50)) + 50).map((it) => (
             <li key={it.id}><span className="grow">{it.name}</span>
               <span className={`export-status ${it.status}`}>{it.status}</span></li>
           ))}
         </ul>
+        {total > 50 && <p className="hint-text">
+          Showing 50 of {total} around the current photo.</p>}
       </div>
     );
   })();
@@ -1616,24 +2553,63 @@ export default function Page() {
     if (meta) setLib((l) => ({ ...l, backups: [...((l as any).backups || []), meta] }));
     say("Catalog backup downloaded (versioned JSON: collections, edits, presets, keywords, snapshots, history). Cloud-stored photo files are referenced, not embedded.");
   };
+  /* Catalog restore is destructive, so it is two-step: parse first and
+   * show exactly what will replace what; only the explicit confirm
+   * applies it, after downloading a backup of the current catalog and
+   * keeping an on-device undo snapshot. Originals the backup does not
+   * reference are preserved server-side, never silently deleted. */
+  const [pendingRestore, setPendingRestore] = useState<null | {
+    library: Library; warnings: string[]; version: string;
+  }>(null);
+  const [restoreUndo, setRestoreUndo] = useState<Library | null>(null);
   const importCatalog = async (file: File) => {
     try {
       const text = await file.text();
       const parsed = await auditCall(["parseCatalog"], text);
+      let library: Library, warnings: string[], version = "";
       if (parsed?.library) {
-        setLib(normalizeLibrary(parsed.library)); setSelected(new Set()); setActiveId(null); setView("all");
-        say(`Catalog restored (version ${parsed.version}${parsed.warnings?.length ? `; ${parsed.warnings.join(" ")}` : ""}). It replaces the catalog in this ${mode === "cloud" ? "Darkroom" : "browser"}.`);
-        return;
+        const norm = normalizeLibraryWithReport(parsed.library);
+        library = norm.library;
+        warnings = [...new Set([...(parsed.warnings || []), ...norm.warnings])];
+        version = String(parsed.version ?? "");
+      } else {
+        const raw = JSON.parse(text);
+        const incoming = raw?.library || raw;
+        if (!incoming || !Array.isArray(incoming.photos)) throw new Error("shape");
+        const norm = normalizeLibraryWithReport(incoming);
+        library = norm.library; warnings = norm.warnings;
       }
-      const raw = JSON.parse(text);
-      const incoming = raw?.library || raw;
-      if (!incoming || !Array.isArray(incoming.photos)) throw new Error("shape");
-      setLib(normalizeLibrary(incoming)); setSelected(new Set()); setActiveId(null); setView("all");
-      say("Catalog restored from backup. It replaces the current catalog.");
+      setPendingRestore({ library, warnings, version });
+      say(`Backup read: ${library.photos.length} photos, ${library.collections.length} collections. `
+        + `It would replace your current ${lib.photos.length} photos. Confirm in the sidebar to restore, or cancel. Nothing changed yet.`);
     } catch (err: any) {
       say(err?.message && err.message !== "shape" ? err.message
         : "That file could not be read as a catalog backup. Nothing was changed.");
     }
+  };
+  const confirmRestoreCatalog = async () => {
+    if (!pendingRestore) return;
+    const { library, warnings, version } = pendingRestore;
+    setPendingRestore(null);
+    await exportCatalog(); // backup of the current catalog first
+    const undo = lib;
+    setRestoreUndo(undo);
+    void idbPut(undo, `${idbKeyFor(user)}:pre-restore`);
+    preserveRemovedRef.current = true;
+    setLib(library); setSelected(new Set()); setActiveId(null); setView("all");
+    say(`Catalog restored${version ? ` (version ${version})` : ""}. `
+      + "A backup of your previous catalog was downloaded, originals not in this backup were kept, "
+      + "and Undo restore is in the sidebar."
+      + (warnings.length ? ` Adjustments: ${warnings.slice(0, 3).join(" ")}${warnings.length > 3 ? ` (+${warnings.length - 3} more)` : ""}` : ""));
+    if (warnings.length)
+      setSaveState(`Catalog imported with ${warnings.length} adjustment${warnings.length === 1 ? "" : "s"}`);
+  };
+  const undoRestoreCatalog = () => {
+    if (!restoreUndo) return;
+    preserveRemovedRef.current = true;
+    setLib(restoreUndo); setRestoreUndo(null);
+    setSelected(new Set()); setActiveId(null); setView("all");
+    say("Restore undone. Your previous catalog is back; no originals were deleted.");
   };
 
   /* ---------- publish queue + cover crops (existing behaviour) ---------- */
@@ -1675,17 +2651,19 @@ export default function Page() {
       if (!section) { setQueueItem(item.id, { status: "waiting-setup", message: `No portfolio section called “${item.sectionTitle}” yet.` }); failed++; continue; }
       setQueueItem(item.id, { status: "publishing", sectionId: section.id, sectionTitle: section.title, message: "Publishing…" });
       try {
-        const { dataUrl } = await renderEdited(photo, 2400);
+        const { dataUrl, warnings: publishWarnings } = await renderEdited(photo, 2400);
         const cover = coverFor("section", section.id, section.title);
         const r = await fetch("/api/publish", { method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ sectionId: section.id,
+            /* Stable per queue item: retries replay, never duplicate. */
+            idempotencyKey: `queue:${item.id}`,
             photos: [{ name: photo.name, caption: photo.caption || photo.name, dataUrl }],
             coverCrop: cover ? { focalX: cover.focalX, focalY: cover.focalY, zoom: cover.zoom } : undefined }) });
         const d = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(d.error || "Publishing failed.");
         setQueueItem(item.id, { status: "published", sectionId: section.id, sectionTitle: section.title,
-          message: cover ? (d.coverSynced ? "Published, and the section cover crop synced." : "Published. The cover crop could not sync this time.")
-            : "Published to your portfolio." });
+          message: (cover ? (d.coverSynced ? "Published, and the section cover crop synced." : "Published. The cover crop could not sync this time.")
+            : "Published to your portfolio.") + exportWarningText(publishWarnings) });
         if (cover && d.coverSynced) saveCoverCrop({ ...cover, targetId: section.id, targetName: section.title, syncState: "synced", updatedAt: Date.now() });
         done++;
       } catch (err: any) {
@@ -1856,6 +2834,7 @@ export default function Page() {
           <div className="chip-row" style={{ margin: "8px 0" }}>
             {([1, 2] as const).map((f) => (
               <button key={f} className={`aspect-btn ${enh.upscale === f ? "on" : ""}`}
+                aria-pressed={enh.upscale === f}
                 onClick={() => { setEnh({ upscale: f }); setExpUpscale(f); }}>Upscale {f}×</button>
             ))}
             <button className="aspect-btn" onClick={() => openDeliverExport()}>
@@ -1871,8 +2850,8 @@ export default function Page() {
             fmt={(v) => String(v)} onChange={(v) => setEnh({ contentAwareStrength: v })} />}
         </Section>
         <Section title="Profiles" defaultOpen={false}>
-          <div className="field"><label>Lens profile</label>
-            <select value={px(photo).lensProfileId || "none"} aria-label="Lens profile"
+          <div className="field"><label htmlFor="lens-profile">Lens profile</label>
+            <select id="lens-profile" value={px(photo).lensProfileId || "none"}
               onChange={(ev) => {
                 const prof = LENS_PROFILES.find((x) => x.id === ev.target.value);
                 patchPhoto(photo.id, { lensProfileId: ev.target.value,
@@ -1881,8 +2860,8 @@ export default function Page() {
               }}>
               {LENS_PROFILES.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
             </select></div>
-          <div className="field"><label>Camera profile</label>
-            <select defaultValue="" aria-label="Camera profile"
+          <div className="field"><label htmlFor="camera-profile-apply">Camera profile</label>
+            <select id="camera-profile-apply" defaultValue=""
               onChange={(ev) => {
                 const prof = CAMERA_PROFILES.find((x) => x.id === ev.target.value);
                 if (!prof) return;
@@ -1894,8 +2873,8 @@ export default function Page() {
               <option value="">Apply camera profile…</option>
               {CAMERA_PROFILES.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
             </select></div>
-          <div className="field"><label>Calibration preset</label>
-            <select defaultValue="" aria-label="Calibration preset"
+          <div className="field"><label htmlFor="calibration-preset">Calibration preset</label>
+            <select id="calibration-preset" defaultValue=""
               onChange={(ev) => {
                 const prof = CALIBRATION_PRESETS.find((x) => x.id === ev.target.value);
                 if (!prof) return;
@@ -1913,12 +2892,27 @@ export default function Page() {
   };
 
   /* ---------- login / setup screens ---------- */
-  if (phase === "loading") return <div className="login-wrap"><div className="login-card"><div className="login-mark"><LogoMark size={52} /></div><h1>Darkroom</h1><p>Opening…</p></div></div>;
+  if (!viewportReady || phase === "loading") return (
+    <div className="login-wrap"><div className="login-card">
+      <div className="login-mark"><LogoMark size={52} /></div><h1>Darkroom</h1>
+      <p role="status">Opening…</p></div></div>);
+  if (phase === "load-error") return (
+    <div className="login-wrap"><div className="login-card">
+      <div className="login-mark"><LogoMark size={52} /></div><h1>Darkroom</h1>
+      <div className="setup-note" role="alert">{loadError
+        || "Your catalog could not be loaded. Nothing was changed."}</div>
+      <p className="hint-text">Darkroom will not open a separate on-device copy while your cloud catalog is unreachable, so your edits cannot split into two catalogs.</p>
+      <button type="button" className="btn block" style={{ marginTop: 12 }}
+        onClick={() => { setPhase("loading"); if (user) void openLibrary(user); else window.location.reload(); }}>
+        Try again</button>
+    </div></div>
+  );
   if (phase === "setup") return (
     <div className="login-wrap"><div className="login-card">
       <div className="login-mark"><LogoMark size={52} /></div><h1>Darkroom</h1>
       <p>Your private darkroom.</p>
       <div className="login-theme">{themeToggle}</div>
+      {authNotice && <div className="setup-note" role="status">{authNotice}</div>}
       <div className="setup-note">Not set up yet. Connect the Darkroom database in site settings, then redeploy.</div>
       <button type="button" className="btn ghost block" onClick={startGuestDemo} style={{ marginTop: 12 }}>
         <I d={icon.image} /> Try with sample photos</button>
@@ -1927,44 +2921,59 @@ export default function Page() {
   if (phase === "locked") return (<>
     <div className="login-wrap"><form className="login-card" onSubmit={login}>
       <div className="login-mark"><LogoMark size={52} /></div><h1>Darkroom</h1>
-      <p>{authMode === "signup" ? "Create your own Darkroom account. Your library is yours alone."
+      <p>{authMode === "signup"
+          ? signupMode === "allowlist"
+            ? "New accounts are invite-only. Create yours with the email address you were invited with; your library is yours alone."
+            : "Create your own Darkroom account. Your library is yours alone."
         : authMode === "claim" ? "Claim your existing library as the owner account."
         : authMode === "legacy" ? "Open Darkroom with its current password."
-        : "Log in to your Darkroom account."}</p>
+        : authMode === "forgot" ? "Email yourself a password reset link."
+        : authMode === "reset" ? "Choose a new password for your Darkroom account."
+        : signupMode === "closed"
+          ? "Log in to your Darkroom account. New accounts are closed right now."
+          : "Log in to your Darkroom account."}</p>
       <div className="login-theme">{themeToggle}</div>
-      <div className="auth-tabs" role="tablist" aria-label="Account">
-        {([["login", "Log in"], ["signup", "Create account"]] as const).map(([m, label]) => (
-          <button key={m} type="button" role="tab" aria-selected={authMode === m}
+      <div className="auth-tabs" role="tablist" aria-label="Account" onKeyDown={tabListKeys}>
+        {([["login", "Log in"],
+          ...(signupMode !== "closed" ? [["signup", "Create account"]] as const : [])] as const).map(([m, label]) => (
+          <button key={m} id={`auth-tab-${m}`} type="button" role="tab"
+            aria-selected={authMode === m} aria-controls="auth-panel"
+            tabIndex={authMode === m ? 0 : -1}
             className={authMode === m ? "on" : ""}
             onClick={() => { setAuthMode(m); setLoginError(""); }}>{label}</button>
         ))}
         {claimAvailable && (
-          <button type="button" role="tab" aria-selected={authMode === "claim"}
+          <button id="auth-tab-claim" type="button" role="tab"
+            aria-selected={authMode === "claim"} aria-controls="auth-panel"
+            tabIndex={authMode === "claim" ? 0 : -1}
             className={authMode === "claim" ? "on" : ""}
             onClick={() => { setAuthMode("claim"); setLoginError(""); }}>Claim owner library</button>
         )}
       </div>
+      <div id="auth-panel" role="tabpanel"
+        aria-labelledby={`auth-tab-${authMode === "claim" || authMode === "signup" ? authMode : "login"}`}>
       {localPreview && authMode === "legacy" &&
         <div className="setup-note">Local preview — no password set on this computer.</div>}
+      {authNotice && <div className="setup-note" role="status">{authNotice}</div>}
       {loginError && <div className="error-note" role="alert">{loginError}</div>}
       {authMode === "claim" && (
         <p className="hint-text" style={{ marginTop: 0 }}>
           Your existing photos and edits move to this account. After claiming,
           the old shared password stops working and you log in with your email.</p>
       )}
-      {authMode !== "legacy" && (
+      {authMode !== "legacy" && authMode !== "reset" && (
         <div className="field"><label htmlFor="email">Email</label>
           <input id="email" type="email" autoComplete="email" required value={email}
             onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" autoFocus /></div>
       )}
-      {!(localPreview && authMode === "legacy") && (
+      {!(localPreview && authMode === "legacy") && authMode !== "forgot" && (
         <div className="field"><label htmlFor="pw">
-          {authMode === "signup" ? "New password (8+ characters)"
+          {authMode === "signup" || authMode === "reset" ? "New password (8+ characters)"
             : authMode === "claim" ? "New account password (8+ characters)" : "Password"}</label>
           <input id="pw" type="password"
             autoComplete={authMode === "login" || authMode === "legacy" ? "current-password" : "new-password"}
             required value={password} onChange={(e) => setPassword(e.target.value)}
-            placeholder="Password" autoFocus={authMode === "legacy"} /></div>
+            placeholder="Password" autoFocus={authMode === "legacy" || authMode === "reset"} /></div>
       )}
       {authMode === "claim" && (
         <div className="field"><label htmlFor="legacy-pw">Current Darkroom password</label>
@@ -1975,13 +2984,30 @@ export default function Page() {
       <button className="btn block" type="submit"><I d={icon.lock} />
         {authMode === "signup" ? "Create account"
           : authMode === "claim" ? "Claim my library"
+          : authMode === "forgot" ? "Email me a reset link"
+          : authMode === "reset" ? "Set new password"
           : localPreview && authMode === "legacy" ? "Open local preview" : "Open Darkroom"}</button>
+      {authMode === "login" && (passwordResetAvailable ? (
+        <button type="button" className="mini-link auth-alt"
+          onClick={() => { setAuthMode("forgot"); setLoginError(""); setAuthNotice(""); }}>
+          Forgot your password?</button>
+      ) : (
+        <p className="hint-text" style={{ textAlign: "center", marginTop: 8 }}>
+          Password reset by email is not set up on this Darkroom yet.</p>
+      ))}
+      {(authMode === "forgot" || authMode === "reset") && (
+        <button type="button" className="mini-link auth-alt"
+          onClick={() => { setAuthMode("login"); setLoginError("");
+            if (authMode === "reset") { setResetToken(""); resetTokenRef.current = ""; } }}>
+          Back to log in</button>
+      )}
       <button type="button" className="btn ghost block" onClick={startGuestDemo} style={{ marginTop: 10 }}>
         <I d={icon.image} /> Try with sample photos</button>
       <p className="hint-text" style={{ textAlign: "center", marginTop: 8 }}>Demo only — no account, nothing saved.</p>
       <button type="button" className="mini-link auth-alt" onClick={() => setTourOpen(true)}>
         See how Darkroom works</button>
-      {(claimAvailable || localPreview) && authMode !== "legacy" && (
+      {(claimAvailable || localPreview) && authMode !== "legacy"
+        && authMode !== "forgot" && authMode !== "reset" && (
         <button type="button" className="mini-link auth-alt"
           onClick={() => { setAuthMode("legacy"); setLoginError(""); }}>
           Use the current Darkroom password instead</button>
@@ -1991,12 +3017,14 @@ export default function Page() {
           onClick={() => { setAuthMode("login"); setLoginError(""); }}>
           Log in with an account instead</button>
       )}
+      </div>
     </form></div>
     {tourOpen && <Walkthrough onClose={closeTour} onTrySample={startGuestDemo} />}
   </>);
 
   const sideItem = (v: View, label: string, ic: string) => (
-    <button key={v} className={`side-item ${view === v && !folderFilter ? "active" : ""} ${dropTarget === v ? "drop-over" : ""}`}
+    <button key={v} aria-current={view === v && !folderFilter ? "true" : undefined}
+      className={`side-item ${view === v && !folderFilter ? "active" : ""} ${dropTarget === v ? "drop-over" : ""}`}
       onClick={() => { setView(v); setFolderFilter(null); setSelected(new Set()); clearPhotoFilters(); }}
       onDragOver={(e) => { if (dragId) { e.preventDefault(); setDropTarget(v); } }}
       onDragLeave={() => setDropTarget(null)}
@@ -2031,8 +3059,7 @@ export default function Page() {
           }}><I d={icon.check} size={15} /></button>
         </div>
       ) : (
-        <button key={c.id} className={`side-item ${view === c.id && !folderFilter ? "active" : ""} ${dropTarget === c.id ? "drop-over" : ""}`}
-          onClick={() => { setView(c.id); setFolderFilter(null); setSelected(new Set()); clearPhotoFilters(); }}
+        <div key={c.id} className={`side-item-row ${dropTarget === c.id ? "drop-over" : ""}`}
           onDragOver={(e) => { if (dragId) { e.preventDefault(); setDropTarget(c.id); } }}
           onDragLeave={() => setDropTarget(null)}
           onDrop={(e) => {
@@ -2040,17 +3067,25 @@ export default function Page() {
             addToCollection(selected.has(dragId) && selected.size > 1 ? selectedIds : [dragId], c.id);
             setDragId(null);
           }}>
-          <I d={icon.layers} size={16} /><span className="grow" title={c.name}>{c.name}</span>
-          {((lib as any).sharedAlbums || []).some((a: any) => a.collectionId === c.id) && <I d={icon.share} size={13} />}
-          <span className="count">{countFor(c.id)}</span>
+          <button className={`side-item ${view === c.id && !folderFilter ? "active" : ""}`}
+            aria-current={view === c.id && !folderFilter ? "true" : undefined}
+            onClick={() => { setView(c.id); setFolderFilter(null); setSelected(new Set()); clearPhotoFilters(); }}>
+            <I d={icon.layers} size={16} /><span className="grow" title={c.name}>{c.name}</span>
+            
+            <span className="count">{countFor(c.id)}</span>
+          </button>
           {withManage && <>
-            <span className="mini-btn" role="button" aria-label={`Rename ${c.name}`} title="Rename"
-              onClick={(e) => { e.stopPropagation(); setRenaming(c.id); setRenameText(c.name); }}><I d={icon.pencil} size={13} /></span>
-            <span className="mini-btn" role="button" aria-label={`Delete ${c.name}`} title="Delete collection"
-              onClick={(e) => { e.stopPropagation(); if (confirmDelete === c.id) deleteCollection(c.id); else { setConfirmDelete(c.id); say(`Tap the bin again to delete “${c.name}”. Photos are not deleted.`); } }}>
-              <I d={icon.trash} size={13} /></span>
+            <button className="mini-btn" aria-label={`Rename ${c.name}`} title="Rename"
+              onClick={() => { setRenaming(c.id); setRenameText(c.name); }}><I d={icon.pencil} size={13} /></button>
+            <button className="mini-btn" title="Delete collection"
+              aria-label={deleteArmed(`collection:${c.id}`, [c.id])
+                ? `Confirm delete collection ${c.name}` : `Delete ${c.name}`}
+              onClick={() => { if (deleteArmed(`collection:${c.id}`, [c.id])) deleteCollection(c.id);
+                else armDelete(`collection:${c.id}`, [c.id],
+                  `Tap the bin again to delete “${c.name}”. Photos are not deleted.`); }}>
+              <I d={icon.trash} size={13} /></button>
           </>}
-        </button>
+        </div>
       ))}
       {withManage && (
         <div className="new-collection">
@@ -2078,6 +3113,49 @@ export default function Page() {
         <I d={icon.download} size={15} /><span className="grow">Back up catalog (JSON)</span></button>
       <button className="side-item" onClick={() => catalogRef.current?.click()}>
         <I d={icon.upload} size={15} /><span className="grow">Restore catalog…</span></button>
+      {pendingRestore && (
+        <div className="side-note" role="alert" style={{ border: "1px solid var(--copper)", borderRadius: 10, padding: 10 }}>
+          <strong>Replace your catalog?</strong>
+          <p style={{ margin: "6px 0" }}>
+            Backup: {pendingRestore.library.photos.length} photos, {pendingRestore.library.collections.length} collections.
+            Current: {lib.photos.length} photos, {lib.collections.length} collections.
+            Your current catalog is backed up (download) first, originals not in the backup are kept, and you can undo.
+          </p>
+          <div className="row">
+            <button className="btn small" onClick={confirmRestoreCatalog}>Restore and replace</button>
+            <button className="btn ghost small" onClick={() => { setPendingRestore(null); say("Restore cancelled. Nothing changed."); }}>Cancel</button>
+          </div>
+        </div>)}
+      {restoreUndo && (
+        <button className="side-item" onClick={undoRestoreCatalog}>
+          <I d={icon.check} size={15} /><span className="grow">Undo catalog restore</span></button>)}
+      <div className="side-label"><span>Trash{(lib.trash || []).length ? ` (${(lib.trash || []).length})` : ""}</span></div>
+      {(lib.trash || []).length === 0
+        ? <p className="side-note">Deleted photos wait here with their originals until you delete them forever.</p>
+        : <>
+            {(lib.trash || []).slice(-20).reverse().map((ph) => (
+              <div key={ph.id} className="side-item" style={{ cursor: "default" }}>
+                <span className="grow" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{ph.name}</span>
+                <button className="mini-link" onClick={() => restoreFromTrash([ph.id])}>Restore</button>
+                <button className="mini-link" aria-label={`Permanently delete ${ph.name}`}
+                  onClick={() => deleteArmed(`trash:${ph.id}`, [ph.id])
+                    ? deleteFromTrashForever([ph.id])
+                    : armDelete(`trash:${ph.id}`, [ph.id],
+                      `Tap Delete forever again to permanently delete "${ph.name}" and its stored original.`)}>
+                  {deleteArmed(`trash:${ph.id}`, [ph.id]) ? "Tap again" : "Delete forever"}</button>
+              </div>))}
+            {(lib.trash || []).length > 1 && (
+              <div className="row" style={{ padding: "4px 8px" }}>
+                <button className="btn ghost small" onClick={() => restoreFromTrash((lib.trash || []).map((ph) => ph.id))}>Restore all</button>
+                <button className="btn ghost small"
+                  onClick={() => {
+                    const ids = (lib.trash || []).map((ph) => ph.id);
+                    if (deleteArmed("trash:all", ids)) deleteFromTrashForever(ids);
+                    else armDelete("trash:all", ids,
+                      `Tap Empty trash again to permanently delete ${ids.length} photos and their stored originals.`);
+                  }}>{deleteArmed("trash:all", (lib.trash || []).map((ph) => ph.id)) ? "Tap again to empty" : "Empty trash"}</button>
+              </div>)}
+          </>}
       <button className="side-item" onClick={() => makeSmartPreviews(workingSet)}>
         <I d={icon.sparkle} size={15} /><span className="grow">Build smart previews{selectedIds.length ? ` (${selectedIds.length})` : ""}</span></button>
       <p className="side-note">{online
@@ -2125,18 +3203,18 @@ export default function Page() {
     if (module === "book") return (
       <>
         <div className="side-label"><span>Book Settings</span></div>
-        <div className="field"><label>Book title</label>
-          <input value={bookTitle} onChange={(e) => setBookTitle(e.target.value)} /></div>
-        <div className="field"><label>Size</label>
-          <select value={bookPaper} onChange={(e) => setBookPaper(e.target.value)}>
+        <div className="field"><label htmlFor="book-title">Book title</label>
+          <input id="book-title" value={bookTitle} onChange={(e) => setBookTitle(e.target.value)} /></div>
+        <div className="field"><label htmlFor="book-size">Size</label>
+          <select id="book-size" value={bookPaper} onChange={(e) => setBookPaper(e.target.value)}>
             {Object.entries(PAPER).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
           </select></div>
         <div className="side-label"><span>Layout</span></div>
         {[1, 2, 4].map((n) => (
-          <button key={n} className={`side-item ${bookPerPage === n ? "active" : ""}`} onClick={() => setBookPerPage(n)}>
+          <button key={n} aria-pressed={bookPerPage === n} className={`side-item ${bookPerPage === n ? "active" : ""}`} onClick={() => setBookPerPage(n)}>
             <I d={icon.book} size={15} /><span className="grow">{n} photo{n === 1 ? "" : "s"} per page</span></button>
         ))}
-        <button className={`side-item ${bookCaptions ? "active" : ""}`} onClick={() => setBookCaptions(!bookCaptions)}>
+        <button aria-pressed={bookCaptions} className={`side-item ${bookCaptions ? "active" : ""}`} onClick={() => setBookCaptions(!bookCaptions)}>
           <I d={icon.comment} size={15} /><span className="grow">Captions {bookCaptions ? "on" : "off"}</span></button>
         {collectionsBlock(false)}
       </>
@@ -2164,12 +3242,12 @@ export default function Page() {
       <>
         <div className="side-label"><span>Layout Style</span></div>
         {([["single", "Single image"], ["two", "Two per page"], ["contact", "Contact sheet"]] as const).map(([id, label]) => (
-          <button key={id} className={`side-item ${printTemplate === id ? "active" : ""}`} onClick={() => setPrintTemplate(id)}>
+          <button key={id} aria-pressed={printTemplate === id} className={`side-item ${printTemplate === id ? "active" : ""}`} onClick={() => setPrintTemplate(id)}>
             <I d={icon.printer} size={15} /><span className="grow">{label}</span></button>
         ))}
         <div className="side-label"><span>Paper</span></div>
         {Object.entries(PAPER).map(([k, v]) => (
-          <button key={k} className={`side-item ${printPaper === k ? "active" : ""}`} onClick={() => setPrintPaper(k)}>
+          <button key={k} aria-pressed={printPaper === k} className={`side-item ${printPaper === k ? "active" : ""}`} onClick={() => setPrintPaper(k)}>
             <I d={icon.book} size={15} /><span className="grow">{v.label}</span></button>
         ))}
         {collectionsBlock(false)}
@@ -2221,8 +3299,8 @@ export default function Page() {
           <Range label="Clarity" value={e.basic.clarity} min={-100} max={100} fmt={(v) => (v > 0 ? "+" : "") + v}
             onChange={(v) => setQuick({ basic: { ...e.basic, clarity: v } })} />
           {lib.presets.length > 0 && (
-            <div className="field"><label>Saved preset</label>
-              <select defaultValue="" aria-label="Apply preset"
+            <div className="field"><label htmlFor="quick-preset">Saved preset</label>
+              <select id="quick-preset" defaultValue=""
                 onChange={(ev) => { const preset = lib.presets.find((x) => x.id === ev.target.value);
                   ev.target.value = ""; if (preset) applyPresetTo(targets, preset); }}>
                 <option value="">Apply preset…</option>
@@ -2289,10 +3367,10 @@ export default function Page() {
           </div>
         </Section>
         <Section title="Metadata" defaultOpen={true}>
-          <div className="field"><label>Name</label>
-            <input value={photo.name} onChange={(ev) => patchPhoto(photo.id, { name: ev.target.value })} /></div>
-          <div className="field"><label>Caption</label>
-            <input value={photo.caption} placeholder="A short caption"
+          <div className="field"><label htmlFor="meta-name">Name</label>
+            <input id="meta-name" value={photo.name} onChange={(ev) => patchPhoto(photo.id, { name: ev.target.value })} /></div>
+          <div className="field"><label htmlFor="meta-caption">Caption</label>
+            <input id="meta-caption" value={photo.caption} placeholder="A short caption"
               onChange={(ev) => patchPhoto(photo.id, { caption: ev.target.value })} /></div>
           {metaRow("File", px(photo).fileName)}
           {metaRow("Folder", px(photo).folder)}
@@ -2325,7 +3403,7 @@ export default function Page() {
             : comments.map((c: any) => (
               <div key={c.id} style={{ marginBottom: 10 }}>
                 <div style={{ fontSize: 13.5 }}>{c.text}</div>
-                <div className="hint-text">{c.author || "Sabrina"} · {fmtDate(c.at || c.time)}</div>
+                <div className="hint-text">{c.author || "You"} · {fmtDate(c.at || c.time)}</div>
               </div>
             ))}
           <div className="new-collection">
@@ -2353,10 +3431,11 @@ export default function Page() {
     patchPhoto(photo.id, { faceTags: [...facesOf(photo), { id: uid(), name, x: 50, y: 40, r: 8 }] });
     setFaceText(""); say(`${name} tagged.`);
   };
+  const commentAuthor = user?.email ? user.email.split("@")[0] : "You";
   const addComment = (photo: Photo) => {
     const text = commentText.trim(); if (!text) return;
     const comments: any[] = Array.isArray(px(photo).comments) ? px(photo).comments : [];
-    patchPhoto(photo.id, { comments: [...comments, { id: uid(), author: "Sabrina", text, at: Date.now(), time: Date.now() }] });
+    patchPhoto(photo.id, { comments: [...comments, { id: uid(), author: commentAuthor, text, at: Date.now(), time: Date.now() }] });
     setCommentText("");
   };
   const albumFor = (collection: Collection): any =>
@@ -2366,34 +3445,20 @@ export default function Page() {
     const shared = Boolean(album);
     const comments: any[] = Array.isArray(album?.comments) ? album.comments : [];
     return (
-      <Section title="Shared Album" defaultOpen={false}>
-        <button className={`check-row ${shared ? "on" : ""}`} aria-pressed={shared}
-          onClick={() => {
-            if (shared) {
-              setLib((l) => ({ ...l, sharedAlbums: ((l as any).sharedAlbums || [])
-                .filter((a: any) => a.collectionId !== collection.id) } as Library));
-              say(`“${collection.name}” is private again. Album comments were removed with the shared album.`);
-            } else {
-              setLib((l) => ({ ...l, sharedAlbums: [...((l as any).sharedAlbums || []),
-                { id: uid(), name: collection.name, collectionId: collection.id,
-                  createdAt: Date.now(), updatedAt: Date.now(), comments: [] }] } as Library));
-              say(`“${collection.name}” is now a shared album. ${syncLabel}`);
-            }
-          }}>
-          <span className="box">{shared && <I d={icon.check} size={13} />}</span>
-          Shared album
-          <span className="hint">{shared ? (mode === "cloud" ? "Synced" : "This device") : "Private"}</span>
-        </button>
-        <p className="hint-text">{syncLabel}</p>
+      <Section title="Album Notes (private)" defaultOpen={false}>
+        <p className="hint-text" style={{ marginTop: 0 }}>
+          Notes on this album are private to your account. Darkroom does
+          not share albums with anyone yet, so nobody else can see this
+          collection or these comments. {syncLabel}</p>
         {comments.map((c: any) => (
           <div key={c.id} style={{ marginBottom: 10 }}>
             <div style={{ fontSize: 13.5 }}>{c.text}</div>
-            <div className="hint-text">{c.author || "Sabrina"} · {fmtDate(c.at || c.time)}</div>
+            <div className="hint-text">{c.author || "You"} · {fmtDate(c.at || c.time)}</div>
           </div>
         ))}
         <div className="new-collection">
           <input value={albumCommentText} onChange={(ev) => setAlbumCommentText(ev.target.value)}
-            placeholder="Comment on this album" aria-label="Comment on this album"
+            placeholder="Add a private note on this album" aria-label="Comment on this album"
             onKeyDown={(ev) => ev.key === "Enter" && addAlbumComment(collection)} />
           <button className="btn small" onClick={() => addAlbumComment(collection)}>Post</button>
         </div>
@@ -2405,7 +3470,7 @@ export default function Page() {
     setLib((l) => {
       const albums: any[] = [...((l as any).sharedAlbums || [])];
       const idx = albums.findIndex((a) => a.collectionId === collection.id);
-      const comment = { id: uid(), author: "Sabrina", text, at: Date.now(), time: Date.now() };
+      const comment = { id: uid(), author: commentAuthor, text, at: Date.now(), time: Date.now() };
       if (idx >= 0) albums[idx] = { ...albums[idx], updatedAt: Date.now(),
         comments: [...(albums[idx].comments || []), comment] };
       else albums.push({ id: uid(), name: collection.name, collectionId: collection.id,
@@ -2493,13 +3558,13 @@ export default function Page() {
 
   /* Deliver: file export first; Print / Book / Slideshow live inside it. */
   const deliverTabs = (
-    <div className="deliver-tabs" role="tablist" aria-label="Deliver">
+    <nav className="deliver-tabs" aria-label="Deliver" onKeyDown={groupKeys}>
       {([["export", "Export"], ["print", "Print"], ["book", "Book"], ["slideshow", "Slideshow"]] as const).map(([tab, label]) => {
         const active = (tab === "export" || tab === "print")
           ? module === "print" && deliverTab === tab
           : module === tab;
         return (
-          <button key={tab} role="tab" aria-selected={active} className={active ? "on" : ""}
+          <button key={tab} aria-current={active ? "page" : undefined} className={active ? "on" : ""}
             onClick={() => {
               if (tab === "book") goModule("book");
               else if (tab === "slideshow") goModule("slideshow");
@@ -2507,7 +3572,7 @@ export default function Page() {
             }}>{label}</button>
         );
       })}
-    </div>
+    </nav>
   );
   const exportFields = (
     <div className="export-fields">
@@ -2516,8 +3581,8 @@ export default function Page() {
         Edits are baked in exactly as previewed.</p>
       <button className="btn block" onClick={batchExport}
         disabled={!workingSet.length || Boolean(exportQueue?.some((it) => it.status === "queued" || it.status === "working"))}>
-        <I d={icon.download} size={15} /> Export {plural(workingSet.length, "photo")}</button>
-      <div className="field"><label>Export presets</label>
+        <I d={icon.download} size={15} /> Export {plural(workingSet.length, "photo")}{workingSet.length > 1 ? " as ZIP" : ""}</button>
+      <div className="field"><span className="field-label" id="export-presets-label">Export presets</span>
         {exportPresets.length === 0
           ? <p className="hint-text" style={{ marginTop: 0 }}>No export presets yet. Set the options below, name them, and save.</p>
           : exportPresets.map((preset) => (
@@ -2548,19 +3613,23 @@ export default function Page() {
           }}>Save preset</button>
         </div>
       </div>
-      <div className="field"><label>File naming template</label>
-        <input value={expTemplate} onChange={(e) => setExpTemplate(e.target.value)} placeholder="{name}-{seq}" />
+      <div className="field"><label htmlFor="exp-template">File naming template</label>
+        <input id="exp-template" value={expTemplate} onChange={(e) => setExpTemplate(e.target.value)} placeholder="{name}-{seq}" />
         <p className="hint-text" style={{ marginTop: 6 }}>Tokens: {"{name}"} {"{seq}"} {"{date}"} {"{rating}"}</p></div>
-      <div className="field"><label>Watermark (optional)</label>
-        <input value={expWatermark} onChange={(e) => setExpWatermark(e.target.value)} placeholder="e.g. Sabrina Do" /></div>
-      <div className="field"><label>Color space</label>
-        <select value={expColor} onChange={(e) => setExpColor(e.target.value)}>
-          <option>sRGB</option><option>Display P3</option><option>Adobe RGB (1998)</option>
-        </select></div>
-      <div className="field"><label>Format</label>
-        <div className="chip-row">
+      <div className="field"><label htmlFor="exp-watermark">Watermark (optional)</label>
+        <input id="exp-watermark" value={expWatermark} onChange={(e) => setExpWatermark(e.target.value)} placeholder="e.g. Sabrina Do" /></div>
+      <div className="field"><label htmlFor="exp-color">Color space</label>
+        <select id="exp-color" value="sRGB" onChange={() => setExpColor("sRGB")}>
+          <option>sRGB</option>
+        </select>
+        <p className="hint-text" style={{ marginTop: 6 }}>
+          Exports are sRGB with an embedded sRGB ICC profile. Display P3 and
+          Adobe RGB are not offered because this renderer cannot tag them
+          honestly. EXIF and GPS metadata are not embedded in exports.</p></div>
+      <div className="field"><span className="field-label" id="exp-format-label">Format</span>
+        <div className="chip-row" role="group" aria-labelledby="exp-format-label">
           {([["jpeg", "JPEG"], ["png", "PNG"], ["webp", "WebP"]] as const).map(([f, label]) => (
-            <button key={f} className={`aspect-btn ${expFormat === f ? "on" : ""}`}
+            <button key={f} aria-pressed={expFormat === f} className={`aspect-btn ${expFormat === f ? "on" : ""}`}
               disabled={f === "webp" && !webpOk}
               title={f === "webp" && !webpOk ? "This browser cannot encode WebP" : label}
               onClick={() => setExpFormat(f)}>{label}</button>
@@ -2572,8 +3641,8 @@ export default function Page() {
         ? <Range label="Quality" value={expQuality} min={10} max={100}
             fmt={(v) => v + "%"} onChange={setExpQuality} />
         : <p className="hint-text">PNG is lossless, so quality does not apply.</p>}
-      <div className="field"><label>Size (long edge)</label>
-        <div className="chip-row">
+      <div className="field"><span className="field-label" id="exp-size-label">Size (long edge)</span>
+        <div className="chip-row" role="group" aria-labelledby="exp-size-label">
           {([[0, "Original"], [1024, "1024 px"], [2048, "2048 px"], [3000, "3000 px"], [4000, "4000 px"]] as const).map(([v, label]) => (
             <button key={v} className={`aspect-btn ${expLongEdge === v ? "on" : ""}`}
               aria-pressed={expLongEdge === v}
@@ -2582,15 +3651,15 @@ export default function Page() {
         </div>
         <p className="hint-text" style={{ marginTop: 6 }}>Smaller sizes shrink the photo; nothing is enlarged past the upscale setting.</p>
       </div>
-      <div className="field"><label>Upscale</label>
-        <div className="chip-row">
+      <div className="field"><span className="field-label" id="exp-upscale-label">Upscale</span>
+        <div className="chip-row" role="group" aria-labelledby="exp-upscale-label">
           {[1, 2, 4].map((f) => (
-            <button key={f} className={`aspect-btn ${expUpscale === f ? "on" : ""}`}
+            <button key={f} aria-pressed={expUpscale === f} className={`aspect-btn ${expUpscale === f ? "on" : ""}`}
               onClick={() => setExpUpscale(f)}>{f}x</button>
           ))}
         </div></div>
-      <div className="field"><label>Output sharpening</label>
-        <div className="chip-row">
+      <div className="field"><span className="field-label" id="exp-sharpen-label">Output sharpening</span>
+        <div className="chip-row" role="group" aria-labelledby="exp-sharpen-label">
           {([["none", "None"], ["screen", "Screen"], ["print", "Print"]] as const).map(([v, label]) => (
             <button key={v} className={`aspect-btn ${expSharpen === v ? "on" : ""}`}
               aria-pressed={expSharpen === v}
@@ -2609,7 +3678,7 @@ export default function Page() {
 
   /* ---------- centres ---------- */
   const libraryCenter = (
-    <main className="main cull-main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 0 }}
+    <main ref={gridMainRef} className="main cull-main" style={{ overflow: "auto", minWidth: 0, paddingBottom: 0 }}
       onScroll={(e) => { const el = e.currentTarget;
         if (gridScrollRaf.current) return;
         gridScrollRaf.current = requestAnimationFrame(() => { gridScrollRaf.current = 0;
@@ -2660,13 +3729,16 @@ export default function Page() {
           /* Windowed grid: only rows near the viewport mount, so a
              2,000-photo catalog keeps a small DOM. Row height is fixed by
              the 4/3 thumb + meta block. */
-          const gap = isMobile ? 10 : 18;
+          /* Columns must match globals.css exactly or the windowing
+             math (rows, spacers) drifts from the rendered grid:
+             2 on phones, 3 on small tablets, zoom-sized on desktop. */
+          const gap = winW <= 640 ? 10 : winW <= 900 ? 6 : 18;
           const measured = Math.min(gridScroll.width, winW || gridScroll.width);
           const avail = Math.max(280, measured - (isMobile ? 24 : 36));
-          const cols = isMobile ? 2
+          const cols = winW <= 640 ? 2 : winW <= 900 ? 3
             : Math.max(1, Math.floor((avail + gap) / (gridZoom + gap)));
           const colW = (avail - gap * (cols - 1)) / cols;
-          const rowH = colW * 0.75 + 78 + gap;
+          const rowH = Math.max(60, colW - 12) * 0.75 + (winW <= 900 ? 38 : 66) + gap;
           const rows = Math.ceil(gridVisible.length / cols);
           const startRow = Math.max(0, Math.floor((gridScroll.top - gridScroll.offset) / rowH) - 2);
           const endRow = Math.min(rows, Math.ceil((gridScroll.top - gridScroll.offset + gridScroll.height) / rowH) + 2);
@@ -2676,10 +3748,17 @@ export default function Page() {
           style={{ gridTemplateColumns: `repeat(${cols},minmax(0,1fr))`, gap }}>
           {startRow > 0 && <div aria-hidden="true" style={{ gridColumn: "1 / -1", height: startRow * rowH - gap }} />}
           {slice.map((p) => (
-            <article key={p.id}
+            <article key={p.id} data-photo-id={p.id} tabIndex={0}
+              aria-label={`${p.name}${p.flag !== "none" ? `, ${p.flag}` : ""}${p.rating ? `, ${p.rating} of 5 stars` : ""}${selected.has(p.id) ? ", selected" : ""}. Enter selects, Space toggles selection.`}
+              aria-current={activePhoto?.id === p.id ? "true" : undefined}
               className={`card ${selected.has(p.id) ? "selected" : ""} ${dropTarget === "card-" + p.id ? "drag-over" : ""}`}
               style={activePhoto?.id === p.id ? { outline: "2px solid var(--copper)", outlineOffset: 1 } : undefined}
               draggable
+              onKeyDown={(e) => {
+                if (e.target !== e.currentTarget) return;
+                if (e.key === "Enter") { e.preventDefault(); setActiveId(p.id); setSelected(new Set([p.id])); }
+                else if (e.key === " ") { e.preventDefault(); setActiveId(p.id); toggleSelect(p.id); }
+              }}
               onDragStart={(e) => { setDragId(p.id); e.dataTransfer.effectAllowed = "move"; }}
               onDragEnd={() => { setDragId(null); setDropTarget(null); }}
               onDragOver={(e) => { if (dragId && dragId !== p.id) { e.preventDefault(); setDropTarget("card-" + p.id); } }}
@@ -2701,7 +3780,8 @@ export default function Page() {
                 {labelOf(p) && <span className="label-dot" style={{ background: LABELS.find(([n]) => n === labelOf(p))?.[1] }} title={`${labelOf(p)} label`} />}
                 {stackOf(p) && (stackCounts.get(stackOf(p)) || 0) > 1 && (
                   <button className="stack-badge" title={expandedStacks.has(stackOf(p)) ? "Collapse stack" : "Expand stack"}
-                    aria-label={`${stackCounts.get(stackOf(p))} photos in stack`}
+                    aria-expanded={expandedStacks.has(stackOf(p))}
+                    aria-label={`${expandedStacks.has(stackOf(p)) ? "Collapse" : "Expand"} stack of ${stackCounts.get(stackOf(p))} photos`}
                     onClick={(e) => { e.stopPropagation();
                       setExpandedStacks((prev) => { const n = new Set(prev);
                         if (n.has(stackOf(p))) n.delete(stackOf(p)); else n.add(stackOf(p)); return n; }); }}>
@@ -2711,16 +3791,20 @@ export default function Page() {
                   <button aria-label={`Edit ${p.name}`} title="Edit"
                     onClick={(e) => { e.stopPropagation(); setActiveId(p.id); goModule("develop"); }}>
                     <I d={icon.sliders} size={14} /></button>
-                  <button aria-label={`${p.flag === "pick" ? "Unpick" : "Pick"} ${p.name}`} title="Pick (P)"
+                  <button aria-pressed={p.flag === "pick"} aria-label={`${p.flag === "pick" ? "Unpick" : "Pick"} ${p.name}`} title="Pick (P)"
                     onClick={(e) => { e.stopPropagation(); patchPhoto(p.id, { flag: p.flag === "pick" ? "none" : "pick" }); }}>
                     <I d={icon.flag} size={14} /></button>
-                  <button aria-label={`Delete ${p.name}`} title={confirmDelete===p.id?"Click again to delete":"Delete"}
-                    className={confirmDelete===p.id?"confirm-delete":""}
-                    onClick={(e) => { e.stopPropagation(); if (confirmDelete===p.id) deletePhotos([p.id]);
-                      else { setConfirmDelete(p.id); say(`Click the bin again to delete “${p.name}”.`); } }}>
+                  <button title={deleteArmed(`photo:${p.id}`, [p.id]) ? "Click again to delete" : "Delete"}
+                    aria-label={deleteArmed(`photo:${p.id}`, [p.id]) ? `Confirm delete ${p.name}` : `Delete ${p.name}`}
+                    className={deleteArmed(`photo:${p.id}`, [p.id]) ? "confirm-delete" : ""}
+                    onClick={(e) => { e.stopPropagation();
+                      if (deleteArmed(`photo:${p.id}`, [p.id])) deletePhotos([p.id]);
+                      else armDelete(`photo:${p.id}`, [p.id],
+                        `Click the bin again to delete “${p.name}”.`); }}>
                     <I d={icon.trash} size={14} /></button>
                 </span>
-                <button className={`select-dot ${selected.has(p.id) ? "on" : ""}`} aria-label={selected.has(p.id) ? "Deselect photo" : "Select photo"}
+                <button aria-pressed={selected.has(p.id)} className={`select-dot ${selected.has(p.id) ? "on" : ""}`}
+                  aria-label={`${selected.has(p.id) ? "Deselect" : "Select"} ${p.name}`}
                   onClick={(e) => { e.stopPropagation(); setActiveId(p.id); toggleSelect(p.id); }}>
                   {selected.has(p.id) && <I d={icon.check} size={13} />}</button>
               </div>
@@ -2728,8 +3812,11 @@ export default function Page() {
                 <div className="card-name">{p.name}{p.sample ? " · sample" : ""}</div>
                 <div className="card-sub">
                   {edited(p.edits) && <span className="edited-badge meta-badge">EDITED</span>}
-                  <span className="stars readonly">{[1, 2, 3, 4, 5].map((n) => (
-                    <button key={n} className={p.rating >= n ? "filled" : ""} tabIndex={-1} aria-hidden="true"><I d={icon.star} size={13} fill={p.rating >= n} /></button>))}
+                  <span className="stars readonly" role="img"
+                    aria-label={p.rating ? `Rated ${p.rating} of 5 stars` : "Not rated"}>
+                    {[1, 2, 3, 4, 5].map((n) => (
+                      <span key={n} className={p.rating >= n ? "filled" : ""} aria-hidden="true">
+                        <I d={icon.star} size={13} fill={p.rating >= n} /></span>))}
                   </span>
                   <span>{keywordsOf(p).length ? keywordsOf(p).slice(0, 2).join(", ") :
                     p.memberships.length ? `${p.memberships.length} collection${p.memberships.length === 1 ? "" : "s"}` : "Unassigned"}</span>
@@ -2757,14 +3844,17 @@ export default function Page() {
               <span className="compare-role">{role}</span>
               <span className="compare-name">{photo.name}</span>
               <span className="compare-actions">
-                <button className={photo.flag === "pick" ? "on" : ""} title="Pick (P)"
+                <button aria-pressed={photo.flag === "pick"} aria-label={`Pick ${photo.name}`}
+                  className={photo.flag === "pick" ? "on" : ""} title="Pick (P)"
                   onClick={() => { setActiveId(photo.id); cullPatch([photo.id], { flag: photo.flag === "pick" ? "none" : "pick" }); }}>
                   <I d={icon.flag} size={14} /></button>
-                <button className={photo.flag === "reject" ? "on" : ""} title="Reject (X)"
+                <button aria-pressed={photo.flag === "reject"} aria-label={`Reject ${photo.name}`}
+                  className={photo.flag === "reject" ? "on" : ""} title="Reject (X)"
                   onClick={() => { setActiveId(photo.id); cullPatch([photo.id], { flag: photo.flag === "reject" ? "none" : "reject" }); }}>
                   <I d={icon.x} size={14} /></button>
                 {[1,2,3,4,5].map((n) => (
-                  <button key={n} className={photo.rating >= n ? "on" : ""} aria-label={`${n} stars`}
+                  <button key={n} aria-pressed={photo.rating === n}
+                    className={photo.rating >= n ? "on" : ""} aria-label={`Rate ${photo.name} ${n} star${n === 1 ? "" : "s"}`}
                     onClick={() => { setActiveId(photo.id); cullPatch([photo.id], { rating: photo.rating === n ? 0 : n }); }}>
                     <I d={icon.star} size={13} fill={photo.rating >= n} /></button>))}
               </span>
@@ -2792,9 +3882,10 @@ export default function Page() {
               <figcaption>
                 <span className="compare-name">{photo.name}</span>
                 <span className="compare-actions">
-                  <button title="Pick" className={photo.flag === "pick" ? "on" : ""}
+                  <button title="Pick" aria-pressed={photo.flag === "pick"}
+                    aria-label={`Pick ${photo.name}`} className={photo.flag === "pick" ? "on" : ""}
                     onClick={() => cullPatch([photo.id], { flag: photo.flag === "pick" ? "none" : "pick" })}><I d={icon.flag} size={13} /></button>
-                  <button title="Remove from survey"
+                  <button title="Remove from survey" aria-label={`Remove ${photo.name} from survey`}
                     onClick={() => setSurveyHidden((prev) => new Set(prev).add(photo.id))}><I d={icon.x} size={13} /></button>
                 </span>
               </figcaption>
@@ -2818,14 +3909,15 @@ export default function Page() {
         </span>
         <span className="ct-sep" />
         <span className="ct-group" role="group" aria-label="Flag">
-          <button className={activePhoto?.flag === "pick" ? "on" : ""} disabled={!activePhoto} aria-label="Pick" title="Pick (P)"
+          <button aria-pressed={activePhoto?.flag === "pick"} className={activePhoto?.flag === "pick" ? "on" : ""} disabled={!activePhoto} aria-label="Pick" title="Pick (P)"
             onClick={() => activePhoto && cullPatch(selectedIds.length ? selectedIds : [activePhoto.id], { flag: activePhoto.flag === "pick" ? "none" : "pick" })}><I d={icon.flag} size={15} /></button>
-          <button className={activePhoto?.flag === "reject" ? "on" : ""} disabled={!activePhoto} aria-label="Reject" title="Reject (X)"
+          <button aria-pressed={activePhoto?.flag === "reject"} className={activePhoto?.flag === "reject" ? "on" : ""} disabled={!activePhoto} aria-label="Reject" title="Reject (X)"
             onClick={() => activePhoto && cullPatch(selectedIds.length ? selectedIds : [activePhoto.id], { flag: activePhoto.flag === "reject" ? "none" : "reject" })}><I d={icon.x} size={15} /></button>
         </span>
         <span className="ct-group" role="group" aria-label="Rating">
           {[1, 2, 3, 4, 5].map((n) => (
-            <button key={n} className={activePhoto && activePhoto.rating >= n ? "on" : ""} disabled={!activePhoto}
+            <button key={n} aria-pressed={Boolean(activePhoto && activePhoto.rating === n)}
+              className={activePhoto && activePhoto.rating >= n ? "on" : ""} disabled={!activePhoto}
               aria-label={`${n} star${n === 1 ? "" : "s"}`} title={`${n} star${n === 1 ? "" : "s"} (${n})`}
               onClick={() => activePhoto && cullPatch(selectedIds.length ? selectedIds : [activePhoto.id], { rating: activePhoto.rating === n ? 0 : n })}>
               <I d={icon.star} size={14} fill={Boolean(activePhoto && activePhoto.rating >= n)} /></button>
@@ -2853,6 +3945,7 @@ export default function Page() {
         <span className="ct-zoom" title="Thumbnail size">
           <I d={icon.search} size={13} />
           <input type="range" min={130} max={340} step={10} value={gridZoom} aria-label="Thumbnail size"
+            aria-valuetext={`${gridZoom} pixels`}
             onChange={(e) => setGridZoom(Number(e.target.value))} />
         </span>
       </div>
@@ -2862,16 +3955,45 @@ export default function Page() {
   const mapCenter = () => {
     const located = visible.filter((p) => gpsOf(p));
     const unlocated = visible.filter((p) => !gpsOf(p));
+    /* Cap pin/list DOM on huge catalogs; the active pin always shows. */
+    const pinPhotos = located.slice(0, 240);
+    if (activePhoto && gpsOf(activePhoto) && !pinPhotos.some((p) => p.id === activePhoto.id)
+      && located.some((p) => p.id === activePhoto.id)) pinPhotos.push(activePhoto);
     return (
       <main className="main" style={{ overflow: "auto", minWidth: 0 }}>
         <div className="main-head"><h2>Map</h2>
           <span className="sub">{located.length} located · {unlocated.length} without GPS (of {visible.length} shown)</span></div>
         <p className="hint-text" style={{ margin: "0 0 10px" }}>
-          {activePhoto ? `Click the map to place ${activePhoto.name} there. Click a pin to select that photo.`
-            : "Click a pin to select that photo."}</p>
+          {activePhoto ? `Click the map to place ${activePhoto.name} there, or focus the map and use arrow keys plus Enter. Click a pin to select that photo.`
+            : "Click a pin to select that photo."}
+          {located.length > pinPhotos.length
+            ? ` Showing ${pinPhotos.length} of ${located.length} pins; filter to see the rest.` : ""}</p>
         <div className="map-plot-box">
-          <svg viewBox="0 0 720 360" style={{ width: "100%", height: "auto", display: "block", cursor: activePhoto ? "crosshair" : "default" }}
-            role="img" aria-label="World map. Click to place the active photo."
+          <svg viewBox="0 0 720 360" tabIndex={0} className="map-svg"
+            style={{ width: "100%", height: "auto", display: "block", cursor: activePhoto ? "crosshair" : "default" }}
+            role="group"
+            aria-label={activePhoto
+              ? `World map. Arrow keys move the placement cursor, Enter places ${activePhoto.name} there. Pins are buttons.`
+              : "World map. Pins are buttons."}
+            onKeyDown={(ev) => {
+              if (!activePhoto) return;
+              const step = ev.shiftKey ? 1 : 5;
+              const cur = mapCursor || (gpsOf(activePhoto)
+                ? { lat: gpsOf(activePhoto)!.lat, lon: gpsOf(activePhoto)!.lon }
+                : { lat: 20, lon: 0 });
+              if (ev.key.startsWith("Arrow")) {
+                ev.preventDefault(); ev.stopPropagation();
+                setMapCursor({
+                  lat: Math.min(90, Math.max(-90, cur.lat + (ev.key === "ArrowUp" ? step : ev.key === "ArrowDown" ? -step : 0))),
+                  lon: Math.min(180, Math.max(-180, cur.lon + (ev.key === "ArrowRight" ? step : ev.key === "ArrowLeft" ? -step : 0))),
+                });
+              } else if (ev.key === "Enter" && mapCursor) {
+                ev.preventDefault();
+                patchPhoto(activePhoto.id, { gps: { lat: mapCursor.lat, lng: mapCursor.lon } });
+                setGpsLat(String(mapCursor.lat)); setGpsLon(String(mapCursor.lon));
+                say(`Location set for “${activePhoto.name}”: ${mapCursor.lat.toFixed(4)}, ${mapCursor.lon.toFixed(4)}.`);
+              }
+            }}
             onClick={(ev) => {
               if (!activePhoto) return;
               const r = (ev.currentTarget as SVGSVGElement).getBoundingClientRect();
@@ -2889,8 +4011,22 @@ export default function Page() {
               <g key={lat}><line x1="0" y1={(90 - lat) * 2} x2="720" y2={(90 - lat) * 2} stroke="#33402F" strokeWidth="1" />
                 <text x="4" y={(90 - lat) * 2 - 4} fill="#8FA383" fontSize="10">{lat}°</text></g>
             ))}
-            {located.map((p) => { const g = gpsOf(p)!; return (
-              <g key={p.id} onClick={(ev) => { ev.stopPropagation(); setActiveId(p.id); }} style={{ cursor: "pointer" }}>
+            {mapCursor && <g aria-hidden="true" stroke="#F1E8D8" strokeWidth="1.5">
+              <line x1={(mapCursor.lon + 180) * 2 - 12} y1={(90 - mapCursor.lat) * 2}
+                x2={(mapCursor.lon + 180) * 2 + 12} y2={(90 - mapCursor.lat) * 2} />
+              <line x1={(mapCursor.lon + 180) * 2} y1={(90 - mapCursor.lat) * 2 - 12}
+                x2={(mapCursor.lon + 180) * 2} y2={(90 - mapCursor.lat) * 2 + 12} />
+            </g>}
+            {pinPhotos.map((p) => { const g = gpsOf(p)!; return (
+              <g key={p.id} className="map-pin" tabIndex={0} role="button"
+                aria-label={`${p.name}, latitude ${g.lat.toFixed(4)}, longitude ${g.lon.toFixed(4)}`}
+                aria-current={activePhoto?.id === p.id ? "true" : undefined}
+                onClick={(ev) => { ev.stopPropagation(); setActiveId(p.id); }}
+                onKeyDown={(ev) => {
+                  if (ev.key === "Enter" || ev.key === " ") {
+                    ev.preventDefault(); ev.stopPropagation(); setActiveId(p.id);
+                  }
+                }} style={{ cursor: "pointer" }}>
                 <circle cx={(g.lon + 180) * 2} cy={(90 - g.lat) * 2}
                   r={activePhoto?.id === p.id ? 9 : 6}
                   fill={activePhoto?.id === p.id ? "#F1E8D8" : "#D9A05B"} stroke="#1B1B1B" strokeWidth="1.5" />
@@ -2900,17 +4036,24 @@ export default function Page() {
           {located.length === 0 && <p className="hint-text" style={{ margin: "8px 4px 2px" }}>No GPS in the photos shown.</p>}
         </div>
         <div className="side-label"><span>Located photos</span></div>
-        {located.map((p) => { const g = gpsOf(p)!; return (
-          <button key={p.id} className={`side-item ${activePhoto?.id === p.id ? "active" : ""}`}
+        {located.slice(0, mapLimit).map((p) => { const g = gpsOf(p)!; return (
+          <button key={p.id} aria-current={activePhoto?.id === p.id ? "true" : undefined}
+            className={`side-item ${activePhoto?.id === p.id ? "active" : ""}`}
             onClick={() => setActiveId(p.id)} onDoubleClick={() => { setActiveId(p.id); goModule("develop"); }}>
             <EditedPreview photo={p} maxDim={240} fit="contain" style={{ width: 52, height: 38, flex: "none", background: "var(--canvas)" }} />
             <span className="grow">{p.name}</span>
             <span className="count">{g.lat.toFixed(4)}, {g.lon.toFixed(4)}</span>
           </button> ); })}
+        {(located.length > mapLimit || unlocated.length > mapLimit) && (
+          <button className="filter-btn" onClick={() => setMapLimit((n) => n + 50)}>
+            Show more photos ({Math.min(mapLimit, located.length)} of {located.length} located,{" "}
+            {Math.min(mapLimit, unlocated.length)} of {unlocated.length} without GPS)
+          </button>)}
         {unlocated.length > 0 && <>
           <div className="side-label"><span>No location yet</span></div>
-          {unlocated.slice(0, 30).map((p) => (
-            <button key={p.id} className={`side-item ${activePhoto?.id === p.id ? "active" : ""}`}
+          {unlocated.slice(0, mapLimit).map((p) => (
+            <button key={p.id} aria-current={activePhoto?.id === p.id ? "true" : undefined}
+              className={`side-item ${activePhoto?.id === p.id ? "active" : ""}`}
               onClick={() => { setActiveId(p.id); setGpsLat(""); setGpsLon(""); }}>
               <EditedPreview photo={p} maxDim={240} fit="contain" style={{ width: 52, height: 38, flex: "none", background: "var(--canvas)" }} />
               <span className="grow">{p.name}</span><span className="count">set GPS →</span>
@@ -2938,12 +4081,20 @@ export default function Page() {
           <span className="hint-text">{pageFit === "fit" ? "Whole photo, letterboxed" : "Fills the frame, cropped"}</span>
         </div>
         <div className="page-preview-grid">
-          {pages.map((page, pi) => (
+          {pages.slice(0, previewLimit).map((page, pi) => (
             <div key={pi} className="page-sheet"
               style={{ background: dark ? "#2B2B2B" : "#FFFDF8", aspectRatio: `${paper.w}/${paper.h}` }}>
               <div className="page-sheet-inner" style={{ gridTemplateColumns: `repeat(${cols},1fr)` }}>
                 {page.map((p) => (
-                  <figure key={p.id} className="page-figure" onClick={() => setActiveId(p.id)}>
+                  <figure key={p.id} className="page-figure" tabIndex={0} role="button"
+                    aria-label={`Select ${p.name}`}
+                    aria-current={activePhoto?.id === p.id ? "true" : undefined}
+                    onClick={() => setActiveId(p.id)}
+                    onKeyDown={(ev) => {
+                      if (ev.key === "Enter" || ev.key === " ") {
+                        ev.preventDefault(); setActiveId(p.id);
+                      }
+                    }}>
                     <EditedPreview photo={p} alt={p.name} fit={pageFit === "fit" ? "contain" : "cover"}
                       style={{ width: "100%", aspectRatio: perPage === 1 ? "4/3" : "1/1",
                         background: dark ? "#1B1B1B" : "#EFE7D8",
@@ -2956,6 +4107,12 @@ export default function Page() {
             </div>
           ))}
         </div>
+        {pages.length > previewLimit && (
+          <p className="hint-text" style={{ textAlign: "center" }}>
+            Showing {previewLimit} of {pages.length} pages to keep previews fast.{" "}
+            <button className="filter-btn" onClick={() => setPreviewLimit((n) => n + 12)}>
+              Show more pages</button>
+          </p>)}
       </div>
     );
   };
@@ -2969,7 +4126,8 @@ export default function Page() {
         <div style={{ background: "#FFFDF8", border: "1px solid var(--divider)",
           aspectRatio: `${PAPER[bookPaper].w}/${PAPER[bookPaper].h}`, padding: "8%", color: "#2B2620",
           display: "flex", flexDirection: "column" }}>
-          {workingSet[0] && <EditedPreview photo={workingSet[0]} fit={pageFit === "fit" ? "contain" : "cover"}
+          {workingSet[0] && <EditedPreview photo={workingSet[0]} alt={workingSet[0].name}
+            fit={pageFit === "fit" ? "contain" : "cover"}
             style={{ width: "100%", flex: 1, minHeight: 0, background: "#EFE7D8" }} />}
           <div style={{ fontFamily: "Georgia, serif", fontSize: 20, marginTop: 12 }}>{bookTitle}</div>
           <div style={{ fontSize: 11, letterSpacing: ".14em", textTransform: "uppercase", color: "#7A6F61" }}>Cover</div>
@@ -3054,14 +4212,21 @@ export default function Page() {
           <Section title="Location" defaultOpen={true}>
             <p className="hint-text" style={{ marginTop: 0 }}>
               {gps ? `Current: ${gps.lat.toFixed(5)}, ${gps.lon.toFixed(5)}` : "No GPS on this photo yet."}</p>
-            <div className="field"><label>Latitude (-90 to 90)</label>
-              <input inputMode="decimal" value={gpsLat} placeholder={gps ? String(gps.lat) : "e.g. 40.7128"}
+            <div className="field"><label htmlFor="gps-lat">Latitude (-90 to 90)</label>
+              <input id="gps-lat" inputMode="decimal" autoComplete="off" value={gpsLat}
+                placeholder={gps ? String(gps.lat) : "e.g. 40.7128"}
                 onChange={(e) => setGpsLat(e.target.value)} /></div>
-            <div className="field"><label>Longitude (-180 to 180)</label>
-              <input inputMode="decimal" value={gpsLon} placeholder={gps ? String(gps.lon) : "e.g. -74.0060"}
+            <div className="field"><label htmlFor="gps-lon">Longitude (-180 to 180)</label>
+              <input id="gps-lon" inputMode="decimal" autoComplete="off" value={gpsLon}
+                placeholder={gps ? String(gps.lon) : "e.g. -74.0060"}
                 onChange={(e) => setGpsLon(e.target.value)} /></div>
             <div className="chip-row">
               <button className="btn small" onClick={() => {
+                /* Blank is not zero: both fields must be typed (or filled
+                   by Use my location) before anything is saved. */
+                if (!gpsLat.trim() || !gpsLon.trim()) {
+                  say("Enter both latitude and longitude, or use Use my location. Blank fields are not saved as 0, 0."); return;
+                }
                 const lat = Number(gpsLat), lon = Number(gpsLon);
                 if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
                   say("Enter a latitude between -90 and 90 and a longitude between -180 and 180."); return;
@@ -3076,7 +4241,9 @@ export default function Page() {
                     say("Your current location filled in — tap Set GPS to save it on this photo."); },
                   () => say("Location permission was denied, so nothing was filled in."));
               }}>Use my location</button>
-              {gps && <button className="aspect-btn" onClick={() => { patchPhoto(photo.id, { gps: null }); say("GPS removed from this photo."); }}>
+              {gps && <button className="aspect-btn" onClick={() => {
+                patchPhoto(photo.id, { gps: null }); setGpsLat(""); setGpsLon("");
+                say("GPS removed from this photo."); }}>
                 Remove GPS</button>}
             </div>
           </Section>
@@ -3100,8 +4267,8 @@ export default function Page() {
             <I d={icon.download} size={15} /> {busy || "Export book PDF"}</button>
         </Section>
         {activePhoto && <Section title="Active Photo Caption" defaultOpen={true}>
-          <div className="field"><label>{activePhoto.name}</label>
-            <input value={activePhoto.caption} placeholder="Caption for the book page"
+          <div className="field"><label htmlFor="book-caption">Caption for {activePhoto.name}</label>
+            <input id="book-caption" value={activePhoto.caption} placeholder="Caption for the book page"
               onChange={(e) => patchPhoto(activePhoto.id, { caption: e.target.value })} /></div>
         </Section>}
       </>
@@ -3114,14 +4281,14 @@ export default function Page() {
         <>
           <Section title="Slideshow" defaultOpen={true}>
             <Range label="Interval" value={showInterval} min={1} max={30} fmt={(v) => v + "s"} onChange={setShowInterval} />
-            <button className={`check-row ${showCaptions ? "on" : ""}`} onClick={() => setShowCaptions(!showCaptions)}>
+            <button aria-pressed={showCaptions} className={`check-row ${showCaptions ? "on" : ""}`} onClick={() => setShowCaptions(!showCaptions)}>
               <span className="box">{showCaptions && <I d={icon.check} size={13} />}</span>Show captions</button>
-            <button className={`check-row ${showPlaying ? "on" : ""}`} onClick={() => setShowPlaying(!showPlaying)}>
+            <button aria-pressed={showPlaying} className={`check-row ${showPlaying ? "on" : ""}`} onClick={() => setShowPlaying(!showPlaying)}>
               <span className="box">{showPlaying && <I d={icon.check} size={13} />}</span>Auto-play</button>
           </Section>
           {photo && <Section title="Current Caption" defaultOpen={true}>
-            <div className="field"><label>{photo.name}</label>
-              <input value={photo.caption} placeholder="Caption shown under this photo"
+            <div className="field"><label htmlFor="show-caption">Caption for {photo.name}</label>
+              <input id="show-caption" value={photo.caption} placeholder="Caption shown under this photo"
                 onChange={(e) => patchPhoto(photo.id, { caption: e.target.value })} /></div>
             <button className="aspect-btn" onClick={() => { setActiveId(photo.id); goModule("develop"); }}>
               <I d={icon.sliders} size={13} /> Edit this photo</button>
@@ -3142,7 +4309,7 @@ export default function Page() {
         <Section title="Print Job" defaultOpen={true}>
           <Range label="Margins" defaultValue={36} value={printMargin} min={12} max={96} fmt={(v) => `${(v / 72).toFixed(2)} in`}
             onChange={setPrintMargin} />
-          <button className={`check-row ${printCaptions ? "on" : ""}`} onClick={() => setPrintCaptions(!printCaptions)}>
+          <button aria-pressed={printCaptions} className={`check-row ${printCaptions ? "on" : ""}`} onClick={() => setPrintCaptions(!printCaptions)}>
             <span className="box">{printCaptions && <I d={icon.check} size={13} />}</span>Captions under photos</button>
           <div className="action-grid" style={{ marginTop: 10 }}>
             <button className="btn" onClick={() => exportPrintPdf(true)} disabled={Boolean(busy) || !workingSet.length}>
@@ -3193,7 +4360,7 @@ export default function Page() {
       {!layout.barsHide && (<header className="topbar lr-topbar">
         <div className="brand"><div className="brand-mark"><LogoMark size={26} /></div>
           <h1>Darkroom</h1></div>
-        <nav className="module-picker stage-switch" aria-label="Workspace">
+        <nav className="module-picker stage-switch" aria-label="Workspace" onKeyDown={groupKeys}>
           {([["library", "Cull", "G"], ["develop", "Edit", "D"], ["print", "Deliver", ""]] as const).map(([id, label, key]) => {
             const active = id === "print"
               ? ["print", "book", "slideshow"].includes(module)
@@ -3216,12 +4383,19 @@ export default function Page() {
             disabled={!lib.photos.length} title="Export" aria-label="Export">
             <I d={icon.download} size={15} /><span className="btn-label">Export</span></button>
           <div className="more-wrap" ref={moreRef}>
-            <button className={`icon-btn top-icon more-btn ${module === "map" ? "on" : ""}`}
-              aria-label="More" aria-haspopup="menu" aria-expanded={moreOpen}
+            <button ref={moreBtnRef} className={`icon-btn top-icon more-btn ${module === "map" ? "on" : ""}`}
+              aria-label="More" aria-haspopup="dialog" aria-expanded={moreOpen}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowDown" && !moreOpen) {
+                  e.preventDefault(); setMoreOpen(true);
+                  requestAnimationFrame(() => moreRef.current
+                    ?.querySelector<HTMLElement>(".more-menu button")?.focus());
+                }
+              }}
               onClick={() => setMoreOpen(!moreOpen)}>
               <I d={icon.more} size={17} /><span className="btn-label">More</span></button>
             {moreOpen && (
-              <div className="more-menu" role="menu" aria-label="More">
+              <div className="more-menu" role="dialog" aria-label="More options" onKeyDown={groupKeys}>
                 <div className="more-status" title={mode === "cloud"
                   ? "Photos are stored privately and sync to Darkroom."
                   : "Photos are saved only in this browser on this device."}>
@@ -3229,44 +4403,44 @@ export default function Page() {
                   {!online ? "Offline" : mode === "cloud" ? (saveState || "Synced") : "On this device only"}
                 </div>
                 {clipboard.length > 0 && (
-                  <button role="menuitem" onClick={() => { duplicateInto(clipboard, activeCollection?.id || null); setMoreOpen(false); }}>
+                  <button onClick={() => { duplicateInto(clipboard, activeCollection?.id || null); setMoreOpen(false); }}>
                     <I d={icon.paste} size={14} /> Paste {clipboard.length}</button>
                 )}
                 <div className="more-label">Layout</div>
-                <button role="menuitem" onClick={() => {
+                <button onClick={() => {
                   if (winW >= 1200) setLayout((l) => ({ ...l, leftHide: !l.leftHide }));
                   else { setLeftOpen(!leftOpen); setRightOpen(false); }
                   setMoreOpen(false);
                 }}>
                   <I d={icon.panel} size={14} /> {leftInline || leftOverlay ? "Hide left panel" : "Show left panel"}</button>
-                <button role="menuitem" onClick={() => {
+                <button onClick={() => {
                   if (winW >= 1000) setLayout((l) => ({ ...l, rightHide: !l.rightHide }));
                   else { setRightOpen(!rightOpen); setLeftOpen(false); }
                   setMoreOpen(false);
                 }}>
                   <I d={icon.sliders} size={14} /> {rightInline || rightOverlay ? "Hide right panel" : "Show right panel"}</button>
-                <button role="menuitem" aria-pressed={layout.filmHide}
+                <button aria-pressed={layout.filmHide}
                   onClick={() => setLayout((l) => ({ ...l, filmHide: !l.filmHide }))}>
                   <I d={icon.image} size={14} /> {layout.filmHide ? "Show filmstrip" : "Hide filmstrip"}</button>
-                <button role="menuitem" onClick={() => {
+                <button onClick={() => {
                   setLayout({ leftW: 240, rightW: 320, filmH: 48, leftHide: false, rightHide: false, barsHide: false, filmHide: false });
                   setLeftOpen(false); setRightOpen(false); setMoreOpen(false);
                 }}><I d={icon.panel} size={14} /> Reset layout</button>
                 <div className="more-label">Theme</div>
                 <div className="more-theme">{themeToggle}</div>
                 <div className="more-label">Go to</div>
-                <button role="menuitem" onClick={() => goModule("map")}>
+                <button onClick={() => goModule("map")}>
                   <I d={icon.pin} size={14} /> Map{module === "map" ? " (current)" : ""}</button>
-                <button role="menuitem" onClick={() => goModule("book")}>
+                <button onClick={() => goModule("book")}>
                   <I d={icon.book} size={14} /> Book{module === "book" ? " (current)" : ""}</button>
-                <button role="menuitem" onClick={() => goModule("slideshow")}>
+                <button onClick={() => goModule("slideshow")}>
                   <I d={icon.play} size={14} /> Slideshow{module === "slideshow" ? " (current)" : ""}</button>
                 {user?.isOwner && (
-                  <a role="menuitem" href="https://sabrina-photography.vercel.app/admin"
+                  <a href="https://sabrina-photography.vercel.app/admin"
                     target="_blank" rel="noreferrer" onClick={() => setMoreOpen(false)}>
                     <I d={icon.image} size={14} /> Portfolio</a>
                 )}
-                <button role="menuitem" onClick={() => { setMoreOpen(false); setTourOpen(true); }}>
+                <button onClick={() => { setMoreOpen(false); setTourOpen(true); }}>
                   <I d={icon.play} size={14} /> Walkthrough</button>
                 <div className="more-label">Account</div>
                 <div className="more-status">
@@ -3274,17 +4448,21 @@ export default function Page() {
                     : user ? `${user.email}${user.isOwner ? " · owner" : ""}` : ""}
                 </div>
                 {user?.legacy && (
-                  <button role="menuitem" onClick={() => { setMoreOpen(false); lock(); setAuthMode("claim"); }}>
+                  <button onClick={() => { setMoreOpen(false); lock(); setAuthMode("claim"); }}>
                     <I d={icon.lock} size={14} /> Claim owner library</button>
                 )}
-                <button role="menuitem" onClick={() => { setMoreOpen(false); lock(); }}>
+                {user && !user.legacy && !guestDemo && (
+                  <button onClick={openAccount}>
+                    <I d={icon.lock} size={14} /> Account settings</button>
+                )}
+                <button onClick={() => { setMoreOpen(false); lock(); }}>
                   <I d={icon.lock} size={14} /> {guestDemo ? "Exit demo" : "Log out"}</button>
               </div>
             )}
           </div>
         </div>
         <input ref={fileRef} type="file" multiple hidden
-          accept="image/*,.dng,.cr3,.cr2,.nef,.arw,.raf,.orf,.rw2"
+          accept="image/*,.dng,.cr3,.cr2,.nef,.arw,.raf,.orf,.rw2,.heic,.heif,.tif,.tiff,.bmp"
           onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = ""; }} />
         <input ref={cameraRef} type="file" hidden accept="image/*" {...({ capture: "environment" } as any)}
           onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = ""; }} />
@@ -3334,14 +4512,17 @@ export default function Page() {
             onDuplicate={() => duplicateInto([activePhoto.id], activeCollection?.id || null, true)}
             onExport={() => exportPhoto(activePhoto)}
             onDelete={() => { deletePhotos([activePhoto.id]); setModule("library"); }}
-            say={say} layout={layout} setLayout={setLayout} dragLayout={dragLayout} isMobile={isMobile} winW={winW}
+            say={say} layout={layout} setLayout={setLayout} dragLayout={dragLayout}
+            resizeKeys={resizeKeys} isMobile={isMobile} winW={winW}
             leftOpen={leftOpen} rightOpen={rightOpen} setLeftOpen={setLeftOpen} setRightOpen={setRightOpen} />
         </div>
       ) : (
         <div className="lr-grid" style={{ flex: 1, minHeight: 0, display: "grid",
           gridTemplateColumns: `${leftEff}px ${leftInline && winW >= 1400 ? 6 : 0}px minmax(min(480px,100%),1fr) ${rightInline ? 6 : 0}px ${rightEff}px` }}>
           {(leftInline || leftOverlay) && (
-            <aside className="sidebar panel-left" style={{ ...panelStyle("left"), maxHeight: isMobile ? "86dvh" : undefined }}
+            <aside ref={leftSheetRef} className="sidebar panel-left"
+              style={{ ...panelStyle("left"), maxHeight: isMobile ? "86dvh" : undefined }}
+              {...(leftOverlay ? { role: "dialog", "aria-modal": true, tabIndex: -1 } : {})}
               aria-label={`${module} panels`}>
               {(isMobile || leftOverlay) && <><span className="sheet-grab" aria-hidden="true" />
                 <button className="icon-btn sheet-close" onClick={() => setLeftOpen(false)}>
@@ -3349,7 +4530,11 @@ export default function Page() {
               {leftPanel()}
             </aside>
           )}
-          {leftInline && winW >= 1400 && <div className="resize-handle vertical handle-left" role="separator" aria-label="Resize left panel" title="Drag to resize · double-click to hide/show"
+          {leftInline && winW >= 1400 && <div className="resize-handle vertical handle-left" role="separator" tabIndex={0}
+            aria-orientation="vertical" aria-valuemin={180} aria-valuemax={400}
+            aria-valuenow={layout.leftW} aria-valuetext={`${layout.leftW} pixels`}
+            aria-label="Resize left panel" title="Drag or use arrow keys to resize · double-click to hide/show"
+            onKeyDown={resizeKeys("leftW", 180, 400)}
             onPointerDown={dragLayout("leftW", 180, 400)}
             onDoubleClick={() => setLayout((l) => ({ ...l, leftHide: !l.leftHide }))}><span>{layout.leftHide ? "›" : "‹"}</span></div>}
           {module === "library" ? libraryCenter
@@ -3358,15 +4543,21 @@ export default function Page() {
             : module === "slideshow" ? slideshowCenter()
             : module === "print" ? printCenter
             : <main className="main" style={{ overflow: "auto" }}><div className="empty">
-                <I d={icon.image} size={32} /><h3>Nothing to edit yet</h3>
+                <I d={icon.image} size={32} /><h2>Nothing to edit yet</h2>
                 <p>Import a photo in Cull, then come back to Edit.</p>
                 <button className="btn" onClick={() => goModule("library")}>Go to Cull</button>
               </div></main>}
-          {rightInline && <div className="resize-handle vertical handle-right" role="separator" aria-label="Resize right panel" title="Drag to resize · double-click to hide/show"
+          {rightInline && <div className="resize-handle vertical handle-right" role="separator" tabIndex={0}
+            aria-orientation="vertical" aria-valuemin={260} aria-valuemax={480}
+            aria-valuenow={layout.rightW} aria-valuetext={`${layout.rightW} pixels`}
+            aria-label="Resize right panel" title="Drag or use arrow keys to resize · double-click to hide/show"
+            onKeyDown={resizeKeys("rightW", 260, 480, true)}
             onPointerDown={dragLayout("rightW", 260, 480, true)}
             onDoubleClick={() => setLayout((l) => ({ ...l, rightHide: !l.rightHide }))}><span>{layout.rightHide ? "‹" : "›"}</span></div>}
           {(rightInline || rightOverlay) && (
-            <aside className="panel-right" style={panelStyle("right")} aria-label={`${module} adjustments`}>
+            <aside ref={rightSheetRef} className="panel-right" style={panelStyle("right")}
+              {...(rightOverlay ? { role: "dialog", "aria-modal": true, tabIndex: -1 } : {})}
+              aria-label={`${module} adjustments`}>
               {(isMobile || rightOverlay) && <><span className="sheet-grab" aria-hidden="true" />
                 <button className="icon-btn sheet-close" onClick={() => setRightOpen(false)}>
                   <I d={icon.x} size={15} /> Close</button></>}
@@ -3378,23 +4569,28 @@ export default function Page() {
 
       {/* filter bar + filmstrip, present in every module */}
       {!layout.barsHide && (<div className="bottom-dock" style={{ flex: "none", background: "var(--dock-bg)", borderTop: "1px solid var(--line)", padding: "0 14px 10px", ["--film-h" as any]: `${layout.filmH}px` }}>
-        {!isMobile && <div className="resize-handle horizontal" role="separator" aria-label="Resize filmstrip" title="Drag to resize filmstrip"
-          onPointerDown={dragLayout("filmH", 28, 72, true)}><span>—</span></div>}
+        {!isMobile && <div className="resize-handle horizontal" role="separator" tabIndex={0}
+          aria-orientation="horizontal" aria-valuemin={28} aria-valuemax={72}
+          aria-valuenow={layout.filmH} aria-valuetext={`${layout.filmH} pixels`}
+          aria-label="Resize filmstrip" title="Drag or use arrow keys to resize filmstrip"
+          onKeyDown={resizeKeys("filmH", 28, 72, true)}
+          onPointerDown={dragLayout("filmH", 28, 72, true)}><span aria-hidden="true">—</span></div>}
         <div className="filters dock-filters" style={{ margin: 0, gap: 7 }}>
           {(["all", "pick", "reject", "none"] as const).map((f) => (
-            <button key={f} className={`filter-btn ${flagFilter === f ? "on" : ""}`} onClick={() => setFlagFilter(f)}>
+            <button key={f} aria-pressed={flagFilter === f} className={`filter-btn ${flagFilter === f ? "on" : ""}`} onClick={() => setFlagFilter(f)}>
               {f === "all" ? "Every flag" : f === "pick" ? "Picks" : f === "reject" ? "Rejected" : "Unflagged"}</button>
           ))}
-          <span className="filter-pop-wrap">
-          <button className={`filter-btn ${filtersOpen ? "on" : ""}`} aria-expanded={filtersOpen}
-            aria-haspopup="true" onClick={(ev) => {
+          <span className="filter-pop-wrap" ref={filterWrapRef}>
+          <button ref={filterBtnRef} className={`filter-btn ${filtersOpen ? "on" : ""}`}
+            aria-expanded={filtersOpen}
+            aria-haspopup="dialog" onClick={(ev) => {
               const r = ev.currentTarget.getBoundingClientRect();
               setFilterPopPos({ left: Math.max(8, Math.min(r.left, window.innerWidth - 222)),
                 bottom: Math.max(8, window.innerHeight - r.top + 6) });
               setFiltersOpen(!filtersOpen);
             }}>
             <I d={icon.sliders} size={13} /> Filter{activeFilterCount ? ` (${activeFilterCount})` : ""}</button>
-          {filtersOpen && <span className="filter-pop" role="group" aria-label="Photo filters"
+          {filtersOpen && <span className="filter-pop" role="dialog" aria-label="Photo filters"
             style={filterPopPos ? { left: filterPopPos.left, bottom: filterPopPos.bottom } : undefined}>
           <div className="select-wrap"><select value={minRating} onChange={(e) => setMinRating(Number(e.target.value))} aria-label="Minimum rating">
             <option value={0}>Any rating</option><option value={1}>1 star and up</option><option value={3}>3 stars and up</option>
@@ -3426,38 +4622,63 @@ export default function Page() {
               onClick={() => setSelected(selected.size === visible.length ? new Set() : new Set(visible.map((p) => p.id)))}>
               {selected.size === visible.length ? "Clear selection" : "Select all"}</button>
           )}
-          {activePhoto && <button className="filter-btn" title="Delete (Delete key, press twice)"
-              onClick={() => { const ids=selectedIds.length?selectedIds:[activePhoto.id];
-                if (confirmDelete==="dock") deletePhotos(ids);
-                else { setConfirmDelete("dock"); say(`Click Delete again to delete ${ids.length} photo${ids.length===1?"":"s"}.`); } }}>
-              <I d={icon.trash} size={14} /> {confirmDelete==="dock"?"Delete again?":"Delete"}</button>}
+          {activePhoto && (() => { const ids = selectedIds.length ? selectedIds : [activePhoto.id];
+            const armed = deleteArmed("dock", ids);
+            return <button className="filter-btn" title="Delete (Delete key, press twice)"
+              aria-label={armed ? `Confirm delete ${ids.length} photo${ids.length === 1 ? "" : "s"}` : "Delete"}
+              onClick={() => armed ? deletePhotos(ids)
+                : armDelete("dock", ids,
+                  `Click Delete again to delete ${ids.length} photo${ids.length === 1 ? "" : "s"}.`)}>
+              <I d={icon.trash} size={14} /> {armed ? "Delete again?" : "Delete"}</button>; })()}
           <button className="filter-btn" aria-pressed={layout.filmHide} title="Filmstrip (F)"
               onClick={() => setLayout((l)=>({...l,filmHide:!l.filmHide}))}>{layout.filmHide?"Show filmstrip":"Hide filmstrip"}</button>
           <span className="hint-text dock-count" style={{ marginLeft: "auto" }}>
             {visible.length} shown{selectedIds.length ? ` · ${selectedIds.length} selected` : ""}
             {activePhoto ? ` · ${activePhoto.name}` : ""}</span>
         </div>
-        {!layout.filmHide && <div className="filmstrip" aria-label="Filmstrip" style={{ borderTop: "none", padding: "8px 0 0" }}>
+        {!layout.filmHide && (() => {
+          /* Windowed filmstrip: at most ~64 thumbs mount, with spacers
+             keeping the scroll width honest for the whole catalog. */
+          const itemW = winW <= 640 ? 66 : winW <= 900 ? 62
+            : Math.round(Math.min(layout.filmH, 48) * 1.4);
+          const count = Math.min(64, Math.ceil(winW / (itemW + 6)) + 20);
+          const start = Math.min(Math.max(0, filmStart), Math.max(0, visible.length - count));
+          const slice = visible.slice(start, start + count);
+          return (
+        <div ref={filmRef} className="filmstrip" role="group"
+          aria-label={`Filmstrip, ${visible.length} photos`}
+          style={{ borderTop: "none", padding: "8px 0 0" }}
+          onScroll={(e) => {
+            const next = Math.max(0, Math.floor(e.currentTarget.scrollLeft / (itemW + 6)) - 10);
+            if (Math.abs(next - filmStart) > 4) setFilmStart(next);
+          }}>
           {visible.length === 0 && <span className="hint-text" style={{ padding: "14px 2px" }}>
             Filmstrip is empty for this filter.</span>}
-          {visible.map((ph) => (
+          {start > 0 && <span aria-hidden="true" style={{ flex: "none", width: start * (itemW + 6) - 6 }} />}
+          {slice.map((ph) => (
             <button key={ph.id} className={`film-thumb ${activePhoto?.id === ph.id ? "on" : ""}`}
-              style={{ height: isMobile ? undefined : Math.min(layout.filmH, 48), width: isMobile ? undefined : Math.round(Math.min(layout.filmH, 48) * 1.4),
+              aria-current={activePhoto?.id === ph.id ? "true" : undefined}
+              style={{ height: winW <= 640 ? 52 : winW <= 900 ? 46 : Math.min(layout.filmH, 48),
+                width: itemW, flex: "none",
                 boxShadow: selected.has(ph.id) ? "0 0 0 2px var(--accent)" : undefined }}
               onClick={(e) => { setActiveId(ph.id);
                 if (e.metaKey || e.ctrlKey) toggleSelect(ph.id); }}
               onDoubleClick={() => { setActiveId(ph.id); goModule("develop"); }}
-              aria-label={`Photo ${ph.name}`} title={`${ph.name} — double-click to edit`}>
+              aria-label={`Photo ${ph.name}${selected.has(ph.id) ? ", selected" : ""}`}
+              title={`${ph.name} — double-click to edit`}>
               <EditedPreview photo={ph} fit="contain" maxDim={360}
                 srcOverride={!online && px(ph).smartPreview ? px(ph).smartPreview : undefined} />
               {ph.flag === "pick" && <span className="film-flag pick" />}
               {ph.flag === "reject" && <span className="film-flag reject" />}
               {edited(ph.edits) && <span className="film-flag" style={{ left: "auto", right: 4, background: "var(--accent)" }} />}
               {labelOf(ph) && <span className="film-flag" style={{ left: "auto", right: 16, background: LABELS.find(([n]) => n === labelOf(ph))?.[1] }} />}
-              <span className="film-name">{ph.name}{ph.rating ? <> · <span className="film-stars" aria-label={`${ph.rating} of 5 stars`}>{Array.from({ length: ph.rating }, (_, i) => <I key={i} d={icon.star} size={9} fill />)}</span></> : ""}</span>
+              <span className="film-name">{ph.name}{ph.rating ? <> · <span className="film-stars" role="img" aria-label={`${ph.rating} of 5 stars`}>{Array.from({ length: ph.rating }, (_, i) => <I key={i} d={icon.star} size={9} fill />)}</span></> : ""}</span>
             </button>
           ))}
-        </div>}
+          {start + slice.length < visible.length &&
+            <span aria-hidden="true" style={{ flex: "none",
+              width: (visible.length - start - slice.length) * (itemW + 6) - 6 }} />}
+        </div> ); })()}
       </div>)}
 
       {selectedIds.length > 0 && module === "library" && (
@@ -3478,8 +4699,12 @@ export default function Page() {
           <button onClick={() => patchMany(selectedIds, { flag: "reject" })}>Reject</button>
           <button className="bulk-secondary" onClick={() => makeSmartPreviews(lib.photos.filter((p) => selectedIds.includes(p.id)))}>
             <I d={icon.sparkle} size={14} /> Smart previews</button>
-          <button onClick={() => confirmDelete === "bulk" ? deletePhotos(selectedIds) : setConfirmDelete("bulk")}>
-            <I d={icon.trash} size={14} /> {confirmDelete === "bulk" ? "Tap again to delete" : "Delete"}</button>
+          <button aria-label={deleteArmed("bulk", selectedIds)
+              ? `Confirm delete ${selectedIds.length} selected photos` : "Delete selected photos"}
+            onClick={() => deleteArmed("bulk", selectedIds) ? deletePhotos(selectedIds)
+              : armDelete("bulk", selectedIds,
+                `Tap Delete again to delete ${selectedIds.length} selected photo${selectedIds.length === 1 ? "" : "s"}.`)}>
+            <I d={icon.trash} size={14} /> {deleteArmed("bulk", selectedIds) ? "Tap again to delete" : "Delete"}</button>
           <button onClick={() => { setSelected(new Set()); setConfirmDelete(null); }} aria-label="Clear selection"><I d={icon.x} size={14} /></button>
         </div>
       )}
@@ -3493,10 +4718,11 @@ export default function Page() {
         const checked = importPreview.filter((x) => x.checked).length;
         const close = () => { importPreview.forEach((x) => x.url && URL.revokeObjectURL(x.url)); setImportPreview(null); };
         return (
-        <div className="import-scrim" role="dialog" aria-label="Import photos">
-          <div className="import-dialog">
+        <div className="import-scrim">
+          <div ref={importRef2} className="import-dialog" role="dialog" aria-modal="true"
+            aria-labelledby="import-title" tabIndex={-1}>
             <div className="import-head">
-              <h3>Import {plural(importPreview.length, "photo")}</h3>
+              <h2 id="import-title">Import {plural(importPreview.length, "photo")}</h2>
               <span>{checked} selected</span>
               <button className="filter-btn" onClick={() => setImportPreview(importPreview.map((x) => ({ ...x, checked: true })))}>Check All</button>
               <button className="filter-btn" onClick={() => setImportPreview(importPreview.map((x) => ({ ...x, checked: false })))}>Uncheck All</button>
@@ -3513,6 +4739,7 @@ export default function Page() {
                       ? <img src={x.url} alt="" loading="lazy" decoding="async" />
                       : <span className="import-raw">{x.file.name.split(".").pop()?.toUpperCase()}</span>}</span>
                     <span className="import-name"><input type="checkbox" checked={x.checked}
+                      aria-label={`Import ${x.file.name}${x.dup ? ", duplicate" : ""}`}
                       onChange={() => setImportPreview(importPreview.map((y, j) => j === idx ? { ...y, checked: !y.checked } : y))} />
                       {x.file.name}{x.dup ? " · duplicate" : ""}</span>
                   </label> ); })}
@@ -3530,36 +4757,95 @@ export default function Page() {
         <div className="import-progress" role="status">
           <span>Importing {importProgress.done} / {importProgress.total}</span>
           <span className="import-bar"><span style={{ width: (importProgress.total ? importProgress.done / importProgress.total * 100 : 0) + "%" }} /></span>
-          <button className="filter-btn" onClick={() => { importCancel.current = true; }}>Cancel</button>
+          <button className="filter-btn" onClick={() => { importCancel.current = true; importGenRef.current++; }}>Cancel</button>
         </div>
       )}
       {showShortcuts && (
         <div className="shortcuts-scrim" onClick={() => setShowShortcuts(false)}>
-          <div className="shortcuts-card" role="dialog" aria-label="Keyboard shortcuts" onClick={(e) => e.stopPropagation()}>
-            <h3>Keyboard shortcuts</h3>
+          <div ref={shortcutsRef} className="shortcuts-card" role="dialog" aria-modal="true"
+            aria-labelledby="shortcuts-title" tabIndex={-1} onClick={(e) => e.stopPropagation()}>
+            <h2 id="shortcuts-title">Keyboard shortcuts</h2>
             <dl>
-              <div><dt>← →</dt><dd>Previous / next photo</dd></div>
-              <div><dt>1–5</dt><dd>Star rating</dd></div><div><dt>G / E / C / N</dt><dd>Grid / Single / Compare / Survey</dd></div>
-              <div><dt>P / X</dt><dd>Pick / reject</dd></div>
+              <div><dt>← →</dt><dd>Previous / next photo (Cull and Edit)</dd></div>
+              <div><dt>0–5</dt><dd>Star rating, 0 clears (Cull and Edit)</dd></div>
+              <div><dt>G / E / C / N</dt><dd>Grid / Single / Compare / Survey (Cull)</dd></div>
+              <div><dt>P / X</dt><dd>Pick / reject (Cull and Edit)</dd></div>
+              <div><dt>D / G</dt><dd>Open in Edit / back to Cull</dd></div>
+              <div><dt>I</dt><dd>Import photos</dd></div>
+              <div><dt>F</dt><dd>Show / hide filmstrip (Cull and Edit)</dd></div>
+              <div><dt>Delete</dt><dd>Delete photo or selection, press twice to confirm</dd></div>
               <div><dt>\ (hold)</dt><dd>Show original in Edit</dd></div>
-              <div><dt>Y</dt><dd>Cycle before/after: toggle, split, side by side</dd></div>
-              <div><dt>Shift + Y</dt><dd>Pin / unpin reference photo</dd></div>
-              <div><dt>Sync button</dt><dd>Choose setting groups to copy to selected photos</dd></div>
-              <div><dt>Tab</dt><dd>Hide / show side panels</dd></div>
+              <div><dt>Y</dt><dd>Cycle before/after: toggle, split, side by side (Edit)</dd></div>
+              <div><dt>Shift + Y</dt><dd>Pin / unpin reference photo (Edit)</dd></div>
+              <div><dt>F6</dt><dd>Hide / show side panels</dd></div>
               <div><dt>T</dt><dd>Hide / show top and bottom bars</dd></div>
-              <div><dt>Shift + slider</dt><dd>Fine control</dd></div>
-              <div><dt>Double-click slider label</dt><dd>Reset slider</dd></div>
-              <div><dt>Drag slider number</dt><dd>Scrub value</dd></div>
-              <div><dt>Double-click photo</dt><dd>Zoom Fit / 100%</dd></div>
-              <div><dt>Esc</dt><dd>Close dialog, or back to Cull from Edit</dd></div>
+              <div><dt>Slider arrows</dt><dd>Adjust; Shift for a bigger step, Home / End for the ends</dd></div>
+              <div><dt>Shift + drag slider</dt><dd>Fine control</dd></div>
+              <div><dt>Slider reset button</dt><dd>Reset that slider (double-click its label works too)</dd></div>
+              <div><dt>Slider number</dt><dd>Drag to scrub, click or press Enter to type a value</dd></div>
+              <div><dt>Photo arrows</dt><dd>With the photo focused: move focal point, crop, or compare split; + / − zoom</dd></div>
+              <div><dt>Double-click photo</dt><dd>Zoom Fit / 100% (double-tap and pinch on touch)</dd></div>
+              <div><dt>Esc</dt><dd>Close the open dialog, menu, sheet, or tool</dd></div>
               <div><dt>?</dt><dd>This overlay</dd></div>
             </dl>
-            <button className="btn block" onClick={() => setShowShortcuts(false)}>Done</button>
+            <button className="btn block" data-autofocus onClick={() => setShowShortcuts(false)}>Done</button>
+          </div>
+        </div>
+      )}
+      {accountOpen && user && !user.legacy && (
+        <div className="shortcuts-scrim" onClick={() => setAccountOpen(false)}>
+          <div ref={accountRef} className="shortcuts-card" role="dialog" aria-modal="true"
+            aria-labelledby="account-title" tabIndex={-1} onClick={(e) => e.stopPropagation()}>
+            <h2 id="account-title">Account</h2>
+            <p className="hint-text" style={{ marginTop: 0 }}>
+              {user.email}{user.isOwner ? " \u00b7 owner" : ""}</p>
+            {accountMsg && <div className="setup-note" role="status">{accountMsg}</div>}
+            <form onSubmit={changeAccountPassword}>
+              <div className="field"><label htmlFor="pw-current">Current password</label>
+                <input id="pw-current" type="password" autoComplete="current-password" required
+                  value={pwCurrent} onChange={(e) => setPwCurrent(e.target.value)} /></div>
+              <div className="field"><label htmlFor="pw-new">New password (8+ characters)</label>
+                <input id="pw-new" type="password" autoComplete="new-password" required
+                  value={pwNew} onChange={(e) => setPwNew(e.target.value)} /></div>
+              <div className="field"><label htmlFor="pw-confirm">Confirm new password</label>
+                <input id="pw-confirm" type="password" autoComplete="new-password" required
+                  value={pwConfirm} onChange={(e) => setPwConfirm(e.target.value)} /></div>
+              <button className="btn block" type="submit" disabled={accountBusy}>
+                Change password</button>
+              <p className="hint-text">Changing your password signs out your other sessions.</p>
+            </form>
+            <h3>Sessions</h3>
+            {sessions === null
+              ? <p className="hint-text" role="status">Loading sessions…</p>
+              : sessions.length === 0
+                ? <p className="hint-text">No active sessions found.</p>
+                : <ul style={{ margin: "0 0 14px", paddingLeft: 18 }}>
+                    {sessions.map((sess) => (
+                      <li key={sess.id} style={{ marginBottom: 6, fontSize: 13.5 }}>
+                        {sess.current ? "This device" : "Another session"}
+                        {" \u00b7 signed in "}
+                        {sess.createdAt ? new Date(sess.createdAt).toLocaleDateString() : "unknown date"}
+                        {sess.userAgent ? ` \u00b7 ${sess.userAgent.slice(0, 60)}` : ""}
+                      </li>
+                    ))}
+                  </ul>}
+            <div className="row wrap" style={{ gap: 8 }}>
+              <button type="button" className="btn ghost" disabled={accountBusy}
+                onClick={() => revokeAccountSessions("revoke-others")}>
+                Sign out other sessions</button>
+              <button type="button" className="btn danger" disabled={accountBusy}
+                onClick={() => revokeAccountSessions("revoke-all")}>
+                Sign out everywhere</button>
+              <button type="button" className="btn ghost" data-autofocus
+                onClick={() => setAccountOpen(false)}>Done</button>
+            </div>
           </div>
         </div>
       )}
       {exportQueuePanel}
-      {toast && <div className="toast" role="status">{toast}</div>}
+      <div aria-live="polite" aria-atomic="true">
+        {toast.msg && <div key={toast.id} className="toast">{toast.msg}</div>}
+      </div>
       {tourOpen && <Walkthrough onClose={closeTour} />}
     </div>
   );
@@ -3570,10 +4856,11 @@ type EditorTool = "none" | "focal" | "compare" | "crop" | "brush" | "heal" | "re
 function Editor({ photo, collections, activeCollection, presets, mode, publishPanel, filmstrip,
   onSelectPhoto, settingsClipboard, onCopySettings, syncCount, onSyncSettings,
   onClose, onPatch, onToggleCollection, onCopy, onDuplicate, onExport, onDelete,
-  onSavePreset, onDeletePreset, onImportPresets, onSetCollectionCover, say, leftExtra, rightExtra, layout, setLayout, dragLayout, isMobile, winW, leftOpen, rightOpen, setLeftOpen, setRightOpen }: {
+  onSavePreset, onDeletePreset, onImportPresets, onSetCollectionCover, say, leftExtra, rightExtra, layout, setLayout, dragLayout, resizeKeys, isMobile, winW, leftOpen, rightOpen, setLeftOpen, setRightOpen }: {
   layout: { leftW: number; rightW: number; filmH: number; leftHide: boolean; rightHide: boolean; barsHide: boolean; filmHide: boolean };
   setLayout: React.Dispatch<React.SetStateAction<{ leftW: number; rightW: number; filmH: number; leftHide: boolean; rightHide: boolean; barsHide: boolean; filmHide: boolean }>>;
   dragLayout: (key: "leftW" | "rightW" | "filmH", min: number, max: number, invert?: boolean) => (ev: React.PointerEvent) => void;
+  resizeKeys: (key: "leftW" | "rightW" | "filmH", min: number, max: number, invert?: boolean) => (ev: React.KeyboardEvent) => void;
   isMobile: boolean; winW: number;
   leftOpen: boolean; rightOpen: boolean;
   setLeftOpen: (v: boolean) => void; setRightOpen: (v: boolean) => void;
@@ -3615,6 +4902,18 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   };
   const [navBox, setNavBox] = useState({ x: 0, y: 0, w: 100, h: 100 });
   const canvasRef = useRef<HTMLDivElement>(null);
+  const compareWrapRef = useRef<HTMLSpanElement>(null);
+  const compareBtnRef = useRef<HTMLButtonElement>(null);
+  const syncRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(syncRef, syncOpen);
+  useEffect(() => {
+    if (!compareOpen) return;
+    const close = (ev: PointerEvent) => {
+      if (!compareWrapRef.current?.contains(ev.target as Node)) setCompareOpen(false);
+    };
+    document.addEventListener("pointerdown", close);
+    return () => document.removeEventListener("pointerdown", close);
+  }, [compareOpen]);
   const panRef = useRef<{ x: number; y: number; sl: number; st: number; vx: number; vy: number; t: number } | null>(null);
   const startPan = (ev: React.PointerEvent) => {
     const el = canvasRef.current; if (!el) return false;
@@ -3647,20 +4946,23 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   useEffect(() => {
     const down = (ev: KeyboardEvent) => {
       const t = ev.target as HTMLElement;
+      if (ev.key === "Escape" && document.getElementById("account-title")) return;
       if (ev.key === "Escape" && syncOpen) {
         ev.preventDefault(); ev.stopPropagation(); setSyncOpen(false); return;
       }
       if (ev.key === "Escape" && compareOpen) {
-        ev.preventDefault(); ev.stopPropagation(); setCompareOpen(false); return;
+        ev.preventDefault(); ev.stopPropagation(); setCompareOpen(false);
+        compareBtnRef.current?.focus(); return;
       }
       if (ev.key === "Escape" && tool !== "none") {
         ev.preventDefault(); ev.stopPropagation();
         if (tool === "crop" && cropStartEdits.current) onPatch({ edits: cropStartEdits.current });
         cropStartEdits.current = null; setTool("none"); return;
       }
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
+      if (isEditableTarget(ev.target) || modalOpen() || compareOpen) return;
       if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       if (ev.key === "\\") setShowOriginal(true);
+      else if (ev.repeat) return;
       else if (ev.key === "Y") {
         if (pinned) { setPinned(null); say("Reference unpinned."); }
         else { setPinned(JSON.parse(JSON.stringify(photo))); say(`Pinned ${photo.name} as the reference. Navigate to compare other photos beside it.`); }
@@ -3670,12 +4972,31 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
       }
     };
     const up = (ev: KeyboardEvent) => { if (ev.key === "\\") setShowOriginal(false); };
+    const blur = () => setShowOriginal(false);
     window.addEventListener("keydown", down, true); window.addEventListener("keyup", up);
-    return () => { window.removeEventListener("keydown", down, true); window.removeEventListener("keyup", up); };
+    window.addEventListener("blur", blur);
+    return () => { window.removeEventListener("keydown", down, true);
+      window.removeEventListener("keyup", up); window.removeEventListener("blur", blur); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [baMode, pinned, photo, syncOpen, compareOpen, tool]);
-  const [confirming, setConfirming] = useState(false);
-  const [advancedUrl, setAdvancedUrl] = useState("");
+  /* Delete confirmation is bound to this photo and expires; moving to
+     another photo disarms it. */
+  const [confirming, setConfirming] =
+    useState<{ id: string; expires: number } | null>(null);
+  useEffect(() => { setConfirming(null); }, [photo.id]);
+  useEffect(() => {
+    if (!confirming) return;
+    const t = setTimeout(() => setConfirming(null),
+      Math.max(0, confirming.expires - Date.now()));
+    return () => clearTimeout(t);
+  }, [confirming]);
+  const deleteArmedHere = Boolean(confirming && confirming.id === photo.id
+    && confirming.expires > Date.now());
+  const editorLeftRef = useRef<HTMLElement>(null);
+  const editorRightRef = useRef<HTMLElement>(null);
+  useFocusTrap(editorLeftRef, winW < 1200 && leftOpen);
+  useFocusTrap(editorRightRef, winW < 1000 && rightOpen && !isMobile);
+  const [advanced, setAdvanced] = useState({ key: "", url: "" });
   const [activeMaskId, setActiveMaskId] = useState<string | null>(null);
   const [brushSize, setBrushSize] = useState(8);
   const [healMode, setHealMode] = useState<"heal" | "clone" | "content">("heal");
@@ -3691,9 +5012,9 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
     try { return localStorage.getItem("darkroom-solo-sections") === "1"; } catch { return false; }
   });
   const [showClipping, setShowClipping] = useState(false);
-  const [clipUrl, setClipUrl] = useState("");
+  const [clip, setClip] = useState({ key: "", url: "" });
   const [showMaskOverlay, setShowMaskOverlay] = useState(false);
-  const [maskOverlay, setMaskOverlay] = useState("");
+  const [maskOv, setMaskOv] = useState({ key: "", url: "" });
   const [activeComponentId, setActiveComponentId] = useState<string | null>(null);
   const [segBusy, setSegBusy] = useState("");
   const [segChoices, setSegChoices] = useState<{ kind: MaskType; labels: SegLabelMask[] } | null>(null);
@@ -3702,6 +5023,18 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   const previewRef = useRef<HTMLDivElement>(null);
   const [gridMode, setGridMode] = useState<"thirds" | "golden" | "diagonal" | "none">("thirds");
   const cropDrag = useRef<{ corner: string; startX: number; startY: number; rect: { x: number; y: number; w: number; h: number } } | null>(null);
+  /* Touch zoom/pan on the preview (mobile): pinch scales 1-4, one
+     finger pans while zoomed, double-tap toggles 1x/2x. */
+  const [touchZoom, setTouchZoom] = useState({ scale: 1, x: 0, y: 0 });
+  const pointersRef = useRef(new Map<number, { x: number; y: number }>());
+  const pinchRef = useRef<{ dist: number; scale: number; cx: number; cy: number;
+    x: number; y: number } | null>(null);
+  const touchPanRef = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
+  const [kbCursor, setKbCursor] = useState({ x: 50, y: 50 });
+  useEffect(() => {
+    setTouchZoom({ scale: 1, x: 0, y: 0 }); setKbCursor({ x: 50, y: 50 });
+    pointersRef.current.clear(); pinchRef.current = null; touchPanRef.current = null;
+  }, [photo.id]);
   const e = normalizeEdits(photo.edits);
   const setEdit = (patch: Partial<Edits>) => onPatch({ edits: { ...e, ...patch } });
   /* Preset/profile Amount: blend numeric settings between the edits from
@@ -3739,7 +5072,9 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
       const c = document.createElement("canvas"); c.width = w; c.height = h;
       const ctx = c.getContext("2d", { willReadFrequently: true })!;
       ctx.drawImage(img, 0, 0, w, h);
-      const stats = analyzePixels(ctx.getImageData(0, 0, w, h).data);
+      const stats = analyzePixels(ctx.getImageData(0, 0, w, h).data,
+        { width: w, height: h,
+          crop: cropFractionsFor(e, img.naturalWidth / Math.max(1, img.naturalHeight)) });
       applyLook("auto-grade", "Auto grade", autoGradeEdits(e, stats));
     } catch { say("Auto grade could not read this photo."); }
     finally { setAutoBusy(false); }
@@ -3780,6 +5115,11 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   const activeComponent: MaskComponent | null =
     activeMask?.components?.find((c) => c.id === activeComponentId) || null;
   const editsKey = JSON.stringify(e);
+  const srcTag = `${photo.src.length}:${photo.src.slice(0, 48)}:${photo.src.slice(-48)}`;
+  const advancedKey = `${photo.id}|${srcTag}|${tool}|${editsKey}`;
+  const advancedUrl = advanced.key === advancedKey ? advanced.url : "";
+  const clipKey = `${photo.id}|${srcTag}|${editsKey}`;
+  const clipUrl = clip.key === clipKey ? clip.url : "";
 
   /* One shared renderer: Edit's main preview is renderEdited -- the same
      function Cull, filmstrip, Print, Book, Slideshow and export use --
@@ -3791,7 +5131,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
     const editedNow = e.exposure !== 0 || e.contrast !== 0 || e.saturation !== 0
       || e.zoom !== 1 || e.aspect !== "original" || Boolean(e.cropRect)
       || hasAdvancedEdits(e);
-    if (!editedNow) { setAdvancedUrl(""); return; }
+    if (!editedNow) { setAdvanced({ key: advancedKey, url: "" }); return; }
     let alive = true;
     const t = setTimeout(() => {
       /* Crop shows the whole frame with every non-crop edit applied, so
@@ -3800,8 +5140,8 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         ? { ...e, aspect: "original" as const, zoom: 1, cropRect: null, straighten: 0 }
         : e;
       renderEdited({ ...photo, edits: renderEdits }, 1100)
-        .then(({ dataUrl }) => { if (alive) setAdvancedUrl(dataUrl); })
-        .catch(() => { if (alive) setAdvancedUrl(""); });
+        .then(({ dataUrl }) => { if (alive) setAdvanced({ key: advancedKey, url: dataUrl }); })
+        .catch(() => { if (alive) setAdvanced({ key: advancedKey, url: "" }); });
     }, 160);
     return () => { alive = false; clearTimeout(t); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3810,7 +5150,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   /* Clipping warnings painted on the photo: red = clipped highlights,
      blue = clipped shadows (any channel at the rail). */
   useEffect(() => {
-    if (!showClipping) { setClipUrl(""); return; }
+    if (!showClipping) { setClip({ key: clipKey, url: "" }); return; }
     let alive = true;
     const t = setTimeout(async () => {
       try {
@@ -3827,8 +5167,8 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           else d.data[i + 3] = 0;
         }
         x.putImageData(d, 0, 0);
-        if (alive) setClipUrl(c.toDataURL("image/png"));
-      } catch { if (alive) setClipUrl(""); }
+        if (alive) setClip({ key: clipKey, url: c.toDataURL("image/png") });
+      } catch { if (alive) setClip({ key: clipKey, url: "" }); }
     }, 200);
     return () => { alive = false; clearTimeout(t); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3836,13 +5176,15 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
 
   /* Mask overlay preview for the active mask. */
   const activeMaskKey = activeMask ? JSON.stringify(activeMask) : "";
+  const maskOvKey = `${photo.id}|${srcTag}|${activeMaskKey}|${previewAspect}|${editsKey}`;
+  const maskOverlay = maskOv.key === maskOvKey ? maskOv.url : "";
   useEffect(() => {
-    if (!showMaskOverlay || !activeMask) { setMaskOverlay(""); return; }
+    if (!showMaskOverlay || !activeMask) { setMaskOv({ key: maskOvKey, url: "" }); return; }
     let alive = true;
     const t = setTimeout(() => {
       maskOverlayUrl(activeMask, photo, previewAspect, cropFractionsFor(e, ratio))
-        .then((u) => { if (alive) setMaskOverlay(u); })
-        .catch(() => { if (alive) setMaskOverlay(""); });
+        .then((u) => { if (alive) setMaskOv({ key: maskOvKey, url: u }); })
+        .catch(() => { if (alive) setMaskOv({ key: maskOvKey, url: "" }); });
     }, 160);
     return () => { alive = false; clearTimeout(t); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3960,43 +5302,78 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
       y: Math.min(100, Math.max(0, ((ev.clientY - r.top) / r.height) * 100)),
     };
   };
-  const onPreviewPointer = (ev: React.PointerEvent<HTMLDivElement>, down: boolean) => {
-    const pos = pointerPos(ev);
+  /* Stored brush/heal/redeye coordinates are % of the FULL uncropped,
+     unflipped frame (lib/image-core.ts); the preview shows the cropped,
+     flipped/rotated frame. Convert pointer display % -> full-frame %
+     before storing, and stored -> display for the rings, so local
+     edits stay glued to the image when crop/flip/rotate change.
+     Straighten/perspective are not inverted (displayToFullFrame
+     documents that painting then is approximate). With no crop/flip/
+     rotate this is the identity, so existing behaviour is unchanged. */
+  const displayGeom = { crop: cropFractionsFor(e, ratio),
+    flipH: e.flipH, flipV: e.flipV, rotate: e.rotate };
+  const round1 = (v: number) => Math.round(Math.min(100, Math.max(0, v)) * 10) / 10;
+  const toFullFrame = (pos: { x: number; y: number }) => {
+    const f = displayToFullFrame(pos, displayGeom);
+    return { x: round1(f.x), y: round1(f.y) };
+  };
+  const markerPos = (stored: { x: number; y: number }) =>
+    fullFrameToDisplay(stored, displayGeom);
+  /* Radius scale: stored r is % of full-frame width, the brush/spot
+     size sliders are % of displayed width. */
+  const radiusScale = (e.rotate === 90 || e.rotate === 270)
+    ? displayGeom.crop.h / Math.max(0.05, ratio) : displayGeom.crop.w;
+  const storedRadius = (displayR: number) =>
+    Math.max(0.5, Math.round(displayR * radiusScale * 10) / 10);
+  const markerWidth = (storedR: number) => (storedR * 2) / Math.max(0.01, radiusScale);
+  const onPreviewPointer = (ev: React.PointerEvent<HTMLDivElement>, down: boolean) =>
+    placeAt(pointerPos(ev), down);
+  const placeAt = (pos: { x: number; y: number }, down: boolean) => {
     if (tool === "crop") return;
+    /* WB marker stays in display space: it samples the rendered
+       (cropped/flipped) preview at the clicked point and stores only
+       Temperature/Tint, no coordinates. */
     if (tool === "wb") { if (down) void sampleWhiteBalance(pos); return; }
     if (tool === "redeye") {
-      if (down) setEdit({ redeye: [...e.redeye, { id: uid(), x: Math.round(pos.x * 10) / 10, y: Math.round(pos.y * 10) / 10, r: 2.5 }] });
+      if (down) { const f = toFullFrame(pos);
+        setEdit({ redeye: [...e.redeye, { id: uid(), x: f.x, y: f.y, r: storedRadius(2.5) }] }); }
       return;
     }
     if (tool === "compare") { setComparePos(Math.round(pos.x)); return; }
     if (tool === "focal") { setEdit({ focalX: Math.round(pos.x), focalY: Math.round(pos.y) }); return; }
     if (tool === "brush") {
-      const pt = { x: Math.round(pos.x * 10) / 10, y: Math.round(pos.y * 10) / 10, r: brushSize };
+      const f = toFullFrame(pos);
+      const pt = { x: f.x, y: f.y, r: storedRadius(brushSize) };
+      const tooClose = (last?: { x: number; y: number }) => {
+        if (!last) return false;
+        const d = markerPos(last);
+        return Math.hypot(d.x - pos.x, d.y - pos.y) < brushSize / 3;
+      };
       if (activeComponent?.type === "brush") {
-        const last = activeComponent.points[activeComponent.points.length - 1];
-        if (last && Math.hypot(last.x - pos.x, last.y - pos.y) < brushSize / 3) return;
+        if (tooClose(activeComponent.points[activeComponent.points.length - 1])) return;
         patchComponent(activeComponent.id, { points: [...activeComponent.points, pt] });
         return;
       }
       const mask = activeMask?.type === "brush" ? activeMask : e.masks.find((m) => m.type === "brush");
       if (!mask) { if (down) say("Add a brush mask first, then paint on the photo."); return; }
-      const last = mask.points[mask.points.length - 1];
-      if (last && Math.hypot(last.x - pos.x, last.y - pos.y) < brushSize / 3) return;
+      if (tooClose(mask.points[mask.points.length - 1])) return;
       patchMask(mask.id, { points: [...mask.points, pt] });
       return;
     }
     if (tool === "heal") {
+      const f = toFullFrame(pos);
       if (down) {
+        const src = toFullFrame({
+          x: Math.min(96, Math.max(4, pos.x + (pos.x > 70 ? -16 : 16))), y: pos.y });
         const spot = {
           id: uid(), mode: healMode,
-          x: Math.round(pos.x * 10) / 10, y: Math.round(pos.y * 10) / 10,
-          sx: Math.round(Math.min(96, Math.max(4, pos.x + (pos.x > 70 ? -16 : 16))) * 10) / 10,
-          sy: Math.round(pos.y * 10) / 10, r: healSize, feather: 60,
+          x: f.x, y: f.y, sx: src.x, sy: src.y,
+          r: storedRadius(healSize), feather: 60,
         };
         setEdit({ heals: [...e.heals, spot] }); setActiveHealId(spot.id);
       } else if (activeHeal) {
         setEdit({ heals: e.heals.map((h) => h.id === activeHeal.id
-          ? { ...h, x: Math.round(pos.x * 10) / 10, y: Math.round(pos.y * 10) / 10 } : h) });
+          ? { ...h, x: f.x, y: f.y } : h) });
       }
     }
   };
@@ -4081,7 +5458,9 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         gridTemplateColumns: isMobile ? undefined
           : `${leftEffE}px ${leftInlineE && winW >= 1400 ? 6 : 0}px minmax(min(480px,100%),1fr) ${rightInlineE ? 6 : 0}px ${rightEffE}px`,
         gridTemplateRows: isMobile ? `minmax(0,1fr) minmax(0,${sheetH}dvh)` : undefined }}>
-      {(leftInlineE || leftOverlayE) && (<aside className="develop-left panel-left"
+      {(leftInlineE || leftOverlayE) && (<aside ref={editorLeftRef}
+        className="develop-left panel-left" aria-label="Presets and collections"
+        {...(leftOverlayE ? { role: "dialog", "aria-modal": true, tabIndex: -1 } : {})}
         style={leftOverlayE ? { position: "fixed", left: 0, top: 44, bottom: 0, zIndex: 56,
           width: "min(320px,88vw)", boxShadow: "0 18px 50px rgba(0,0,0,.5)" } : undefined}>
         {leftOverlayE && <button className="icon-btn sheet-close" onClick={() => setLeftOpen(false)}>
@@ -4092,12 +5471,14 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           <span className="navigator-name">{photo.name}</span>
         </div>
         <div className="side-label preset-head"><span>Presets</span></div>
-        <div className="preset-tabs" role="tablist" aria-label="Preset lists">
+        <div className="preset-tabs" role="tablist" aria-label="Preset lists" onKeyDown={tabListKeys}>
           {([["looks", "Looks"], ["yours", "Yours"]] as const).map(([t, label]) => (
-            <button key={t} role="tab" aria-selected={presetTab === t}
+            <button key={t} id={`preset-tab-${t}`} role="tab" aria-selected={presetTab === t}
+              aria-controls="preset-panel" tabIndex={presetTab === t ? 0 : -1}
               className={presetTab === t ? "on" : ""} onClick={() => setPresetTab(t)}>{label}</button>
           ))}
         </div>
+        <div id="preset-panel" role="tabpanel" aria-labelledby={`preset-tab-${presetTab}`}>
         {presetTab === "looks" ? (<>
           <details className="preset-group" open>
             <summary>Style</summary>
@@ -4133,20 +5514,23 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           ? <p className="side-note">No presets yet. Save one from the Presets section in Adjust.</p>
           : presets.map((preset) => (
             <div key={preset.id}>
-              <button className={`preset-item ${activePreset?.id === preset.id ? "on" : ""}`}
-                aria-pressed={activePreset?.id === preset.id}
-                onClick={() => applyLook(preset.id, preset.name, applyPreset(e, preset))}>
-                <span className="grow">{preset.name}</span>
-                <span className="mini-btn" role="button" aria-label={`Delete preset ${preset.name}`} title="Delete preset"
-                  onClick={(ev) => { ev.stopPropagation(); onDeletePreset(preset.id); say(`Preset \u201c${preset.name}\u201d deleted.`); }}>
-                  <I d={icon.trash} size={13} /></span>
-              </button>
+              <div className="preset-row-flex">
+                <button className={`preset-item ${activePreset?.id === preset.id ? "on" : ""}`}
+                  aria-pressed={activePreset?.id === preset.id}
+                  onClick={() => applyLook(preset.id, preset.name, applyPreset(e, preset))}>
+                  <span className="grow">{preset.name}</span>
+                </button>
+                <button className="mini-btn" aria-label={`Delete preset ${preset.name}`} title="Delete preset"
+                  onClick={() => { onDeletePreset(preset.id); say(`Preset \u201c${preset.name}\u201d deleted.`); }}>
+                  <I d={icon.trash} size={13} /></button>
+              </div>
               {activePreset?.id === preset.id && (
                 <div className="preset-amount">{slider("Amount", activePreset.amount, 0, 100, 1,
                   (v) => String(v), setPresetAmount, 100)}</div>)}
             </div>
           ))}
 
+        </div>
         {leftExtra}
         <div className="side-label">Collections</div>
 {collections.length === 0
@@ -4175,17 +5559,24 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
 <div className="action-grid">
           <button className="btn ghost" onClick={onCopy}><I d={icon.copy} size={15} /> Copy photo</button>
           <button className="btn ghost" onClick={onDuplicate}><I d={icon.plus} size={15} /> Duplicate{activeCollection ? " here" : ""}</button>
-          <button className="btn danger" onClick={() => confirming ? onDelete() : setConfirming(true)}>
-            <I d={icon.trash} size={15} /> {confirming ? "Tap again to delete" : "Delete photo"}</button>
+          <button className="btn danger"
+            aria-label={deleteArmedHere ? `Confirm delete ${photo.name}` : `Delete ${photo.name}`}
+            onClick={() => deleteArmedHere ? onDelete()
+              : setConfirming({ id: photo.id, expires: Date.now() + 6000 })}>
+            <I d={icon.trash} size={15} /> {deleteArmedHere ? "Tap again to delete" : "Delete photo"}</button>
         </div>
       </aside>)}
-      {leftInlineE && winW >= 1400 && <div className="resize-handle vertical handle-left" role="separator" aria-label="Resize left panel" title="Drag to resize · double-click to hide/show"
+      {leftInlineE && winW >= 1400 && <div className="resize-handle vertical handle-left" role="separator" tabIndex={0}
+        aria-orientation="vertical" aria-valuemin={180} aria-valuemax={400}
+        aria-valuenow={layout.leftW} aria-valuetext={`${layout.leftW} pixels`}
+        aria-label="Resize left panel" title="Drag or use arrow keys to resize · double-click to hide/show"
+        onKeyDown={resizeKeys("leftW", 180, 400)}
         onPointerDown={dragLayout("leftW", 180, 400)}
         onDoubleClick={() => setLayout((l) => ({ ...l, leftHide: !l.leftHide }))}><span>{layout.leftHide ? "›" : "‹"}</span></div>}
 
       <main className="develop-center">
         <div className="editor-head">
-          <h3>{photo.name}</h3>
+          <h2>{photo.name}</h2>
           <span className="exif-line">{[ (photo as any).exif?.iso ? `ISO ${(photo as any).exif.iso}` : "", (photo as any).exif?.fNumber ? `f/${(photo as any).exif.fNumber}` : "", (photo as any).exif?.focalLength ? `${(photo as any).exif.focalLength}mm` : "", (photo as any).width ? `${(photo as any).width}×${(photo as any).height}` : ""].filter(Boolean).join("  ")}</span>
           {winW < 1200 && <button className="icon-btn" aria-label="Panels"
             onClick={() => { setLeftOpen(!leftOpen); setRightOpen(false); }}>
@@ -4223,13 +5614,56 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             </figure>
           </div>
         )}
-        <div ref={previewRef} className={`preview tool-${tool}`}
+        <div ref={previewRef} className={`preview tool-${tool}`} tabIndex={0} role="group"
+          aria-label={`Photo ${photo.name}. Arrow keys adjust the current tool, plus and minus zoom, Enter places the tool at the marker.`}
           style={{ display: pinned || baMode === "side" ? "none" : undefined,
             aspectRatio: String(tool === "crop" ? ratio : previewAspect),
             ["--ar" as any]: String(tool === "crop" ? ratio : previewAspect),
             width: isMobile || zoomMode === "fit" ? undefined : zoomMode === "50" ? "72%" : "150%",
-            maxWidth: isMobile || zoomMode === "fit" ? undefined : "none", maxHeight: isMobile || zoomMode === "fit" ? undefined : "none", flex: "none" }}
+            maxWidth: isMobile || zoomMode === "fit" ? undefined : "none", maxHeight: isMobile || zoomMode === "fit" ? undefined : "none", flex: "none",
+            transform: isMobile && touchZoom.scale > 1
+              ? `translate(${touchZoom.x}px, ${touchZoom.y}px) scale(${touchZoom.scale})` : undefined,
+            touchAction: isMobile ? "none" : undefined }}
+          onKeyDown={(ev) => {
+            const step = ev.shiftKey ? 0.5 : 2;
+            const dx = ev.key === "ArrowLeft" ? -step : ev.key === "ArrowRight" ? step : 0;
+            const dy = ev.key === "ArrowUp" ? -step : ev.key === "ArrowDown" ? step : 0;
+            if (ev.key === "+" || ev.key === "=" || ev.key === "-" || ev.key === "0") {
+              ev.preventDefault(); ev.stopPropagation();
+              if (isMobile) setTouchZoom((z) => ev.key === "0" ? { scale: 1, x: 0, y: 0 }
+                : { ...z, scale: Math.min(4, Math.max(1,
+                    z.scale * (ev.key === "-" ? 0.8 : 1.25))) });
+              else setZoomMode(ev.key === "0" ? "fit" : ev.key === "-" ? "50" : "100");
+              return;
+            }
+            if (ev.key === "Enter" && ["heal", "redeye", "wb", "brush"].includes(tool)) {
+              ev.preventDefault(); ev.stopPropagation(); placeAt(kbCursor, true); return;
+            }
+            if (!dx && !dy) return;
+            if (tool === "none" && !(isMobile && touchZoom.scale > 1)) return;
+            ev.preventDefault(); ev.stopPropagation();
+            if (tool === "focal") setEdit({
+              focalX: Math.min(100, Math.max(0, e.focalX + dx)),
+              focalY: Math.min(100, Math.max(0, e.focalY + dy)) });
+            else if (tool === "compare")
+              setComparePos((p) => Math.min(100, Math.max(0, p + dx + dy)));
+            else if (tool === "crop") {
+              const r = { ...cropRect };
+              r.x = Math.min(100 - r.w, Math.max(0, r.x + dx));
+              r.y = Math.min(100 - r.h, Math.max(0, r.y + dy));
+              setEdit({ aspect: "free", cropRect: r });
+            } else if (tool === "none")
+              setTouchZoom((z) => ({ ...z, x: z.x - dx * 8, y: z.y - dy * 8 }));
+            else setKbCursor((c) => ({
+              x: Math.min(100, Math.max(0, c.x + dx)),
+              y: Math.min(100, Math.max(0, c.y + dy)) }));
+          }}
           onDoubleClick={(ev) => {
+            if (isMobile) {
+              setTouchZoom((z) => z.scale > 1 ? { scale: 1, x: 0, y: 0 }
+                : { scale: 2, x: 0, y: 0 });
+              return;
+            }
             const box = ev.currentTarget.getBoundingClientRect();
             const fx = (ev.clientX - box.left) / box.width, fy = (ev.clientY - box.top) / box.height;
             setZoomMode((z) => z === "fit" ? "100" : "fit");
@@ -4239,9 +5673,60 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
                 top: fy * el.scrollHeight - el.clientHeight / 2, behavior: "smooth" });
             }, 60));
           }}
-          onPointerDown={(ev) => { ev.currentTarget.setPointerCapture(ev.pointerId); if (!startPan(ev)) onPreviewPointer(ev, true); }}
-          onPointerMove={(ev) => { if (ev.buttons && !movePan(ev)) onPreviewPointer(ev, false); }}
-          onPointerUp={endPan}>
+          onPointerDown={(ev) => {
+            ev.currentTarget.setPointerCapture(ev.pointerId);
+            pointersRef.current.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+            if (isMobile && pointersRef.current.size === 2) {
+              const [a, b] = [...pointersRef.current.values()];
+              pinchRef.current = { dist: Math.hypot(a.x - b.x, a.y - b.y),
+                scale: touchZoom.scale, cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2,
+                x: touchZoom.x, y: touchZoom.y };
+              touchPanRef.current = null; cropDrag.current = null; panRef.current = null;
+              return;
+            }
+            if (isMobile && tool === "none" && touchZoom.scale > 1) {
+              touchPanRef.current = { x: ev.clientX, y: ev.clientY,
+                tx: touchZoom.x, ty: touchZoom.y };
+              return;
+            }
+            if (!startPan(ev)) onPreviewPointer(ev, true);
+          }}
+          onPointerMove={(ev) => {
+            if (pointersRef.current.has(ev.pointerId))
+              pointersRef.current.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+            if (pinchRef.current && pointersRef.current.size >= 2) {
+              const [a, b] = [...pointersRef.current.values()];
+              const p = pinchRef.current;
+              const scale = Math.min(4, Math.max(1,
+                p.scale * Math.hypot(a.x - b.x, a.y - b.y) / Math.max(1, p.dist)));
+              const lim = 280 * (scale - 1);
+              const cl = (v: number) => Math.min(lim, Math.max(-lim, v));
+              setTouchZoom(scale <= 1.01 ? { scale: 1, x: 0, y: 0 } : { scale,
+                x: cl(p.x + (a.x + b.x) / 2 - p.cx),
+                y: cl(p.y + (a.y + b.y) / 2 - p.cy) });
+              return;
+            }
+            if (touchPanRef.current) {
+              const p = touchPanRef.current;
+              setTouchZoom((z) => { const lim = 280 * (z.scale - 1);
+                const cl = (v: number) => Math.min(lim, Math.max(-lim, v));
+                return { ...z, x: cl(p.tx + ev.clientX - p.x),
+                  y: cl(p.ty + ev.clientY - p.y) }; });
+              return;
+            }
+            if (ev.buttons && !movePan(ev)) onPreviewPointer(ev, false);
+          }}
+          onPointerUp={(ev) => {
+            pointersRef.current.delete(ev.pointerId);
+            if (pointersRef.current.size < 2) pinchRef.current = null;
+            if (pointersRef.current.size === 0) touchPanRef.current = null;
+            cropDrag.current = null; endPan();
+          }}
+          onPointerCancel={(ev) => {
+            pointersRef.current.delete(ev.pointerId);
+            pinchRef.current = null; touchPanRef.current = null;
+            cropDrag.current = null; panRef.current = null; setShowOriginal(false);
+          }}>
           <img key={photo.id} className="photo-fade" src={photo.src} alt={photo.name} draggable={false} decoding="async" fetchPriority="high"
             onLoad={(ev) => setRatio(ev.currentTarget.naturalWidth / ev.currentTarget.naturalHeight)}
             style={tool === "crop"
@@ -4276,31 +5761,73 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
               </span>
             </>
           )}
-          {tool === "redeye" && e.redeye.map((spot) => (
-            <span key={spot.id} className="heal-ring on" style={{ left: `${spot.x}%`, top: `${spot.y}%`, width: `${spot.r * 2}%` }} />
-          ))}
+          {tool === "redeye" && e.redeye.map((spot) => { const d = markerPos(spot); return (
+            <span key={spot.id} className="heal-ring on" style={{ left: `${d.x}%`, top: `${d.y}%`, width: `${markerWidth(spot.r)}%` }} />
+          ); })}
           {tool === "crop" && (
-            <div className="crop-rect" style={{ left: `${cropRect.x}%`, top: `${cropRect.y}%`, width: `${cropRect.w}%`, height: `${cropRect.h}%` }}
-              onPointerDown={startCropDrag("move")} onPointerMove={moveCropDrag}>
+            <div className="crop-rect" tabIndex={0} role="group"
+              aria-label={`Crop frame at ${Math.round(cropRect.x)}, ${Math.round(cropRect.y)}, ${Math.round(cropRect.w)} by ${Math.round(cropRect.h)} percent. Arrow keys move it.`}
+              style={{ left: `${cropRect.x}%`, top: `${cropRect.y}%`, width: `${cropRect.w}%`, height: `${cropRect.h}%` }}
+              onKeyDown={(ev) => {
+                const step = ev.shiftKey ? 0.5 : 2;
+                const dx = ev.key === "ArrowLeft" ? -step : ev.key === "ArrowRight" ? step : 0;
+                const dy = ev.key === "ArrowUp" ? -step : ev.key === "ArrowDown" ? step : 0;
+                if (!dx && !dy) return;
+                ev.preventDefault(); ev.stopPropagation();
+                const r = { ...cropRect };
+                r.x = Math.min(100 - r.w, Math.max(0, r.x + dx));
+                r.y = Math.min(100 - r.h, Math.max(0, r.y + dy));
+                setEdit({ aspect: "free", cropRect: r });
+              }}
+              onPointerDown={startCropDrag("move")} onPointerMove={moveCropDrag}
+              onPointerUp={() => { cropDrag.current = null; }}
+              onPointerCancel={() => { cropDrag.current = null; }}>
               <svg className="crop-grid" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
                 {gridMode === "thirds" && [33.33, 66.66].map((v) => <g key={v}><line x1={v} y1="0" x2={v} y2="100" /><line x1="0" y1={v} x2="100" y2={v} /></g>)}
                 {gridMode === "golden" && [38.2, 61.8].map((v) => <g key={v}><line x1={v} y1="0" x2={v} y2="100" /><line x1="0" y1={v} x2="100" y2={v} /></g>)}
                 {gridMode === "diagonal" && <g><line x1="0" y1="0" x2="100" y2="100" /><line x1="100" y1="0" x2="0" y2="100" /></g>}
               </svg>
               {["nw", "n", "ne", "e", "se", "s", "sw", "w"].map((corner) => (
-                <span key={corner} className={`crop-handle ${corner}`} role="slider" aria-label={`Crop handle ${corner}`}
-                  onPointerDown={startCropDrag(corner)} onPointerMove={moveCropDrag} />
+                <span key={corner} className={`crop-handle ${corner}`} role="slider" tabIndex={0}
+                  aria-label={`Crop ${corner} handle. Arrow keys resize the crop.`}
+                  aria-valuemin={0} aria-valuemax={100}
+                  aria-valuenow={Math.round(corner.includes("e") || corner.includes("w")
+                    ? cropRect.w : cropRect.h)}
+                  aria-valuetext={`Crop ${Math.round(cropRect.w)} by ${Math.round(cropRect.h)} percent at ${Math.round(cropRect.x)}, ${Math.round(cropRect.y)}`}
+                  onKeyDown={(ev) => {
+                    const step = ev.shiftKey ? 0.5 : 2;
+                    const dx = ev.key === "ArrowLeft" ? -step : ev.key === "ArrowRight" ? step : 0;
+                    const dy = ev.key === "ArrowUp" ? -step : ev.key === "ArrowDown" ? step : 0;
+                    if (!dx && !dy) return;
+                    ev.preventDefault(); ev.stopPropagation();
+                    const r = { ...cropRect };
+                    if (corner.includes("e")) r.w += dx;
+                    if (corner.includes("s")) r.h += dy;
+                    if (corner.includes("w")) { r.x += dx; r.w -= dx; }
+                    if (corner.includes("n")) { r.y += dy; r.h -= dy; }
+                    r.w = Math.min(100, Math.max(8, r.w));
+                    r.h = Math.min(100, Math.max(8, r.h));
+                    r.x = Math.min(100 - r.w, Math.max(0, r.x));
+                    r.y = Math.min(100 - r.h, Math.max(0, r.y));
+                    setEdit({ aspect: "free", cropRect: r });
+                  }}
+                  onPointerDown={startCropDrag(corner)} onPointerMove={moveCropDrag}
+                  onPointerUp={() => { cropDrag.current = null; }}
+                  onPointerCancel={() => { cropDrag.current = null; }} />
               ))}
             </div>
           )}
           {tool === "focal" && <span className="focal-dot" style={{ left: `${e.focalX}%`, top: `${e.focalY}%` }} />}
-          {tool === "heal" && e.heals.map((h) => (
+          {["heal", "redeye", "wb", "brush"].includes(tool) && (
+            <span className="focal-dot kb-cursor" aria-hidden="true"
+              style={{ left: `${kbCursor.x}%`, top: `${kbCursor.y}%` }} />)}
+          {tool === "heal" && e.heals.map((h) => { const d = markerPos(h); return (
             <span key={h.id} className={`heal-ring ${activeHeal?.id === h.id ? "on" : ""}`}
-              style={{ left: `${h.x}%`, top: `${h.y}%`, width: `${h.r * 2}%` }} />
-          ))}
-          {tool === "heal" && activeHeal && (
-            <span className="heal-source" style={{ left: `${activeHeal.sx}%`, top: `${activeHeal.sy}%` }} title="Source" />
-          )}
+              style={{ left: `${d.x}%`, top: `${d.y}%`, width: `${markerWidth(h.r)}%` }} />
+          ); })}
+          {tool === "heal" && activeHeal && (() => { const d = markerPos({ x: activeHeal.sx, y: activeHeal.sy }); return (
+            <span className="heal-source" style={{ left: `${d.x}%`, top: `${d.y}%` }} title="Source" />
+          ); })()}
         </div>
         {zoomMode === "100" && !isMobile && (
           <div className="navigator" aria-hidden="true">
@@ -4313,15 +5840,19 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           {pinned ? "Reference pinned on the left. Use the filmstrip or arrow keys to move the current photo; Unpin when done."
             : baMode === "side" ? "Before on the left, after on the right. Y cycles before/after modes."
             : baMode === "toggle" ? "Toggle mode: use the Before/after button, or hold \\ for the original."
-            : tool === "crop" ? "Drag the crop frame or its corners."
-            : tool === "redeye" ? "Tap each red pupil."
-            : tool === "compare" ? "Drag across the photo to compare."
-            : tool === "wb" ? "Click a neutral gray or white area to set white balance."
-            : tool === "brush" ? "Paint where the mask should apply."
+            : tool === "crop" ? "Drag the crop frame or its corners, or focus a corner and use arrow keys."
+            : tool === "redeye" ? "Tap each red pupil, or move the marker with arrow keys and press Enter."
+            : tool === "compare" ? "Drag across the photo to compare, or use the Compare slider."
+            : tool === "wb" ? "Click a neutral gray or white area to set white balance, or move the marker and press Enter."
+            : tool === "brush" ? "Paint where the mask should apply, or move the marker and press Enter to stamp."
             : tool === "heal" ? healMode === "content"
-              ? "Tap a spot to fill it."
-              : `Tap a spot to ${healMode === "heal" ? "heal" : "clone over"} it.`
-            : tool === "focal" ? "Tap or drag to set the focal point." : "Drag to pan when zoomed. Double-click to zoom."}
+              ? "Tap a spot to fill it, or move the marker and press Enter."
+              : `Tap a spot to ${healMode === "heal" ? "heal" : "clone over"} it, or move the marker and press Enter.`
+            : tool === "focal" ? "Tap or drag to set the focal point, or focus the photo and use arrow keys."
+            : isMobile ? touchZoom.scale > 1
+              ? "Drag to pan. Pinch to zoom, double-tap to fit."
+              : "Pinch to zoom, or double-tap to zoom in."
+            : "Alt-drag or middle-drag to pan when zoomed. Double-click to zoom."}
         </p>
         {tool === "compare" && slider("Compare", comparePos, 0, 100, 1, (v) => v + "%", setComparePos)}
         {tool === "brush" && (<>
@@ -4333,9 +5864,9 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         {tool === "heal" && (
           <>
             <div className="chip-row" style={{ margin: "10px 0" }}>
-              <button className={`aspect-btn ${healMode === "heal" ? "on" : ""}`} onClick={() => setHealMode("heal")}>Heal</button>
-              <button className={`aspect-btn ${healMode === "clone" ? "on" : ""}`} onClick={() => setHealMode("clone")}>Clone</button>
-              <button className={`aspect-btn ${healMode === "content" ? "on" : ""}`} onClick={() => setHealMode("content")}>Content-aware</button>
+              <button aria-pressed={healMode === "heal"} className={`aspect-btn ${healMode === "heal" ? "on" : ""}`} onClick={() => setHealMode("heal")}>Heal</button>
+              <button aria-pressed={healMode === "clone"} className={`aspect-btn ${healMode === "clone" ? "on" : ""}`} onClick={() => setHealMode("clone")}>Clone</button>
+              <button aria-pressed={healMode === "content"} className={`aspect-btn ${healMode === "content" ? "on" : ""}`} onClick={() => setHealMode("content")}>Content-aware</button>
             </div>
             {slider("Spot size", healSize, 1, 15, 0.5, (v) => v + "%", setHealSize)}
             <div className="tool-actions"><button className="btn small" onClick={finishTool}>Done</button></div>
@@ -4344,7 +5875,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         {tool === "crop" && (<>
           <div className="chip-row" style={{ marginTop: 10 }} aria-label="Crop shape">
             {([["original", "Original"], ["1:1", "1:1"], ["4:5", "4:5"], ["3:2", "3:2"], ["16:9", "16:9"], ["free", "Free"]] as const).map(([a, label]) => (
-              <button key={a} className={`aspect-btn ${e.aspect === a ? "on" : ""}`}
+              <button key={a} aria-pressed={e.aspect === a} className={`aspect-btn ${e.aspect === a ? "on" : ""}`}
                 onClick={() => setEdit(a === "free"
                   ? { aspect: "free", cropRect: { ...cropRect } }
                   : { aspect: a, cropRect: null })}>{label}</button>
@@ -4352,9 +5883,9 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           </div>
           <div className="chip-row" style={{ marginTop: 8 }} aria-label="Crop overlay grid">
             {([["thirds", "Rule of thirds"], ["golden", "Golden ratio"], ["diagonal", "Diagonal"], ["none", "No grid"]] as const).map(([g, label]) => (
-              <button key={g} className={`aspect-btn ${gridMode === g ? "on" : ""}`} onClick={() => setGridMode(g)}>{label}</button>
+              <button key={g} aria-pressed={gridMode === g} className={`aspect-btn ${gridMode === g ? "on" : ""}`} onClick={() => setGridMode(g)}>{label}</button>
             ))}
-            <button className="aspect-btn" onClick={() => setEdit({ flipH: !e.flipH })}><I d={icon.flip} size={14} /> Flip</button>
+            <button aria-pressed={e.flipH} className="aspect-btn" onClick={() => setEdit({ flipH: !e.flipH })}><I d={icon.flip} size={14} /> Flip</button>
             <button className="aspect-btn" onClick={() => setEdit({ rotate: (e.rotate + 90) % 360 })}><I d={icon.rotate} size={14} /> Rotate</button>
           </div>
           <div className="crop-straighten-row">
@@ -4375,26 +5906,42 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
 
         </div>
         <div className="center-toolbar" role="toolbar" aria-label="Edit tools">
-          <span className="compare-menu-wrap">
-            <button className={`ct-btn ${baMode !== "off" || pinned || showOriginal ? "on" : ""}`} aria-haspopup="menu"
+          <span className="compare-menu-wrap" ref={compareWrapRef}>
+            <button ref={compareBtnRef}
+              className={`ct-btn ${baMode !== "off" || pinned || showOriginal ? "on" : ""}`} aria-haspopup="menu"
               aria-expanded={compareOpen} title="Compare (Y cycles modes)"
+              onKeyDown={(ev) => {
+                if (ev.key === "ArrowDown" && !compareOpen) {
+                  ev.preventDefault(); setCompareOpen(true);
+                  requestAnimationFrame(() =>
+                    compareWrapRef.current?.querySelector<HTMLElement>("[role='menuitemradio']")?.focus());
+                }
+              }}
               onClick={() => setCompareOpen(!compareOpen)}>
               <I d={icon.compare} size={15} /><span className="ct-label">Compare</span></button>
             {compareOpen && (
-              <span className="compare-menu" role="menu" aria-label="Compare">
-                <button role="menuitem" className={baMode === "off" && !pinned ? "on" : ""}
-                  onClick={() => { applyBaMode("off"); setCompareOpen(false); }}>Single photo</button>
-                <button role="menuitem" className={baMode === "toggle" ? "on" : ""}
-                  onClick={() => { if (baMode === "toggle") setToggleOriginal(!toggleOriginal); else applyBaMode("toggle"); setCompareOpen(false); }}>Toggle</button>
-                <button role="menuitem" className={baMode === "split" ? "on" : ""}
-                  onClick={() => { applyBaMode(baMode === "split" ? "off" : "split"); setCompareOpen(false); }}>Split</button>
-                <button role="menuitem" className={baMode === "side" ? "on" : ""}
-                  onClick={() => { applyBaMode(baMode === "side" ? "off" : "side"); setCompareOpen(false); }}>Side by side</button>
+              <span className="compare-menu" role="menu" aria-label="Compare" onKeyDown={menuKeys}>
+                <button role="menuitemradio" aria-checked={baMode === "off" && !pinned}
+                  className={baMode === "off" && !pinned ? "on" : ""}
+                  onClick={() => { applyBaMode("off"); setCompareOpen(false); compareBtnRef.current?.focus(); }}>Single photo</button>
+                <button role="menuitemradio" aria-checked={baMode === "toggle"}
+                  className={baMode === "toggle" ? "on" : ""}
+                  onClick={() => { if (baMode === "toggle") setToggleOriginal(!toggleOriginal); else applyBaMode("toggle"); setCompareOpen(false); compareBtnRef.current?.focus(); }}>Toggle</button>
+                <button role="menuitemradio" aria-checked={baMode === "split"}
+                  className={baMode === "split" ? "on" : ""}
+                  onClick={() => { applyBaMode(baMode === "split" ? "off" : "split"); setCompareOpen(false); compareBtnRef.current?.focus(); }}>Split</button>
+                <button role="menuitemradio" aria-checked={baMode === "side"}
+                  className={baMode === "side" ? "on" : ""}
+                  onClick={() => { applyBaMode(baMode === "side" ? "off" : "side"); setCompareOpen(false); compareBtnRef.current?.focus(); }}>Side by side</button>
                 <button role="menuitem" className={showOriginal ? "on" : ""}
                   title="Hold to show original (\\ key)"
                   onPointerDown={() => setShowOriginal(true)} onPointerUp={() => setShowOriginal(false)}
+                  onPointerCancel={() => setShowOriginal(false)}
+                  onBlur={() => setShowOriginal(false)}
+                  onKeyDown={(ev) => { if (ev.key === "Enter" || ev.key === " ") setShowOriginal(true); }}
+                  onKeyUp={(ev) => { if (ev.key === "Enter" || ev.key === " ") setShowOriginal(false); }}
                   onPointerLeave={() => setShowOriginal(false)}>Original (hold)</button>
-                <button role="menuitem" className={pinned ? "on" : ""}
+                <button role="menuitemcheckbox" aria-checked={Boolean(pinned)} className={pinned ? "on" : ""}
                   onClick={() => { if (pinned) { setPinned(null); say("Reference unpinned."); }
                     else { setPinned(JSON.parse(JSON.stringify(photo))); say(`Pinned ${photo.name} as the reference.`); }
                     setCompareOpen(false); }}>{pinned ? "Unpin reference" : "Pin reference"}</button>
@@ -4402,14 +5949,17 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           </span>
           <span className="ct-sep" />
           <span className="ct-group" role="group" aria-label="Flag">
-            <button className={photo.flag === "pick" ? "on" : ""} title="Pick (P)"
+            <button aria-pressed={photo.flag === "pick"} aria-label="Pick"
+              className={photo.flag === "pick" ? "on" : ""} title="Pick (P)"
               onClick={() => onPatch({ flag: photo.flag === "pick" ? "none" : "pick" })}><I d={icon.flag} size={15} /></button>
-            <button className={photo.flag === "reject" ? "on" : ""} title="Reject (X)"
+            <button aria-pressed={photo.flag === "reject"} aria-label="Reject"
+              className={photo.flag === "reject" ? "on" : ""} title="Reject (X)"
               onClick={() => onPatch({ flag: photo.flag === "reject" ? "none" : "reject" })}><I d={icon.x} size={15} /></button>
           </span>
           <span className="ct-group" role="group" aria-label="Rating">
             {[1, 2, 3, 4, 5].map((n) => (
-              <button key={n} className={photo.rating >= n ? "on" : ""} aria-label={`${n} star${n === 1 ? "" : "s"}`}
+              <button key={n} aria-pressed={photo.rating === n}
+                className={photo.rating >= n ? "on" : ""} aria-label={`${n} star${n === 1 ? "" : "s"}`}
                 title={`${n} star${n === 1 ? "" : "s"} (${n})`}
                 onClick={() => onPatch({ rating: photo.rating === n ? 0 : n })}>
                 <I d={icon.star} size={14} fill={photo.rating >= n} /></button>
@@ -4426,26 +5976,46 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           <span className="ct-sep" />
           <span className="zoom-seg ct-zoomseg" role="group" aria-label="Photo zoom">
             {(["fit", "50", "100"] as const).map((z) => (
-              <button key={z} className={zoomMode === z ? "on" : ""} onClick={() => setZoomMode(z)}>{z === "fit" ? "Fit" : z + "%"}</button>))}
+              <button key={z} aria-pressed={zoomMode === z}
+                className={zoomMode === z ? "on" : ""} onClick={() => setZoomMode(z)}>{z === "fit" ? "Fit" : z + "%"}</button>))}
           </span>
         </div>
       </main>
 
-      {rightInlineE && <div className="resize-handle vertical handle-right" role="separator" aria-label="Resize right panel" title="Drag to resize · double-click to hide/show"
+      {rightInlineE && <div className="resize-handle vertical handle-right" role="separator" tabIndex={0}
+        aria-orientation="vertical" aria-valuemin={260} aria-valuemax={480}
+        aria-valuenow={layout.rightW} aria-valuetext={`${layout.rightW} pixels`}
+        aria-label="Resize right panel" title="Drag or use arrow keys to resize · double-click to hide/show"
+        onKeyDown={resizeKeys("rightW", 260, 480, true)}
         onPointerDown={dragLayout("rightW", 260, 480, true)}
         onDoubleClick={() => setLayout((l) => ({ ...l, rightHide: !l.rightHide }))}><span>{layout.rightHide ? "‹" : "›"}</span></div>}
       <div className="develop-right-wrap panel-right"
         style={rightOverlayE ? { position: "fixed", right: 0, top: 44, bottom: 0, zIndex: 56,
           width: "min(340px,88vw)", boxShadow: "0 18px 50px rgba(0,0,0,.5)" } : undefined}>
       {(rightInlineE || rightOverlayE || isMobile) && (
-      <aside className="develop-right" aria-label="Edit adjustments"
+      <aside ref={editorRightRef} className="develop-right" aria-label="Edit adjustments"
+        {...(rightOverlayE ? { role: "dialog", "aria-modal": true, tabIndex: -1 } : {})}
         style={isMobile ? { maxHeight: `${sheetH}dvh` } : undefined}>
-        {isMobile && <div className="sheet-drag" aria-label="Drag to resize adjustments sheet"
+        {isMobile && <div className="sheet-drag" role="slider" tabIndex={0}
+          aria-label="Resize adjustments sheet" aria-orientation="vertical"
+          aria-valuemin={30} aria-valuemax={58} aria-valuenow={Math.round(sheetH)}
+          aria-valuetext={`${Math.round(sheetH)} percent of screen height`}
+          onKeyDown={(ev) => {
+            const dir = ev.key === "ArrowUp" ? 1 : ev.key === "ArrowDown" ? -1 : 0;
+            if (!dir && ev.key !== "Home" && ev.key !== "End") return;
+            ev.preventDefault(); ev.stopPropagation();
+            setSheetH((h) => ev.key === "Home" ? 32 : ev.key === "End" ? 56
+              : Math.min(58, Math.max(30, h + dir * (ev.shiftKey ? 10 : 4))));
+          }}
           onPointerDown={(ev) => { ev.preventDefault(); const y0 = ev.clientY, h0 = sheetH;
             const move = (e2: PointerEvent) => setSheetH(Math.min(58, Math.max(30, h0 + (y0 - e2.clientY) / window.innerHeight * 100)));
-            const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up);
+            const up = () => { window.removeEventListener("pointermove", move);
+              window.removeEventListener("pointerup", up);
+              window.removeEventListener("pointercancel", up);
               setSheetH((h) => h < 36 ? 32 : h < 50 ? 42 : 56); };
-            window.addEventListener("pointermove", move); window.addEventListener("pointerup", up); }}><span /></div>}
+            window.addEventListener("pointermove", move);
+            window.addEventListener("pointerup", up);
+            window.addEventListener("pointercancel", up); }}><span aria-hidden="true" /></div>}
         {rightOverlayE && <button className="icon-btn sheet-close" onClick={() => setRightOpen(false)}>
           <I d={icon.x} size={15} /> Close</button>}
         <div className="edit-head"><span>Edit</span>
@@ -4474,10 +6044,10 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
               <Histogram photo={{ ...photo, edits: e }} />
               {winW < 1200 && <button className="mini-link" onClick={() => setHistOpen(false)}>Hide histogram</button>}
             </>}
-        <div className="tool-strip" role="tablist" aria-label="Edit tools">
+        <div className="tool-strip" role="group" aria-label="Edit tools" onKeyDown={groupKeys}>
           {([["focal", "Focal", icon.focal], ["crop", "Crop", icon.crop],
              ["brush", "Mask", icon.brush], ["heal", "Heal", icon.heal], ["redeye", "Red-eye", icon.redeye]] as const).map(([t, label, ic]) => (
-            <button key={t} role="tab" aria-selected={tool === t} title={label}
+            <button key={t} aria-pressed={tool === t} title={label}
               className={`tool-btn ${tool === t ? "on" : ""}`}
               onClick={() => activateTool(t)}>
               <I d={ic} size={18} /><span>{label}</span>
@@ -4529,7 +6099,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
   onReset={() => setEdit({ grading: { ...e.grading, hsl: defaultEdits().grading.hsl } })}>
         <div className="chip-row" style={{ marginBottom: 12 }}>
           {HSL_BANDS.map((band) => (
-            <button key={band} className={`aspect-btn ${hslBand === band ? "on" : ""}`} onClick={() => setHslBand(band)}>
+            <button key={band} aria-pressed={hslBand === band} className={`aspect-btn ${hslBand === band ? "on" : ""}`} onClick={() => setHslBand(band)}>
               <span className="band-dot" style={{ background: `hsl(${band === "red" ? 0 : band === "orange" ? 30 : band === "yellow" ? 55 : band === "green" ? 120 : band === "aqua" ? 180 : band === "blue" ? 240 : band === "purple" ? 275 : 315} 70% 50%)` }} />
               {band[0].toUpperCase() + band.slice(1)}</button>
           ))}
@@ -4579,8 +6149,8 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         {slider("Scale", e.transform.scale, 50, 150, 1, (v) => v + "%", (v) => setEdit({ transform: { ...e.transform, scale: v } }), 100)}
         {slider("Straighten", e.straighten, -45, 45, 0.1, (v) => v.toFixed(1) + "°", (v) => setEdit({ straighten: v }))}
         <div className="chip-row">
-          <button className={`aspect-btn ${e.flipH ? "on" : ""}`} onClick={() => setEdit({ flipH: !e.flipH })}><I d={icon.flip} size={14} /> Flip horizontal</button>
-          <button className={`aspect-btn ${e.flipV ? "on" : ""}`} onClick={() => setEdit({ flipV: !e.flipV })}>Flip vertical</button>
+          <button aria-pressed={e.flipH} className={`aspect-btn ${e.flipH ? "on" : ""}`} onClick={() => setEdit({ flipH: !e.flipH })}><I d={icon.flip} size={14} /> Flip horizontal</button>
+          <button aria-pressed={e.flipV} className={`aspect-btn ${e.flipV ? "on" : ""}`} onClick={() => setEdit({ flipV: !e.flipV })}>Flip vertical</button>
           <button className="aspect-btn" onClick={() => setEdit({ rotate: (e.rotate + 90) % 360 })}><I d={icon.rotate} size={14} /> Rotate 90°</button>
         </div>
 
@@ -4647,7 +6217,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         {e.masks.length > 0 && (
           <div className="chip-row" style={{ marginBottom: 12 }}>
             {e.masks.map((m) => (
-              <button key={m.id} className={`aspect-btn ${activeMask?.id === m.id ? "on" : ""}`}
+              <button key={m.id} aria-pressed={activeMask?.id === m.id} className={`aspect-btn ${activeMask?.id === m.id ? "on" : ""}`}
                 onClick={() => { setActiveMaskId(m.id); setActiveComponentId(null); setShowMaskOverlay(true);
                   if (m.type === "brush") activateTool("brush"); }}>{m.name}</button>
             ))}
@@ -4726,10 +6296,10 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             </div>
             {(activeMask.components?.length || 0) > 0 && (
               <div className="chip-row" style={{ marginBottom: 8 }}>
-                <button className={`aspect-btn ${!activeComponent ? "on" : ""}`}
+                <button aria-pressed={!activeComponent} className={`aspect-btn ${!activeComponent ? "on" : ""}`}
                   onClick={() => setActiveComponentId(null)}>Base shape</button>
                 {activeMask.components!.map((c, i) => (
-                  <button key={c.id} className={`aspect-btn ${activeComponent?.id === c.id ? "on" : ""}`}
+                  <button key={c.id} aria-pressed={activeComponent?.id === c.id} className={`aspect-btn ${activeComponent?.id === c.id ? "on" : ""}`}
                     onClick={() => { setActiveComponentId(c.id); setShowMaskOverlay(true);
                       if (c.type === "brush") activateTool("brush"); }}>
                     {c.mode === "add" ? "+" : "−"} {c.type} {i + 1}</button>
@@ -4781,7 +6351,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
           : (<>
             <div className="chip-row" style={{ marginBottom: 10 }}>
               {e.heals.map((h, i) => (
-                <button key={h.id} className={`aspect-btn ${activeHeal?.id === h.id ? "on" : ""}`}
+                <button key={h.id} aria-pressed={activeHeal?.id === h.id} className={`aspect-btn ${activeHeal?.id === h.id ? "on" : ""}`}
                   onClick={() => { setActiveHealId(h.id); activateTool("heal"); }}>
                   {h.mode === "heal" ? "Heal" : h.mode === "content" ? "Content-aware" : "Clone"}</button>
               ))}
@@ -4810,7 +6380,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
 <Section title="Crop and Straighten" defaultOpen={false} changed={e.aspect !== "original" || e.zoom !== 1 || e.focalX !== 50 || e.focalY !== 50 || Boolean(e.cropRect) || e.straighten !== 0} onReset={() => setEdit({ aspect: 'original', zoom: 1, focalX: 50, focalY: 50, cropRect: null, straighten: 0 })}>
 <div className="chip-row" style={{ marginBottom: 14 }}>
           {(["free", "original", "1:1", "4:5", "3:2", "16:9"] as Aspect[]).map((a) => (
-            <button key={a} className={`aspect-btn ${e.aspect === a ? "on" : ""}`} onClick={() => setEdit({ aspect: a })}>
+            <button key={a} aria-pressed={e.aspect === a} className={`aspect-btn ${e.aspect === a ? "on" : ""}`} onClick={() => setEdit({ aspect: a })}>
               {a === "original" ? "Original shape" : a === "free" ? "Free (drag handles)" : a}</button>
           ))}
         </div>
@@ -4820,7 +6390,7 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
         {slider("Straighten", e.straighten, -45, 45, 0.1, (v) => v.toFixed(1) + "°", (v) => setEdit({ straighten: v }))}
         <div className="chip-row">
           <button className="aspect-btn" onClick={() => activateTool("crop")}><I d={icon.crop} size={14} /> Crop overlay and handles</button>
-          <button className={`aspect-btn ${e.flipH ? "on" : ""}`} onClick={() => setEdit({ flipH: !e.flipH })}>Flip</button>
+          <button aria-pressed={e.flipH} className={`aspect-btn ${e.flipH ? "on" : ""}`} onClick={() => setEdit({ flipH: !e.flipH })}>Flip</button>
           <button className="aspect-btn" onClick={() => setEdit({ rotate: (e.rotate + 90) % 360 })}>Rotate 90°</button>
         </div>
 
@@ -4870,9 +6440,9 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
       </div>
       {syncOpen && (
         <div className="shortcuts-scrim" onClick={() => setSyncOpen(false)}>
-          <div className="shortcuts-card sync-card" role="dialog" aria-modal="true"
-            aria-label="Sync settings" onClick={(ev) => ev.stopPropagation()}>
-            <h3>Sync settings</h3>
+          <div ref={syncRef} className="shortcuts-card sync-card" role="dialog" aria-modal="true"
+            aria-labelledby="sync-title" tabIndex={-1} onClick={(ev) => ev.stopPropagation()}>
+            <h2 id="sync-title">Sync settings</h2>
             <p className="hint-text" style={{ marginTop: 0 }}>
               Copy the ticked groups from {photo.name} to {syncCount} selected
               photo{syncCount === 1 ? "" : "s"}. Unticked groups stay as they are on each photo.</p>
@@ -4884,7 +6454,8 @@ function Editor({ photo, collections, activeCollection, presets, mode, publishPa
             <div className="sync-groups">
               {SYNC_GROUPS.map((g, i) => (
                 <label key={g.id} className={`sync-group ${syncChecked.has(g.id) ? "on" : ""}`}>
-                  <input type="checkbox" checked={syncChecked.has(g.id)} autoFocus={i === 0}
+                  <input type="checkbox" checked={syncChecked.has(g.id)}
+                    data-autofocus={i === 0 ? true : undefined}
                     onChange={() => setSyncChecked((prev) => {
                       const next = new Set(prev);
                       if (next.has(g.id)) next.delete(g.id); else next.add(g.id);
